@@ -992,7 +992,7 @@ static int cmd_describe(int argc, char** argv) {
 
     // 4) Fronteira do pipeline: o encoder ainda não existe.
     std::fprintf(stderr,
-        "[visao] PARADO AQUI: o encoder de visao ainda nao esta implementado neste build (1.4.2).\n"
+        "[visao] PARADO AQUI: o encoder de visao ainda nao esta implementado neste build (1.4.3).\n"
         "O mmproj e o par modelo+mmproj sao validos, e a foto foi lida (%dx%d, ~%d tokens),\n"
         "mas nao ha como transformar os pixels em embeddings de imagem sem o encoder ViT\n"
         "(SigLIP2 NaFlex no LFM2-VL) nem decodificador de PNG/JPEG, e o backend nao tem\n"
@@ -1164,7 +1164,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { usage(argv[0]); return 1; }
     std::string cmd = argv[1];
     if (cmd == "--help" || cmd == "-h" || cmd == "help") { usage(argv[0]); return 0; }
-    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.4.2 (C++20, sem dependencias de ML)\n"); return 0; }
+    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.4.3 (C++20, sem dependencias de ML)\n"); return 0; }
     if (cmd == "families")              return cmd_families();
     if (cmd == "mmproj" && argc >= 3)   return cmd_mmproj(argc, argv);
     if (cmd == "describe")              return cmd_describe(argc, argv);

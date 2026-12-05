@@ -45,10 +45,17 @@ const ProjectorDef* projector_defs(size_t& n_out) {
     // arquivo real é que confirma (metadados + tensores), e é isso que
     // o validador checa; nada aqui é inventado a partir do nome do arquivo.
     static const ProjectorDef kDefs[] = {
-        // LFM2-VL / LFM2.5-VL: SigLIP2 NaFlex, 12 camadas, hidden 768,
-        // patch 16, imagem 256 (encoder) com tiling 512, pixel-unshuffle
-        // x2, MLP GELU de 2 camadas. Fonte: Liquid AI / llama.cpp #15347.
-        {"lfm2", "lfm2", "SigLIP2 NaFlex (12 camadas, hidden 768, patch 16)",
+        // LFM2-VL / LFM2.5-VL: SigLIP2 NaFlex 400M — 27 camadas, hidden
+        // 1152, patch 16, imagem 256 (encoder) com tiling 512,
+        // pixel-unshuffle x2, MLP GELU de 2 camadas. Fontes: config do
+        // LiquidAI/LFM2.5-VL-3B (encoder SigLIP2, 27 camadas, width
+        // 1152, patch 16) e o mmproj real do Sergio (mmproj-LFM2.5-VL-
+        // 1.6b-Q8_0.gguf: block_count 27, embedding_length 1152).
+        // NÃO é hidden 768 / 12 camadas: esse é o SigLIP2-B/16, outro
+        // encoder. O valor que vale é o do metadata do arquivo real
+        // (a linha "torre de visao" do relatório); este rótulo só
+        // diz qual encoder o tipo `lfm2` implica.
+        {"lfm2", "lfm2", "SigLIP2 NaFlex (27 camadas, hidden 1152, patch 16)",
          "LFM2-VL/LFM2.5-VL: resolucao variavel com tiling 512 e pixel-unshuffle x2."},
         // Qwen2-VL / Qwen2.5-VL: ViT próprio, patch 14, merge 2x2.
         {"qwen2vl_merger", "qwen2", "ViT Qwen2-VL (patch 14, merge 2x2)",
@@ -203,15 +210,53 @@ bool load_mmproj(GgufFile& g, const std::string& path, MmprojInfo& out, std::str
     if (!has("v.patch_embd.weight"))
         out.problems.push_back("falta o tensor 'v.patch_embd.weight' (embedding de patches do encoder).");
     else {
+        // ORDEM DAS DIMS NO GGUF (1.4.3 — era o bug que marcava o
+        // mmproj real do LFM2.5-VL-1.6B como INVALIDO): as dims de um
+        // tensor GGUF são o REVERSO da ordem do PyTorch. Um peso de
+        // conv PyTorch [saida, canais, altura, largura] =
+        // [embedding_length, 3, patch, patch] vira, no GGUF,
+        // dims = [patch, patch, 3, embedding_length]. É assim que o
+        // resto do luna já lê (ex: token_embd.weight tem
+        // dims[0] = hidden, dims[1] = vocab) e é assim que o
+        // convert_hf_to_gguf.py escreve o patch_embedding do
+        // LFM2-VL (view(..., 16, 16, 3).permute(0, 3, 1, 2) e o
+        // escritor GGUF inverte na hora de gravar). O validador
+        // antigo lia na ordem PyTorch (dims[0] = hidden,
+        // dims[1] = 3, dims[2] = patch) e, no arquivo real
+        // [16, 16, 3, 1152], via 3 problemas falsos de uma vez:
+        // dims[0]=16 != 1152, dims[2]=3 != 16 e dims[1]=16 != 3.
+        // O formato correto, portanto, é:
+        //   v.patch_embd.weight: dims GGUF [patch, patch, 3, embedding_length]
+        //   ex: LFM2.5-VL-1.6B -> [16, 16, 3, 1152].
         const TensorInfo* t = g.tensor("v.patch_embd.weight");
-        if (t->n_dims < 3 || (int64_t)t->dims[0] != v.embedding_length)
-            out.problems.push_back("'v.patch_embd.weight' com dims incompativeis com embedding_length (" +
-                                  std::to_string(v.embedding_length) + ").");
-        if (t->n_dims >= 3 && v.patch_size > 0 && (int64_t)t->dims[2] != v.patch_size)
-            out.problems.push_back("'v.patch_embd.weight' com patch (" + std::to_string(t->dims[2]) +
-                                  ") diferente de clip.vision.patch_size (" + std::to_string(v.patch_size) + ").");
-        if (t->n_dims >= 2 && (int64_t)t->dims[1] != 3)
-            out.problems.push_back("'v.patch_embd.weight' esperava 3 canais (RGB).");
+        auto dims_txt = [&]() {
+            std::string s = "[";
+            for (uint32_t d = 0; d < t->n_dims; ++d) {
+                if (d) s += ", ";
+                s += std::to_string(t->dims[d]);
+            }
+            return s + "]";
+        };
+        if (t->n_dims != 4)
+            out.problems.push_back("'v.patch_embd.weight' com " + std::to_string(t->n_dims) +
+                                  " dims (esperava 4, no formato GGUF [patch, patch, 3, embedding_length]): " +
+                                  dims_txt() + ".");
+        else {
+            if ((int64_t)t->dims[3] != v.embedding_length)
+                out.problems.push_back("'v.patch_embd.weight' com dims " + dims_txt() +
+                                      ": dims[3] (" + std::to_string(t->dims[3]) +
+                                      ") diferente de embedding_length (" + std::to_string(v.embedding_length) +
+                                      ") — no GGUF, o hidden do encoder e a ULTIMA dim.");
+            if (v.patch_size > 0 && ((int64_t)t->dims[0] != v.patch_size || (int64_t)t->dims[1] != v.patch_size))
+                out.problems.push_back("'v.patch_embd.weight' com dims " + dims_txt() +
+                                      ": patch (" + std::to_string(t->dims[0]) + "x" + std::to_string(t->dims[1]) +
+                                      ") diferente de clip.vision.patch_size (" + std::to_string(v.patch_size) +
+                                      ") — no GGUF, o patch sao as DUAS PRIMEIRAS dims.");
+            if ((int64_t)t->dims[2] != 3)
+                out.problems.push_back("'v.patch_embd.weight' com dims " + dims_txt() +
+                                      ": dims[2] (" + std::to_string(t->dims[2]) +
+                                      ") diferente de 3 canais (RGB) — no GGUF, os canais sao a TERCEIRA dim.");
+        }
     }
     if (!has("v.position_embd.weight"))
         out.problems.push_back("falta o tensor 'v.position_embd.weight' (posicao dos patches).");
@@ -251,11 +296,21 @@ bool load_mmproj(GgufFile& g, const std::string& path, MmprojInfo& out, std::str
         if (t.name.rfind("mm.", 0) == 0) {
             tem_mm = true;
             // mm.N.weight: o de maior N é o último linear do projetor.
+            // A saída é dims[1], não dims[0]: num tensor 2D GGUF,
+            // dims[0] é a dimensão de ENTRADA e dims[1] a de SAÍDA
+            // (ordem reversa do PyTorch — mesmo bug do patch_embd,
+            // 1.4.3). Ex: mm.2.weight PyTorch [2048, 4608] vira GGUF
+            // [4608, 2048]; a saída do projetor é dims[1] = 2048.
+            // No LFM2.5-VL-1.6B o mm.2 é [2048, 2048], quadrado, por
+            // isso o erro antigo não aparecia nesse tensor — mas em
+            // projetores não-quadrados ele marcaria o arquivo como
+            // inválido à toa (ou aceitaria um errado).
             if (t.name.size() > 6 && t.name.substr(0, 3) == "mm." &&
                 std::isdigit((unsigned char)t.name[3]) &&
-                t.name.rfind(".weight") == t.name.size() - 7) {
+                t.name.rfind(".weight") == t.name.size() - 7 &&
+                t.n_dims >= 2) {
                 int idx = t.name[3] - '0';
-                if (idx > melhor_mm) { melhor_mm = idx; saida_mm = (int64_t)t.dims[0]; }
+                if (idx > melhor_mm) { melhor_mm = idx; saida_mm = (int64_t)t.dims[1]; }
             }
         }
     }

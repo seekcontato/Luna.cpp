@@ -640,7 +640,16 @@ static void teste_scan_selecao() {
 // Escreve um mmproj GGUF mínimo (torre ViT 2 camadas, hidden 64,
 // patch 4, imagem 16, projetor LFM2), com pesos F32 zerados.
 // `ruim` = tipo de projetor desconhecido + camada 1 do encoder faltando.
-static void escreve_mmproj_minimo(const std::string& caminho, const std::string& projetor, bool ruim) {
+static void escreve_mmproj_minimo(const std::string& caminho, const std::string& projetor, bool ruim,
+                                  std::vector<uint64_t> patch_dims = {4, 4, 3, 64},
+                                  std::vector<uint64_t> mm2_dims = {128, 64},
+                                  int emb = 64, int patch = 4, int img = 16, int proj = 64,
+                                  int ff = 128, int heads = 2) {
+    // Fixture mínimo: os tensores de bloco (attn/ffn) são só de
+    // existência (o validador não checa as dims deles) e por isso
+    // ficam pequenos mesmo quando `emb` é grande — o que este
+    // helper testa de verdade são as dims de patch_embd/mm.2 e os
+    // metadados. Não confunda com um mmproj real completo.
     std::ofstream f(caminho, std::ios::binary);
     auto u32 = [&](uint32_t v) { f.write((const char*)&v, 4); };
     auto u64 = [&](uint64_t v) { f.write((const char*)&v, 8); };
@@ -657,9 +666,14 @@ static void escreve_mmproj_minimo(const std::string& caminho, const std::string&
 
     struct MT { std::string nome; std::vector<uint64_t> dims; };
     std::vector<MT> tens;
-    tens.push_back({"v.patch_embd.weight", {64, 3, 4, 4}});
-    tens.push_back({"v.patch_embd.bias", {64}});
-    tens.push_back({"v.position_embd.weight", {16, 64}});
+    // Dims na ordem GGUF (reversa do PyTorch — 1.4.3): patch_embd
+    // PyTorch [64, 3, 4, 4] vira GGUF [4, 4, 3, 64]; um linear
+    // PyTorch [saida, entrada] vira GGUF [entrada, saida]
+    // (ffn_up, ffn_down, mm.1, mm.2) e position_embd vira
+    // [embedding, n_patches].
+    tens.push_back({"v.patch_embd.weight", patch_dims});
+    tens.push_back({"v.patch_embd.bias", {(uint64_t)emb}});
+    tens.push_back({"v.position_embd.weight", {(uint64_t)emb, (uint64_t)((img / patch) * (img / patch))}});
     int camadas = ruim ? 1 : 2;
     for (int i = 0; i < camadas; ++i) {
         std::string p = "v.blk." + std::to_string(i) + ".";
@@ -669,15 +683,15 @@ static void escreve_mmproj_minimo(const std::string& caminho, const std::string&
         tens.push_back({p + "attn_out.weight", {64, 64}});
         tens.push_back({p + "ln1.weight", {64}});
         tens.push_back({p + "ln2.weight", {64}});
-        tens.push_back({p + "ffn_up.weight", {128, 64}});
-        tens.push_back({p + "ffn_down.weight", {64, 128}});
+        tens.push_back({p + "ffn_up.weight", {64, 128}});
+        tens.push_back({p + "ffn_down.weight", {128, 64}});
     }
-    tens.push_back({"v.post_ln.weight", {64}});
+    tens.push_back({"v.post_ln.weight", {(uint64_t)emb}});
     tens.push_back({"mm.input_norm.weight", {256}});
-    tens.push_back({"mm.1.weight", {128, 256}});
+    tens.push_back({"mm.1.weight", {256, 128}});
     tens.push_back({"mm.1.bias", {128}});
-    tens.push_back({"mm.2.weight", {64, 128}});
-    tens.push_back({"mm.2.bias", {64}});
+    tens.push_back({"mm.2.weight", mm2_dims});
+    tens.push_back({"mm.2.bias", {(uint64_t)proj}});
 
     // Metadados (17 chaves).
     std::vector<std::pair<std::string, std::string>> dummy;  // (só para contar)
@@ -693,12 +707,12 @@ static void escreve_mmproj_minimo(const std::string& caminho, const std::string&
     meta_bool("clip.has_text_encoder", false);
     meta_bool("clip.use_gelu", true);
     meta_u32("clip.vision.block_count", 2);
-    meta_u32("clip.vision.embedding_length", 64);
-    meta_u32("clip.vision.feed_forward_length", 128);
-    meta_u32("clip.vision.attention.head_count", 2);
-    meta_u32("clip.vision.patch_size", 4);
-    meta_u32("clip.vision.image_size", 16);
-    meta_u32("clip.vision.projection_dim", 64);
+    meta_u32("clip.vision.embedding_length", (uint32_t)emb);
+    meta_u32("clip.vision.feed_forward_length", (uint32_t)ff);
+    meta_u32("clip.vision.attention.head_count", (uint32_t)heads);
+    meta_u32("clip.vision.patch_size", (uint32_t)patch);
+    meta_u32("clip.vision.image_size", (uint32_t)img);
+    meta_u32("clip.vision.projection_dim", (uint32_t)proj);
     meta_u32("clip.vision.projector.scale_factor", 2);
     meta_f32("clip.vision.attention.layer_norm_epsilon", 1e-5f);
     meta_arr_f32("clip.vision.image_mean", {0.5f, 0.5f, 0.5f});
@@ -802,6 +816,55 @@ static void teste_mmproj() {
     for (auto& p : ir.problems) if (p.find("desconhecido") != std::string::npos || p.find("incompleta") != std::string::npos) achou = true;
     CHECA(achou);
     CHECA(!mmproj_compat(ir, "lfm2", 64).empty());
+
+    // 1.4.3 — formato REAL do mmproj do LFM2.5-VL-1.6B (o que o
+    // usuário viu no Termux): v.patch_embd.weight GGUF
+    // [16, 16, 3, 1152] (patch 16, 3 canais, hidden 1152),
+    // projection_dim 2048, metadados embedding_length 1152,
+    // patch 16, imagem 256, FF 4304, 16 heads, scale x2. O
+    // validador antigo marcava esse arquivo como INVÁLIDO com
+    // 3 problemas falsos; agora tem que validar OK. O rótulo do
+    // encoder também tem que ser o certo (SigLIP2 NaFlex, 27
+    // camadas, hidden 1152 — não 12/768, que era o SigLIP2-B).
+    // (block_count=2 aqui é do fixture mínimo, não do modelo
+    // real, que tem 27 camadas; o que se testa são as dims do
+    // patch_embd, a saída do projetor e os metadados.)
+    escreve_mmproj_minimo(base + "/lfm25-real.gguf", "lfm2", false,
+                          {16, 16, 3, 1152}, {128, 2048},
+                          1152, 16, 256, 2048, 4304, 16);
+    MmprojInfo il;
+    CHECA(load_mmproj(base + "/lfm25-real.gguf", il, err));
+    CHECA(il.valid);
+    CHECA(il.problems.empty());
+    CHECA(il.vision.embedding_length == 1152 && il.vision.patch_size == 16);
+    CHECA(il.vision.projection_dim == 2048);
+    CHECA(il.encoder.find("1152") != std::string::npos);
+    CHECA(il.encoder.find("27") != std::string::npos);
+    CHECA(mmproj_compat(il, "lfm2", 2048).empty());
+    // Tokens do LFM2.5-VL real: imagem 256, patch 16 -> 256
+    // patches, unshuffle x2 -> 64 tokens.
+    CHECA(il.image_tokens_default() == 64);
+
+    // 1.4.3 — a ordem ANTIGA (PyTorch) tem que continuar sendo
+    // recusada: patch_embd [64, 3, 4, 4] não é formato GGUF.
+    escreve_mmproj_minimo(base + "/patch-ordem-antiga.gguf", "lfm2", false,
+                          {64, 3, 4, 4}, {128, 64});
+    MmprojInfo io;
+    CHECA(load_mmproj(base + "/patch-ordem-antiga.gguf", io, err));
+    CHECA(!io.valid);
+    bool achou_patch = false;
+    for (auto& p : io.problems) if (p.find("patch_embd") != std::string::npos) achou_patch = true;
+    CHECA(achou_patch);
+    // Saída do projetor na ordem antiga também é recusada:
+    // mm.2 GGUF [64, 128] tem saída dims[1] = 128, não 64.
+    escreve_mmproj_minimo(base + "/mm2-ordem-antiga.gguf", "lfm2", false,
+                          {4, 4, 3, 64}, {64, 128});
+    MmprojInfo im;
+    CHECA(load_mmproj(base + "/mm2-ordem-antiga.gguf", im, err));
+    CHECA(!im.valid);
+    bool achou_mm = false;
+    for (auto& p : im.problems) if (p.find("projetor") != std::string::npos) achou_mm = true;
+    CHECA(achou_mm);
 
     // Arquivo que não é mmproj: arch gpt2 -> load_mmproj devolve false.
     escreve_gguf_minimo(base + "/nao-mmproj.gguf", "gpt2");

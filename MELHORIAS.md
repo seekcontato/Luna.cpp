@@ -951,7 +951,10 @@ Fontes consultadas em 2026-12-05: llama.cpp `tools/mtmd/clip.cpp`
 / `clip-impl.h` (metadados `clip.*`, `PROJECTOR_TYPE_*`, tensores
 `v.*`/`mm.*`), `convert_hf_to_gguf.py` (`VisionProjectorType`),
 documentação do `libmtmd`, e a página do LFM2.5-VL-450M
-(SigLIP2, 12 camadas, hidden 768, patch 16).
+(SigLIP2 NaFlex — ver correção na §11.6: o encoder do
+LFM2.5-VL é o SigLIP2 NaFlex 400M, 27 camadas, hidden 1152,
+patch 16; o valor "12 camadas, hidden 768" que estava aqui
+era o SigLIP2-B/16, outro encoder).
 
 Um mmproj é um GGUF à parte, `general.architecture = "clip"`, com:
 
@@ -992,7 +995,8 @@ celular dele, `/storage/emulated/0/Modelos`, não nesta máquina):
 ### 11.2 Por que a visão real NÃO foi implementada nesta entrega
 
 1. **Encoder ViT completo é grande e não validável aqui:** o
-   SigLIP2 NaFlex tem patch conv, 12 camadas de atenção+MLP GELU,
+   SigLIP2 NaFlex tem patch conv, 27 camadas de atenção+MLP GELU
+   (corrigido na §11.6 — antes dizia 12, que era o SigLIP2-B),
    posição bicúbica redimensionada por imagem, resolução variável
    com tiling 512 e pixel-unshuffle — e o mapeamento exato de
    tensores só se confirma contra um mmproj real, que não está
@@ -1087,3 +1091,87 @@ celular dele, `/storage/emulated/0/Modelos`, não nesta máquina):
    LFM2.5-VL-450M + mmproj (o mais leve) e uma foto real,
    conferindo se a descrição bate com a imagem — só aí a versão
    vira 1.5.0.
+
+### 11.6 Correção do validador de mmproj — versão 1.4.3 (2026-12-05)
+
+**O bug, no Termux do Sergio:** `./build/luna mmproj
+/storage/emulated/0/Modelos/mmproj-LFM2.5-VL-1.6b-Q8_0.gguf`
+marcou o mmproj OFICIAL do LFM2.5-VL-1.6B (556 MB, 441 tensores)
+como **INVÁLIDO**, com 3 problemas em `v.patch_embd.weight`:
+dims incompatíveis com embedding_length (1152), patch (3)
+diferente de 16, e canais diferentes de 3. O arquivo estava
+certo; o validador estava lendo as dims ao contrário.
+
+**Causa — ordem das dims no GGUF:** as dims de um tensor GGUF
+são o REVERSO da ordem do PyTorch. É assim que o resto do luna
+já lê (ex: `token_embd.weight` tem dims[0] = hidden,
+dims[1] = vocab) e é assim que o `convert_hf_to_gguf.py` grava
+o patch_embedding do LFM2-VL (no código dele:
+`data_torch.view(..., 16, 16, 3).permute(0, 3, 1, 2)`, e o
+escritor GGUF inverte as dims na hora de gravar). O validador
+da 1.4.2 lia na ordem PyTorch — dims[0] = hidden, dims[1] = 3,
+dims[2] = patch — e o arquivo real tem dims GGUF
+`[16, 16, 3, 1152]`, então os 3 testes falhavam de uma vez:
+dims[0]=16 ≠ 1152, dims[2]=3 ≠ 16 e dims[1]=16 ≠ 3. O gerador
+de teste (`tools/gerar_mmproj_teste.py`) e o fixture dos testes
+unitários escreviam as dims na mesma ordem errada, por isso o
+bug não aparecia nos testes: validador e gerador erravam juntos.
+
+**Formato correto (ordem GGUF):**
+
+| Tensor | Dims GGUF | Ex: LFM2.5-VL-1.6B |
+|---|---|---|
+| `v.patch_embd.weight` | `[patch, patch, 3, embedding_length]` | `[16, 16, 3, 1152]` |
+| `mm.N.weight` (2D) | `[entrada, saída]` (saída = dims[1]) | `mm.2`: `[*, 2048]` |
+| `v.position_embd.weight` | `[embedding_length, n_patches]` | `[1152, 256]` |
+
+**O que mudou na 1.4.3:**
+
+- `src/mmproj.cpp`: `v.patch_embd.weight` agora exige 4 dims e
+  confere dims[3] = embedding_length, dims[0] = dims[1] =
+  patch_size e dims[2] = 3 canais, com a mensagem mostrando as
+  dims reais do arquivo e qual eixo é qual; a saída do projetor
+  (`mm.N.weight`, maior N) passa a ser lida em dims[1] (antes
+  dims[0]) — no LFM2.5-VL-1.6B o mm.2 é quadrado [2048, 2048],
+  por isso esse segundo erro não aparecia no arquivo real, mas
+  em projetores não-quadrados ele invalidaria (ou aceitaria) o
+  arquivo errado. O resto da validação não mudou: um mmproj
+  inválido de propósito (`--ruim`) continua sendo recusado.
+- Rótulo do encoder do tipo `lfm2` corrigido: SigLIP2 NaFlex
+  **27 camadas, hidden 1152, patch 16** (o valor antigo, 12
+  camadas / hidden 768, era o SigLIP2-B/16, outro encoder).
+  Fontes: config do LiquidAI/LFM2.5-VL-3B (encoder SigLIP2,
+  27 camadas, width 1152, patch 16) e o próprio mmproj real do
+  Sergio (block_count 27, embedding_length 1152, FF 4304,
+  16 heads). O que vale é o metadata do arquivo (a linha
+  "torre de visao" do relatório); o rótulo só diz qual encoder
+  o tipo `lfm2` implica. As §§11.1 e 11.2 foram corrigidas junto.
+- `tools/gerar_mmproj_teste.py` e o fixture
+  `escreve_mmproj_minimo()` dos testes passam a escrever as
+  dims na ordem GGUF correta (patch_embd, position_embd,
+  ffn_up/down, mm.1/mm.2).
+- **Versão:** `luna-lite 1.4.3` (`--version`, README, esta
+  seção). A visão continua NÃO funcionando — só a validação
+  foi corrigida. Não publicado no GitHub — código pronto só
+  localmente.
+
+**Testes novos (em `teste_mmproj()`):** um mmproj sintético com
+as dims reais do LFM2.5-VL-1.6B (patch_embd `[16, 16, 3, 1152]`,
+projection_dim 2048, embedding_length 1152, patch 16, imagem
+256, FF 4304, 16 heads, 64 tokens por imagem) valida OK, com o
+rótulo do encoder contendo "27" e "1152" e compatibilidade com
+o LLM lfm2 hidden 2048; um patch_embd na ordem PyTorch antiga
+`[64, 3, 4, 4]` é recusado; e um mm.2 na ordem antiga
+`[64, 128]` (saída 128, não 64) é recusado.
+
+**Verificação (observada):** build do zero (Release, `-Wall
+-Wextra`, `LUNA_BUILD_TESTS=ON`, log em `/tmp/luna143-build.log`):
+**0 erros, 0 warnings**; testes unitários (`./build/luna_testes`):
+**327 verificações, 0 falhas** (eram 312 na 1.4.2; +15 novas);
+`luna mmproj` no sintético válido → OK, exit 0; `--ruim` →
+INVÁLIDO, exit 2; sem regressão — `scan` acha os 2 modelos
+locais, `validate` OK em Qwen2.5-0.5B e mini-gpt-teste, e `run`
+em texto no Qwen2.5 respondeu "Olá! Como posso ajudar você
+hoje" (10 tokens). O mmproj real do Sergio não está nesta
+máquina — a confirmação dele no Termux (`luna mmproj` no arquivo
+de 556 MB) é o teste que falta, e deve dar OK agora.

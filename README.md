@@ -1,8 +1,11 @@
 # luna-lite
 
-> Versão 1.4.2 — base do projetor de visão (mmproj): validador,
-> `luna mmproj` e pipeline do `luna describe` — a visão em si ainda
-> NÃO funciona (2026-12-05). Ver [MELHORIAS.md](MELHORIAS.md) §11.
+> Versão 1.4.3 — correção do validador de mmproj: dims GGUF de
+> `v.patch_embd.weight` lidas na ordem certa (o mmproj real do
+> LFM2.5-VL-1.6B era marcado como inválido à toa) e encoder
+> SigLIP2 NaFlex corrigido para 27 camadas / hidden 1152 — a visão
+> em si ainda NÃO funciona (2026-12-05). Ver [MELHORIAS.md](MELHORIAS.md) §11.6.
+> A 1.4.2 continua documentada lá (§11): base do projetor de visão.
 > A 1.4.1 continua documentada lá (§10): pasta "Modelos" do Android
 > na busca padrão do scan (2026-12-05).
 > A 1.4.0 continua documentada lá (§9): execução automática por seleção
@@ -200,7 +203,7 @@ O jeito mais simples — um comando só, uma pergunta, uma resposta:
 ./build/luna run qwen2.5 "explica o que é recursão em uma frase"
 ```
 
-## Visão (mmproj) — base na 1.4.2, a visão em si ainda NÃO funciona
+## Visão (mmproj) — base na 1.4.2, corrigida na 1.4.3, a visão em si ainda NÃO funciona
 
 Um modelo VL (ex: LFM2.5-VL-1.6B) precisa de **dois** arquivos: o
 modelo de linguagem e o projetor de visão (`mmproj-*.gguf`, arch
@@ -209,10 +212,18 @@ imagem para o espaço do LLM. Sem o mmproj certo, o modelo VL roda
 só texto no luna — foi o que aconteceu com o LFM2.5-VL-1.6B no
 Termux ("Olá! Como posso ajudar?").
 
-O que o luna 1.4.2 **faz**: valida o mmproj e o par modelo+mmproj,
+O que o luna 1.4.3 **faz**: valida o mmproj e o par modelo+mmproj,
 com diagnóstico em português. O que ele **não faz**: rodar o encoder
 de visão nem decodificar a foto — então **não descreve imagem
 nenhuma ainda**. Detalhes e o que falta: MELHORIAS.md §11.
+
+Na 1.4.3, o validador foi corrigido: as dims de `v.patch_embd.weight`
+são lidas na ordem GGUF (`[patch, patch, 3, embedding_length]` — ex:
+LFM2.5-VL-1.6B é `[16, 16, 3, 1152]`), e não na ordem PyTorch. Antes,
+o mmproj oficial do LFM2.5-VL-1.6B era marcado como INVÁLIDO com 3
+problemas falsos. O encoder esperado do tipo `lfm2` também foi
+corrigido: SigLIP2 NaFlex, 27 camadas, hidden 1152 (o valor antigo,
+12 camadas / hidden 768, era o SigLIP2-B, outro encoder).
 
 ```bash
 # Validar um mmproj (e o par com um LLM, se passar --modelo):

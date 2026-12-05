@@ -19,7 +19,11 @@ namespace luna {
 // O que este módulo FAZ (1.4.2):
 //   - lê e valida o mmproj: metadados `clip.*`, tipo do projetor
 //     (`clip.projector_type`), configuração da torre de visão e
-//     inventário de tensores, com diagnóstico em pt-BR;
+//     inventário de tensores, com diagnóstico em pt-BR. As dims dos
+//     tensores são lidas na ordem GGUF (reversa do PyTorch): ex,
+//     v.patch_embd.weight é [patch, patch, 3, embedding_length]
+//     (corrigido na 1.4.3 — antes lia na ordem PyTorch e marcava o
+//     mmproj real do LFM2.5-VL-1.6B como inválido);
 //   - diz qual família de LLM o projetor espera (ex: `lfm2` espera
 //     um LLM `lfm2`) e se o par modelo+mmproj é compatível, inclusive
 //     conferindo a dimensão de saída do projetor com o hidden do LLM;
@@ -29,8 +33,10 @@ namespace luna {
 //     largura/altura, sem decodificar pixels.
 // O que este módulo NÃO FAZ (1.4.2) — e o `luna describe` diz isso
 // em vez de fingir que funciona:
-//   - NÃO roda o encoder de visão (ViT SigLIP2 NaFlex: 12 camadas,
-//     patch conv, posição bicúbica por imagem, resolução variável +
+//   - NÃO roda o encoder de visão (ViT SigLIP2 NaFlex 400M: 27
+//     camadas, hidden 1152, patch 16 — corrigido na 1.4.3; o valor
+//     antigo, 12 camadas / hidden 768, era o SigLIP2-B, outro
+//     encoder —, posição bicúbica por imagem, resolução variável +
 //     tiling, pixel-unshuffle, MLP GELU). Não há nenhum mmproj real
 //     nesta máquina para validar o mapeamento exato de tensores
 //     contra o clip.cpp do llama.cpp, e um encoder errado geraria

@@ -68,10 +68,19 @@ LLM_HIDDEN = 64  # saida do projetor (mm.2) = hidden do LLM de teste
 
 
 def gerar(saida, projetor="lfm2", ruim=False, llm_hidden=LLM_HIDDEN):
-    tensores = []  # (nome, dims)
-    tensores.append(("v.patch_embd.weight", [EMB, 3, PATCH, PATCH]))
+    # ATENÇÃO (1.4.3): as dims aqui são as dims GGUF, ou seja, o
+    # REVERSO da ordem PyTorch. Um linear PyTorch [saida, entrada]
+    # vira GGUF [entrada, saida]; uma conv PyTorch
+    # [saida, canais, altura, largura] vira GGUF
+    # [largura, altura, canais, saida]. O gerador antigo escrevia na
+    # ordem PyTorch e o validador antigo lia nessa ordem — os dois
+    # erravam juntos e o mmproj real do LFM2.5-VL-1.6B
+    # (v.patch_embd.weight GGUF [16, 16, 3, 1152]) era marcado
+    # como INVÁLIDO. Aqui as dims já saem na ordem GGUF correta.
+    tensores = []  # (nome, dims GGUF)
+    tensores.append(("v.patch_embd.weight", [PATCH, PATCH, 3, EMB]))
     tensores.append(("v.patch_embd.bias", [EMB]))
-    tensores.append(("v.position_embd.weight", [(IMG // PATCH) ** 2, EMB]))
+    tensores.append(("v.position_embd.weight", [EMB, (IMG // PATCH) ** 2]))
     camadas = LAYERS if not ruim else 1  # --ruim: falta a camada 1
     for i in range(camadas):
         p = f"v.blk.{i}."
@@ -81,14 +90,14 @@ def gerar(saida, projetor="lfm2", ruim=False, llm_hidden=LLM_HIDDEN):
         tensores.append((p + "attn_out.weight", [EMB, EMB]))
         tensores.append((p + "ln1.weight", [EMB]))
         tensores.append((p + "ln2.weight", [EMB]))
-        tensores.append((p + "ffn_up.weight", [FF, EMB]))
-        tensores.append((p + "ffn_down.weight", [EMB, FF]))
+        tensores.append((p + "ffn_up.weight", [EMB, FF]))
+        tensores.append((p + "ffn_down.weight", [FF, EMB]))
     tensores.append(("v.post_ln.weight", [EMB]))
     # Projetor LFM2: pixel-unshuffle x2 -> 64*4 = 256 entradas.
     tensores.append(("mm.input_norm.weight", [EMB * 4]))
-    tensores.append(("mm.1.weight", [PROJ_HIDDEN, EMB * 4]))
+    tensores.append(("mm.1.weight", [EMB * 4, PROJ_HIDDEN]))
     tensores.append(("mm.1.bias", [PROJ_HIDDEN]))
-    tensores.append(("mm.2.weight", [llm_hidden, PROJ_HIDDEN]))
+    tensores.append(("mm.2.weight", [PROJ_HIDDEN, llm_hidden]))
     tensores.append(("mm.2.bias", [llm_hidden]))
 
     meta = bytearray()
