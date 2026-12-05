@@ -31,23 +31,11 @@ namespace luna {
 //     par modelo+mmproj precisa, aproximadamente;
 //   - lê só o CABEÇALHO de uma imagem (PNG/JPEG/BMP/PPM) para obter
 //     largura/altura, sem decodificar pixels.
-// O que este módulo NÃO FAZ (1.4.2) — e o `luna describe` diz isso
-// em vez de fingir que funciona:
-//   - NÃO roda o encoder de visão (ViT SigLIP2 NaFlex 400M: 27
-//     camadas, hidden 1152, patch 16 — corrigido na 1.4.3; o valor
-//     antigo, 12 camadas / hidden 768, era o SigLIP2-B, outro
-//     encoder —, posição bicúbica por imagem, resolução variável +
-//     tiling, pixel-unshuffle, MLP GELU). Não há nenhum mmproj real
-//     nesta máquina para validar o mapeamento exato de tensores
-//     contra o clip.cpp do llama.cpp, e um encoder errado geraria
-//     embeddings errados em silêncio;
-//   - NÃO decodifica pixels de foto (PNG/JPEG precisariam de um
-//     decodificador de zlib/JPEG, centenas de linhas, sem dependência
-//     externa — não coube com segurança nesta entrega);
-//   - NÃO injeta embeddings de imagem no LLM: os backends só têm
-//     `forward(token, pos)` — não existe `forward_embd()` — e os
-//     modelos VL usam tokens especiais `<image>` próprios de cada
-//     família. Ver MELHORIAS.md §11 para o que falta.
+// O que este módulo NÃO FAZ — a visão em si mora em
+// include/luna/vision.h (encoder SigLIP2 + projetor, 1.5.0):
+// este arquivo só valida o mmproj. O `luna describe` usa o
+// encoder de vision.h e injeta os embeddings com forward_embd().
+// Ver MELHORIAS.md §12 para o que funciona e o que falta.
 // -----------------------------------------------------------------------------
 
 struct MmprojVision {
@@ -66,6 +54,14 @@ struct MmprojVision {
     float eps = 0.f;                // clip.vision.attention.layer_norm_epsilon
     std::vector<float> image_mean;  // clip.vision.image_mean (3 valores)
     std::vector<float> image_std;   // clip.vision.image_std (3 valores)
+    // Tiling do LFM2.5-VL (1.5.1; metadados preproc_* do mmproj, com
+    // os padrões do processor_config.json quando ausentes):
+    int   min_image_tokens = 64;    // clip.vision.image_min_pixels / (patch*scale)^2
+    int   max_image_tokens = 256;   // clip.vision.image_max_pixels / (patch*scale)^2
+    int   min_tiles = 2;            // clip.vision.preproc_min_tiles
+    int   max_tiles = 10;           // clip.vision.preproc_max_tiles
+    int   tile_size = 512;          // clip.vision.preproc_tile_size
+    float max_pixels_tolerance = 2.0f;  // clip.vision.preproc_max_pixels_tolerance
 };
 
 struct MmprojInfo {
@@ -87,6 +83,10 @@ struct MmprojInfo {
     // Quantos tokens de imagem uma foto W x H vira (patches depois do
     // pixel-unshuffle). -1 quando não dá pra calcular (patch_size <= 0).
     int image_tokens(int w, int h) const;
+    // Tokens de UMA vista de tiling (tile_size x tile_size). -1 quando
+    // não dá pra calcular. O total com tiling (tiles + thumbnail) é
+    // plan_lfm2_tiling() (vision.h) — o `luna describe` usa ele.
+    int tile_tokens() const;
     // Mesmo cálculo para a image_size declarada no arquivo (0 = variável:
     // usa 256, o tamanho do encoder do LFM2.5-VL-450M, como referência).
     int image_tokens_default() const;

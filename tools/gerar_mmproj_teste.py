@@ -16,6 +16,10 @@ Uso:
   --ruim gera um arquivo inválido de propósito (tipo de projetor
   desconhecido e camadas do encoder faltando): o `luna mmproj`
   deve RECUSAR com o motivo em pt-BR.
+  --fill F preenche os pesos com um padrão determinístico
+  (F * ((i % 7) + 1)) em vez de zeros: com pesos zerados, qualquer
+  imagem gera os mesmos embeddings; com --fill, imagens diferentes
+  geram embeddings diferentes (é o que o teste de visão verifica).
 """
 import argparse
 import struct
@@ -67,7 +71,7 @@ PROJ_HIDDEN = 128
 LLM_HIDDEN = 64  # saida do projetor (mm.2) = hidden do LLM de teste
 
 
-def gerar(saida, projetor="lfm2", ruim=False, llm_hidden=LLM_HIDDEN):
+def gerar(saida, projetor="lfm2", ruim=False, llm_hidden=LLM_HIDDEN, fill=0.0):
     # ATENÇÃO (1.4.3): as dims aqui são as dims GGUF, ou seja, o
     # REVERSO da ordem PyTorch. Um linear PyTorch [saida, entrada]
     # vira GGUF [entrada, saida]; uma conv PyTorch
@@ -118,7 +122,15 @@ def gerar(saida, projetor="lfm2", ruim=False, llm_hidden=LLM_HIDDEN):
     _meta_f32(meta, "clip.vision.attention.layer_norm_epsilon", 1e-5)
     _meta_array_f32(meta, "clip.vision.image_mean", [0.5, 0.5, 0.5])
     _meta_array_f32(meta, "clip.vision.image_std", [0.5, 0.5, 0.5])
-    n_meta = 17
+    # Tiling do LFM2.5-VL (1.5.1): total_factor do sintético é 8
+    # (patch 4 x scale 2), então 64 tokens = 4096 px e 256 = 16384 px.
+    _meta_u32(meta, "clip.vision.preproc_min_tiles", 2)
+    _meta_u32(meta, "clip.vision.preproc_max_tiles", 10)
+    _meta_u32(meta, "clip.vision.preproc_tile_size", 512)
+    _meta_f32(meta, "clip.vision.preproc_max_pixels_tolerance", 2.0)
+    _meta_u32(meta, "clip.vision.image_min_pixels", 4096)
+    _meta_u32(meta, "clip.vision.image_max_pixels", 16384)
+    n_meta = 23
 
     infos = bytearray()
     offset = 0
@@ -151,7 +163,10 @@ def gerar(saida, projetor="lfm2", ruim=False, llm_hidden=LLM_HIDDEN):
         pos = len(corpo) + off
         if len(dados) < pos:
             dados += b"\x00" * (pos - len(dados))
-        dados += b"\x00" * (4 * n)
+        if fill > 0:
+            dados += struct.pack("<%df" % n, *[fill * ((i % 7) + 1) for i in range(n)])
+        else:
+            dados += b"\x00" * (4 * n)
 
     with open(saida, "wb") as f:
         f.write(bytes(dados))
@@ -167,14 +182,19 @@ def main():
                     help="gera um mmproj invalido de proposito")
     ap.add_argument("--llm-hidden", type=int, default=LLM_HIDDEN,
                     help="hidden do LLM com o qual o projetor e compativel (padrao: 64)")
+    ap.add_argument("--fill", type=float, default=0.0,
+                    help="preenche os pesos com fill*((i%%7)+1) em vez de zeros (padrao: 0 = zeros)")
     args = ap.parse_args()
     projetor = "tipo-xyz" if args.projetor == "desconhecido" else args.projetor
-    tamanho, n_tensores = gerar(args.saida, projetor, args.ruim, args.llm_hidden)
+    tamanho, n_tensores = gerar(args.saida, projetor, args.ruim, args.llm_hidden, args.fill)
     print(f"mmproj de teste gerado: {args.saida}")
-    print(f"  projetor: {projetor} | ruim: {args.ruim}")
+    print(f"  projetor: {projetor} | ruim: {args.ruim} | fill: {args.fill}")
     print(f"  tamanho: {tamanho} bytes | tensores: {n_tensores} | "
           f"encoder: {LAYERS} camadas, hidden {EMB}, patch {PATCH}, imagem {IMG}")
-    print("  pesos zerados (F32): serve para validar, nao para ver imagem.")
+    if args.fill > 0:
+        print(f"  pesos com fill {args.fill} (padrao deterministico): imagens diferentes geram embeddings diferentes.")
+    else:
+        print("  pesos zerados (F32): serve para validar, nao para ver imagem.")
     return 0
 
 

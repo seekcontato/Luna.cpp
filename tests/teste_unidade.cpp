@@ -10,12 +10,16 @@
 // o teste de GGUF corrompido escreve arquivos temporários em /tmp.
 #include "luna/gguf.h"
 #include "luna/mmproj.h"
+#include "luna/vision.h"
+#include "luna/jpeg.h"
 #include "luna/backend.h"
 #include "luna/models.h"
 #include "luna/quant.h"
 #include "luna/tokenizer.h"
 #include "luna/sampler.h"
 #include "luna/brain.h"
+#include "jpeg_fixtures.h"
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -372,12 +376,17 @@ static void teste_quantizacoes() {
         CHECA(y2[0] == -4.f && y2[1] == -3.f);
     }
     {   // Q8_K: d=2.0f (float32), qs 3 -> 6.0, -2 -> -4.0
-        std::vector<uint8_t> b(292, 0);
+        // n=300 cobre 2 blocos de 256: o buffer PRECISA ter 2 blocos
+        // (2*292 bytes) — antes só tinha 1 e a leitura do 2º bloco
+        // saía do heap (o ASan pegou; em Release passava por sorte).
+        std::vector<uint8_t> b(2 * 292, 0);
         b[0] = 0x00; b[1] = 0x00; b[2] = 0x00; b[3] = 0x40;
         b[4] = 0x03; b[5] = 0xFE;
+        b[292 + 0] = 0x00; b[292 + 1] = 0x00; b[292 + 2] = 0x80; b[292 + 3] = 0x3F;  // d=1.0f
+        b[292 + 4] = 0x07;  // qs[0]=7 -> 7.0
         std::vector<float> y(300, -9.f);
         dequant_q8_K(b.data(), y.data(), 300);
-        bool ok = y[0] == 6.0f && y[1] == -4.0f;
+        bool ok = y[0] == 6.0f && y[1] == -4.0f && y[256] == 7.0f;
         for (int i = 0; i < 300; ++i) if (!std::isfinite(y[i])) ok = false;
         CHECA(ok);
     }
@@ -644,7 +653,14 @@ static void escreve_mmproj_minimo(const std::string& caminho, const std::string&
                                   std::vector<uint64_t> patch_dims = {4, 4, 3, 64},
                                   std::vector<uint64_t> mm2_dims = {128, 64},
                                   int emb = 64, int patch = 4, int img = 16, int proj = 64,
-                                  int ff = 128, int heads = 2) {
+                                  int ff = 128, int heads = 2,
+                                  float fill = 0.f) {
+    // `fill` > 0: os pesos saem com um padrão determinístico
+    // (fill * ((i % 7) + 1)) em vez de zeros — é o que o teste de
+    // visão usa para provar que o sinal da imagem atravessa o
+    // encoder (com pesos zerados, qualquer imagem daria os mesmos
+    // embeddings). O padrão varia por elemento para a LayerNorm não
+    // zerar o sinal (pesos constantes virariam zero na normalização).
     // Fixture mínimo: os tensores de bloco (attn/ffn) são só de
     // existência (o validador não checa as dims deles) e por isso
     // ficam pequenos mesmo quando `emb` é grande — o que este
@@ -693,13 +709,14 @@ static void escreve_mmproj_minimo(const std::string& caminho, const std::string&
     tens.push_back({"mm.2.weight", mm2_dims});
     tens.push_back({"mm.2.bias", {(uint64_t)proj}});
 
-    // Metadados (17 chaves).
+    // Metadados (23 chaves; as 6 últimas são o tiling do LFM2.5-VL,
+    // 1.5.1 — total_factor do sintético é 8, então 64 tokens = 4096 px).
     std::vector<std::pair<std::string, std::string>> dummy;  // (só para contar)
     (void)dummy;
     f.write("GGUF", 4);
     u32(3);
     u64(tens.size());
-    u64(17);
+    u64(23);
     meta_str("general.architecture", "clip");
     meta_str("general.name", "mmproj-teste");
     meta_str("clip.projector_type", ruim ? "tipo-xyz" : projetor);
@@ -717,6 +734,12 @@ static void escreve_mmproj_minimo(const std::string& caminho, const std::string&
     meta_f32("clip.vision.attention.layer_norm_epsilon", 1e-5f);
     meta_arr_f32("clip.vision.image_mean", {0.5f, 0.5f, 0.5f});
     meta_arr_f32("clip.vision.image_std", {0.5f, 0.5f, 0.5f});
+    meta_u32("clip.vision.preproc_min_tiles", 2);
+    meta_u32("clip.vision.preproc_max_tiles", 10);
+    meta_u32("clip.vision.preproc_tile_size", 512);
+    meta_f32("clip.vision.preproc_max_pixels_tolerance", 2.0f);
+    meta_u32("clip.vision.image_min_pixels", 4096);
+    meta_u32("clip.vision.image_max_pixels", 16384);
 
     // Infos dos tensores, com offsets alinhados em 32.
     std::vector<uint64_t> offs;
@@ -752,8 +775,11 @@ static void escreve_mmproj_minimo(const std::string& caminho, const std::string&
             std::vector<char> pad(alvo - agora, 0);
             f.write(pad.data(), (std::streamsize)pad.size());
         }
-        std::vector<char> zeros(tamanhos[i], 0);
-        f.write(zeros.data(), (std::streamsize)zeros.size());
+        size_t n_floats = tamanhos[i] / 4;
+        std::vector<float> vals(n_floats);
+        for (size_t k = 0; k < n_floats; ++k)
+            vals[k] = fill > 0.f ? fill * (float)((k % 7) + 1) : 0.f;
+        f.write((const char*)vals.data(), (std::streamsize)tamanhos[i]);
     }
 }
 
@@ -785,6 +811,14 @@ static void teste_mmproj() {
     CHECA(info.image_tokens_default() == 4);
     CHECA(info.image_tokens(32, 16) == 8);
     CHECA(info.image_tokens(3, 3) == -1);  // menor que um patch
+    // 1.5.1 — tiling do LFM2.5-VL: os metadados preproc_* saem do
+    // arquivo (ou os padrões quando o mmproj é antigo); tile 512
+    // com patch 4 e scale 2 dá (512/4/2)^2 = 4096 tokens/tile.
+    CHECA(info.vision.min_tiles == 2 && info.vision.max_tiles == 10);
+    CHECA(info.vision.tile_size == 512);
+    CHECA(std::fabs(info.vision.max_pixels_tolerance - 2.0f) < 1e-6f);
+    CHECA(info.vision.min_image_tokens == 64 && info.vision.max_image_tokens == 256);
+    CHECA(info.tile_tokens() == 4096);
     CHECA(info.file_bytes > 0);
 
     // Compatibilidade do par: lfm2 + hidden 64 ok; hidden errado e
@@ -904,6 +938,479 @@ static void teste_mmproj() {
     fs::remove_all(base, ec);
 }
 
+
+static bool todos_finitos(const std::vector<float>& v) {
+    for (float x : v) if (!std::isfinite(x)) return false;
+    return true;
+}
+
+static void teste_jpeg() {
+    // Decodificador JPEG baseline (1.5.1): os fixtures são JPEGs de
+    // verdade (gerados por tools/gerar_jpeg_teste.py, embutidos em
+    // tests/jpeg_fixtures.h). Os pixels esperados foram conferidos
+    // contra o PIL na geração; a tolerância cobre a diferença entre
+    // a IDCT float do luna e a do libjpeg (±4 em 4:4:4/cinza, ±6 em
+    // 4:2:0 com upsampling por vizinho mais próximo).
+    const std::string base = "/tmp/luna_testes_jpeg";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base);
+    auto escreve = [&](const std::string& nome, const unsigned char* dados, size_t n) {
+        std::ofstream f(base + "/" + nome, std::ios::binary);
+        f.write((const char*)dados, (std::streamsize)n);
+    };
+    auto perto = [](int a, int b, int tol) { return std::abs(a - b) <= tol; };
+    auto px = [](const ImagePixels& im, int x, int y, int c) {
+        return (int)im.rgb[((size_t)y * im.w + (size_t)x) * 3 + c];
+    };
+    ImagePixels im;
+    std::string err;
+
+    // 4:4:4, 8x8, vermelho sólido (PIL, q95): tudo ~ (255, 0, 0).
+    escreve("444.jpg", kJpeg444_8x8, sizeof(kJpeg444_8x8));
+    CHECA(decode_image(base + "/444.jpg", im, err));
+    CHECA(im.w == 8 && im.h == 8);
+    {
+        bool ok = true;
+        for (int y = 0; y < 8 && ok; ++y)
+            for (int x = 0; x < 8 && ok; ++x)
+                ok = perto(px(im, x, y, 0), 255, 4) && perto(px(im, x, y, 1), 0, 4) &&
+                     perto(px(im, x, y, 2), 0, 4);
+        CHECA(ok);
+    }
+    // 4:2:0, 16x16, gradiente (PIL, q90): amostras conferidas com o PIL.
+    // Tolerância ±12 (não ±4): o luna faz upsampling de croma por
+    // vizinho mais próximo e o libjpeg usa o "fancy upsampling"
+    // (filtro triangular) — num gradiente, os dois diferem em até
+    // ~meio passo de croma por pixel, o que dá ~9 no RGB. É uma
+    // diferença documentada do algoritmo (ver jpeg.h), não erro de
+    // decodificação: os cantos (0,0) e (15,15) batem em ±6.
+    escreve("420.jpg", kJpeg420_16x16, sizeof(kJpeg420_16x16));
+    CHECA(decode_image(base + "/420.jpg", im, err));
+    CHECA(im.w == 16 && im.h == 16);
+    CHECA(perto(px(im, 0, 0, 0), 4, 6) && perto(px(im, 0, 0, 1), 40, 6) && perto(px(im, 0, 0, 2), 190, 6));
+    CHECA(perto(px(im, 7, 8, 0), 115, 12) && perto(px(im, 7, 8, 1), 40, 12) && perto(px(im, 7, 8, 2), 123, 12));
+    CHECA(perto(px(im, 15, 15, 0), 250, 6) && perto(px(im, 15, 15, 1), 40, 6) && perto(px(im, 15, 15, 2), 51, 6));
+    CHECA(perto(px(im, 3, 12, 0), 51, 12) && perto(px(im, 3, 12, 1), 40, 12) && perto(px(im, 3, 12, 2), 171, 12));
+    // Cinza, 8x8, gradiente (PIL, q95): R=G=B em cada pixel.
+    escreve("cinza.jpg", kJpegCinza_8x8, sizeof(kJpegCinza_8x8));
+    CHECA(decode_image(base + "/cinza.jpg", im, err));
+    CHECA(im.w == 8 && im.h == 8);
+    CHECA(perto(px(im, 0, 0, 0), 0, 4) && px(im, 0, 0, 0) == px(im, 0, 0, 1) && px(im, 0, 0, 1) == px(im, 0, 0, 2));
+    CHECA(perto(px(im, 4, 4, 0), 145, 4) && px(im, 4, 4, 0) == px(im, 4, 4, 1) && px(im, 4, 4, 1) == px(im, 4, 4, 2));
+    CHECA(perto(px(im, 7, 7, 0), 255, 4) && px(im, 7, 7, 0) == px(im, 7, 7, 1) && px(im, 7, 7, 1) == px(im, 7, 7, 2));
+    // Restart (codificador próprio, 4:2:0, 34x18, RST a cada 2 MCUs,
+    // tamanho ímpar). Interior das metades: preciso (±6). Na borda
+    // entre as metades (x=16/17) o pixel é uma mistura vermelho/azul
+    // e o valor exato depende do upsampling de croma (vizinho mais
+    // próximo no luna, triangular no libjpeg): confere só que é uma
+    // mistura (R e B altos, G baixo) em vez do valor exato — a borda
+    // exata é conferida no fixture 4:4:4 abaixo, sem upsampling.
+    escreve("restart.jpg", kJpegRestart_34x18, sizeof(kJpegRestart_34x18));
+    CHECA(decode_image(base + "/restart.jpg", im, err));
+    CHECA(im.w == 34 && im.h == 18);
+    CHECA(perto(px(im, 4, 9, 0), 254, 6) && perto(px(im, 4, 9, 1), 0, 6) && perto(px(im, 4, 9, 2), 0, 6));
+    CHECA(perto(px(im, 29, 9, 0), 0, 6) && perto(px(im, 29, 9, 1), 1, 6) && perto(px(im, 29, 9, 2), 254, 6));
+    CHECA(px(im, 16, 0, 0) > 100 && px(im, 16, 0, 0) < 220 && px(im, 16, 0, 2) > 80 &&
+          px(im, 16, 0, 2) < 190 && px(im, 16, 0, 1) < 60);
+    CHECA(px(im, 17, 17, 0) > 40 && px(im, 17, 17, 0) < 140 && px(im, 17, 17, 2) > 90 &&
+          px(im, 17, 17, 2) < 180 && px(im, 17, 17, 1) < 30);
+    // Restart 4:4:4 (mesma imagem): sem upsampling, a borda é exata.
+    escreve("restart444.jpg", kJpegRestart444_34x18, sizeof(kJpegRestart444_34x18));
+    CHECA(decode_image(base + "/restart444.jpg", im, err));
+    CHECA(im.w == 34 && im.h == 18);
+    CHECA(perto(px(im, 4, 9, 0), 254, 4) && perto(px(im, 4, 9, 1), 0, 4) && perto(px(im, 4, 9, 2), 0, 4));
+    CHECA(perto(px(im, 29, 9, 0), 0, 4) && perto(px(im, 29, 9, 1), 0, 4) && perto(px(im, 29, 9, 2), 254, 4));
+    CHECA(perto(px(im, 16, 0, 0), 254, 4) && perto(px(im, 16, 0, 1), 3, 4) && perto(px(im, 16, 0, 2), 0, 4));
+    CHECA(perto(px(im, 17, 17, 0), 0, 4) && perto(px(im, 17, 17, 1), 0, 4) && perto(px(im, 17, 17, 2), 253, 4));
+    // Progressivo: recusado com mensagem clara (não é baseline).
+    escreve("prog.jpg", kJpegProgressivo_8x8, sizeof(kJpegProgressivo_8x8));
+    CHECA(!decode_image(base + "/prog.jpg", im, err));
+    CHECA(err.find("progressivo") != std::string::npos);
+    // Truncado (metade do fixture 4:4:4): recusado, sem crash.
+    {
+        std::ofstream f(base + "/cortado.jpg", std::ios::binary);
+        f.write((const char*)kJpeg444_8x8, (std::streamsize)(sizeof(kJpeg444_8x8) / 2));
+    }
+    CHECA(!decode_image(base + "/cortado.jpg", im, err));
+    CHECA(err.find("JPEG") != std::string::npos);
+
+    fs::remove_all(base, ec);
+}
+
+static void teste_tiling() {
+    // Plano de tiling do LFM2.5-VL (1.5.1), conferido contra o
+    // processador oficial (transformers Lfm2VlImageProcessorFast,
+    // funções rodadas em Python com patch 16, scale 2, min 64,
+    // max 256, tile 512, tol 2.0). O limite de 256 tokens é POR
+    // VISTA (tile ou thumbnail); o total é (n_tiles + 1) * 256.
+    TileConfig cfg;  // padrões: min 2, max 10, tile 512, tol 2.0
+    auto plano = [&](int w, int h) { return plan_lfm2_tiling(w, h, 16, 2, cfg); };
+    {
+        TilePlan p = plano(512, 512);
+        CHECA(!p.tiled && p.overview_w == 512 && p.overview_h == 512);
+        CHECA(p.overview_tokens == 256 && p.total_tokens == 256);
+        p = plano(1024, 1024);
+        CHECA(p.tiled && p.grid_cols == 2 && p.grid_rows == 2);
+        CHECA(p.overview_w == 512 && p.overview_h == 512);
+        CHECA(p.tile_tokens == 256 && p.total_tokens == 5 * 256);
+        p = plano(2000, 600);
+        CHECA(p.tiled && p.grid_cols == 3 && p.grid_rows == 1);
+        CHECA(p.overview_w == 928 && p.overview_h == 256);
+        // Thumbnail 928x256: 29x8 = 232 tokens (não 256 — o limite
+        // é um teto, não um valor fixo); total 3*256 + 232 = 1000.
+        CHECA(p.overview_tokens == 232 && p.total_tokens == 1000);
+        p = plano(400, 600);
+        CHECA(!p.tiled && p.overview_w == 384 && p.overview_h == 608);
+        CHECA(p.overview_tokens == 228 && p.total_tokens == 228);
+        p = plano(720, 1600);
+        CHECA(p.tiled && p.grid_cols == 2 && p.grid_rows == 4);
+        CHECA(p.overview_w == 320 && p.overview_h == 736);
+        CHECA(p.overview_tokens == 230 && p.total_tokens == 8 * 256 + 230);
+        p = plano(1080, 1920);
+        CHECA(p.tiled && p.grid_cols == 2 && p.grid_rows == 4);
+        CHECA(p.overview_w == 384 && p.overview_h == 672);
+        CHECA(p.overview_tokens == 252 && p.total_tokens == 8 * 256 + 252);
+        p = plano(2560, 1440);
+        CHECA(p.tiled && p.grid_cols == 4 && p.grid_rows == 2);
+        CHECA(p.overview_w == 672 && p.overview_h == 384);
+        CHECA(p.overview_tokens == 252 && p.total_tokens == 8 * 256 + 252);
+        p = plano(4032, 3024);  // foto de celular
+        CHECA(p.tiled && p.grid_cols == 3 && p.grid_rows == 2);
+        CHECA(p.overview_w == 576 && p.overview_h == 416);
+        CHECA(p.overview_tokens == 234 && p.total_tokens == 6 * 256 + 234);
+        p = plano(300, 500);
+        CHECA(!p.tiled && p.overview_w == 288 && p.overview_h == 512);
+        CHECA(p.overview_tokens == 144 && p.total_tokens == 144);
+        p = plano(100, 5000);
+        CHECA(!p.tiled && p.overview_w == 64 && p.overview_h == 3616);
+        CHECA(p.overview_tokens == 226);
+    }
+    // smart_resize_dims direto: 400x600 é o caso que muda com
+    // float (416x608) e fica certo com double (384x608).
+    {
+        int ow = 0, oh = 0;
+        smart_resize_dims(400, 600, 32, 64, 256, ow, oh);
+        CHECA(ow == 384 && oh == 608);
+        smart_resize_dims(100, 5000, 32, 64, 256, ow, oh);
+        CHECA(ow == 64 && oh == 3616);
+    }
+    // min_tiles == max_tiles == 1 (do_image_splitting=false): nunca
+    // tem tiling, mesmo para foto grande.
+    {
+        TileConfig c1;
+        c1.min_tiles = 1; c1.max_tiles = 1;
+        TilePlan p = plan_lfm2_tiling(1024, 1024, 16, 2, c1);
+        CHECA(!p.tiled && p.total_tokens == 256);
+    }
+    // Grade pequena (mmproj sintético, patch 4, scale 2, tile 64):
+    // 256x256 vira grade 3x3 (oráculo Python), thumbnail 128x128,
+    // 64 tokens/tile, total 9*64 + 256 = 832.
+    {
+        TileConfig c64;
+        c64.tile_size = 64;
+        TilePlan p = plan_lfm2_tiling(256, 256, 4, 2, c64);
+        CHECA(p.tiled && p.grid_cols == 3 && p.grid_rows == 3);
+        CHECA(p.overview_w == 128 && p.overview_h == 128);
+        CHECA(p.tile_tokens == 64 && p.overview_tokens == 256);
+        CHECA(p.total_tokens == 832);
+        p = plan_lfm2_tiling(64, 64, 4, 2, c64);
+        CHECA(!p.tiled && p.overview_tokens == 64 && p.total_tokens == 64);
+    }
+    // tile_config_for saneia valores absurdos do metadata.
+    {
+        MmprojInfo m;
+        m.vision.patch_size = 4; m.vision.scale_factor = 2;
+        m.vision.min_tiles = 0; m.vision.max_tiles = 0;
+        m.vision.tile_size = 0; m.vision.max_pixels_tolerance = 0.f;
+        m.vision.min_image_tokens = 0; m.vision.max_image_tokens = 0;
+        TileConfig c = tile_config_for(m);
+        CHECA(c.min_tiles == 1 && c.max_tiles == 1 && c.tile_size == 8);
+        CHECA(std::fabs(c.tolerance - 2.0f) < 1e-6f);
+        CHECA(c.min_tokens == 64 && c.max_tokens == 256);
+    }
+
+    // --- vistas: ordem, dimensões e conteúdo ---
+    // Imagem 256x256, metade esquerda vermelha, direita azul, com
+    // o mmproj sintético (patch 4, scale 2) e tile 64: 9 tiles em
+    // ordem de linha + thumbnail por último.
+    const std::string base = "/tmp/luna_testes_tiling";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base);
+    escreve_mmproj_minimo(base + "/bom.gguf", "lfm2", false,
+                          {4, 4, 3, 64}, {128, 64}, 64, 4, 16, 64, 128, 2, 0.01f);
+    GgufFile g;
+    CHECA(g.load(base + "/bom.gguf"));
+    MmprojInfo info;
+    std::string err;
+    CHECA(load_mmproj(g, base + "/bom.gguf", info, err));
+    CHECA(info.valid);
+    TileConfig c64 = tile_config_for(info);
+    c64.tile_size = 64;
+    ImagePixels in;
+    in.w = 256; in.h = 256;
+    in.rgb.assign(256 * 256 * 3, 0);
+    for (int y = 0; y < 256; ++y)
+        for (int x = 0; x < 256; ++x) {
+            size_t i = ((size_t)y * 256 + (size_t)x) * 3;
+            if (x < 128) { in.rgb[i] = 255; } else { in.rgb[i + 2] = 255; }
+        }
+    std::vector<ImageView> views;
+    CHECA(preprocess_image_tiled(in, info, c64, views, err));
+    CHECA(views.size() == 10);
+    for (int i = 0; i < 9; ++i) {
+        CHECA(!views[i].thumbnail && views[i].w == 64 && views[i].h == 64);
+        CHECA(views[i].row == i / 3 + 1 && views[i].col == i % 3 + 1);
+    }
+    CHECA(views[9].thumbnail && views[9].w == 128 && views[9].h == 128);
+    CHECA(views[9].row == 0 && views[9].col == 0);
+    // Conteúdo: tile (1,1) é vermelho, (1,3) é azul (centro do tile,
+    // longe da borda do resize). Vermelho normalizado (mean/std 0.5)
+    // é (1, -1, -1); azul é (-1, -1, 1).
+    auto centro = [&](const ImageView& v) {
+        size_t i = ((size_t)(v.h / 2) * v.w + (size_t)(v.w / 2)) * 3;
+        return std::array<float, 3>{v.norm[i], v.norm[i + 1], v.norm[i + 2]};
+    };
+    {
+        auto c = centro(views[0]);  // tile (1,1)
+        CHECA(std::fabs(c[0] - 1.f) < 1e-4f && std::fabs(c[1] + 1.f) < 1e-4f && std::fabs(c[2] + 1.f) < 1e-4f);
+        c = centro(views[2]);  // tile (1,3)
+        CHECA(std::fabs(c[0] + 1.f) < 1e-4f && std::fabs(c[1] + 1.f) < 1e-4f && std::fabs(c[2] - 1.f) < 1e-4f);
+        c = centro(views[6]);  // tile (3,1)
+        CHECA(std::fabs(c[0] - 1.f) < 1e-4f);
+        c = centro(views[8]);  // tile (3,3)
+        CHECA(std::fabs(c[2] - 1.f) < 1e-4f);
+    }
+    // Encoder por vista: 64 tokens/tile, 256 no thumbnail, total
+    // 832; tiles de cores diferentes dão embeddings diferentes.
+    VisionEncoder enc;
+    CHECA(enc.load(g, info, err));
+    CHECA(enc.n_tokens_for(36, 36) == 25);  // ceil, não floor (1.5.1)
+    CHECA(enc.n_tokens_for(64, 64) == 64);
+    CHECA(enc.n_tokens_for(128, 128) == 256);
+    {
+        int total = 0;
+        std::vector<float> emb_t11, emb_t13;
+        for (size_t vi = 0; vi < views.size(); ++vi) {
+            std::vector<float> toks;
+            CHECA(enc.encode(views[vi].norm, views[vi].w, views[vi].h, toks, err));
+            int nt = (int)(toks.size() / 64);
+            CHECA(nt == enc.n_tokens_for(views[vi].w, views[vi].h));
+            total += nt;
+            if (vi == 0) emb_t11 = toks;
+            if (vi == 2) emb_t13 = toks;
+            CHECA(todos_finitos(toks));
+        }
+        CHECA(total == 832);
+        CHECA(emb_t11.size() == emb_t13.size() && emb_t11.size() > 0);
+        bool dif = false;
+        for (size_t i = 0; i < emb_t11.size(); ++i)
+            if (std::fabs(emb_t11[i] - emb_t13[i]) > 1e-6f) { dif = true; break; }
+        CHECA(dif);
+    }
+
+    fs::remove_all(base, ec);
+}
+
+static void teste_visao() {
+    const std::string base = "/tmp/luna_testes_visao";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base);
+
+    // --- pixel-unshuffle: ordem exata do clip.cpp LFM2 ---
+    // tokens 4x4, embd 2, scale 2: o patch (x,y) vai para o token
+    // (x/2, y/2) com canal e + 2*(x%2) + 4*(y%2).
+    {
+        std::vector<float> tok(4 * 4 * 2);
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 4; ++x)
+                for (int e = 0; e < 2; ++e)
+                    tok[(y * 4 + x) * 2 + e] = (float)(100 * y + 10 * x + e);
+        auto out = pixel_unshuffle(tok, 4, 4, 2, 2);
+        CHECA(out.size() == 2 * 2 * 8);
+        // token (0,0) = patches (0..1, 0..1): canais [e, e+2, e+4, e+6]
+        CHECA(out[0] == 0.f && out[1] == 1.f);    // patch (0,0), e=0,1
+        CHECA(out[2] == 10.f && out[3] == 11.f);  // patch (1,0)
+        CHECA(out[4] == 100.f && out[5] == 101.f);// patch (0,1)
+        CHECA(out[6] == 110.f && out[7] == 111.f);// patch (1,1)
+        // token (1,1) = patches (2..3, 2..3)
+        size_t b = (1 * 2 + 1) * 8;
+        CHECA(out[b] == 220.f && out[b + 2] == 230.f && out[b + 4] == 320.f && out[b + 6] == 330.f);
+        // scale 1 = identidade.
+        auto id = pixel_unshuffle(tok, 4, 4, 2, 1);
+        CHECA(id == tok);
+    }
+
+    // --- decodificação: PPM, BMP, PNG (pixels de verdade) ---
+    ImagePixels px;
+    std::string err;
+    // PPM 2x2: vermelho, verde / azul, branco.
+    {
+        std::ofstream f(base + "/img.ppm", std::ios::binary);
+        f << "P6\n2 2\n255\n";
+        unsigned char dat[12] = {255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255};
+        f.write((const char*)dat, 12);
+    }
+    CHECA(decode_image(base + "/img.ppm", px, err));
+    CHECA(px.w == 2 && px.h == 2 && px.rgb.size() == 12);
+    CHECA(px.rgb[0] == 255 && px.rgb[1] == 0 && px.rgb[2] == 0);
+    CHECA(px.rgb[3] == 0 && px.rgb[4] == 255 && px.rgb[5] == 0);
+    CHECA(px.rgb[6] == 0 && px.rgb[7] == 0 && px.rgb[8] == 255);
+    CHECA(px.rgb[9] == 255 && px.rgb[10] == 255 && px.rgb[11] == 255);
+    // BMP 24 bits 2x2, bottom-up (mesmos pixels, ordem BGR no arquivo).
+    {
+        std::ofstream f(base + "/img.bmp", std::ios::binary);
+        unsigned char hdr[54] = {0};
+        hdr[0] = 'B'; hdr[1] = 'M';
+        hdr[10] = 54; hdr[14] = 40; hdr[18] = 2; hdr[22] = 2;
+        hdr[26] = 1; hdr[28] = 24;
+        f.write((const char*)hdr, 54);
+        // linha de baixo (azul, branco) + pad, linha de cima (vermelho, verde) + pad
+        unsigned char rows[16] = {255, 0, 0, 255, 255, 255, 0, 0,
+                                  0, 0, 255, 0, 255, 0, 0, 0};
+        f.write((const char*)rows, 16);
+    }
+    CHECA(decode_image(base + "/img.bmp", px, err));
+    CHECA(px.w == 2 && px.h == 2);
+    CHECA(px.rgb[0] == 255 && px.rgb[1] == 0 && px.rgb[2] == 0);
+    CHECA(px.rgb[9] == 255 && px.rgb[10] == 255 && px.rgb[11] == 255);
+    // PNG 2x2 RGB (gerado com zlib em Python): linha 0 = vermelho,
+    // verde; linha 1 = vermelho, verde. Testa inflate + unfiltro.
+    {
+        std::ofstream f(base + "/img.png", std::ios::binary);
+        unsigned char png[74] = {
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0xfd, 0xd4, 0x9a, 0x73,
+            0x00, 0x00, 0x00, 0x11, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xc0, 0xf0, 0x1f,
+            0x8c, 0x80, 0x18, 0x00, 0x1d, 0xf0, 0x03, 0xfd, 0xd3, 0xd0, 0x7d, 0x26, 0x00, 0x00, 0x00, 0x00,
+            0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+        f.write((const char*)png, 74);
+    }
+    CHECA(decode_image(base + "/img.png", px, err));
+    CHECA(px.w == 2 && px.h == 2);
+    CHECA(px.rgb[0] == 255 && px.rgb[1] == 0 && px.rgb[2] == 0);
+    CHECA(px.rgb[3] == 0 && px.rgb[4] == 255 && px.rgb[5] == 0);
+    // JPEG falso (só o SOI, sem quadro): recusado com mensagem clara.
+    // O JPEG de verdade agora decodifica — ver teste_jpeg().
+    {
+        std::ofstream f(base + "/img.jpg", std::ios::binary);
+        unsigned char jpg[4] = {0xFF, 0xD8, 0xFF, 0xE0};
+        f.write((const char*)jpg, 4);
+    }
+    CHECA(!decode_image(base + "/img.jpg", px, err));
+    CHECA(err.find("JPEG") != std::string::npos);
+    // Arquivo que não é imagem.
+    { std::ofstream f(base + "/lixo.bin", std::ios::binary); f << "nada aqui"; }
+    CHECA(!decode_image(base + "/lixo.bin", px, err));
+
+    // --- preprocess: smart resize do clip LFM2 ---
+    // Imagem 16x16 com o mmproj sintético (patch 4, scale 2):
+    // total_factor 8, mín. 64 tokens -> 64x64.
+    escreve_mmproj_minimo(base + "/bom.gguf", "lfm2", false,
+                          {4, 4, 3, 64}, {128, 64}, 64, 4, 16, 64, 128, 2, 0.01f);
+    GgufFile g;
+    CHECA(g.load(base + "/bom.gguf"));
+    MmprojInfo info;
+    CHECA(load_mmproj(g, base + "/bom.gguf", info, err));
+    CHECA(info.valid);
+    {
+        ImagePixels in;
+        in.w = 16; in.h = 16;
+        in.rgb.assign(16 * 16 * 3, 0);
+        for (int i = 0; i < 16 * 16; ++i) { in.rgb[i * 3] = 255; }  // tudo vermelho
+        std::vector<float> norm;
+        int ow = 0, oh = 0;
+        CHECA(preprocess_image(in, info, norm, ow, oh, err));
+        CHECA(ow == 64 && oh == 64);
+        CHECA(norm.size() == (size_t)64 * 64 * 3);
+        // Vermelho (255,0,0), mean/std 0.5: (1, -1, -1).
+        CHECA(std::fabs(norm[0] - 1.f) < 1e-5f && std::fabs(norm[1] + 1.f) < 1e-5f &&
+              std::fabs(norm[2] + 1.f) < 1e-5f);
+        CHECA(todos_finitos(norm));
+    }
+
+    // --- encoder: forma, determinismo e fluxo do sinal ---
+    VisionEncoder enc;
+    CHECA(enc.load(g, info, err));
+    CHECA(enc.llm_hidden() == 64);
+    CHECA(enc.n_tokens_for(64, 64) == 64);
+    {
+        // Imagem vermelha 16x16 -> preprocess 64x64 -> 64 tokens x 64 dims.
+        ImagePixels in;
+        in.w = 16; in.h = 16;
+        in.rgb.assign(16 * 16 * 3, 0);
+        for (int i = 0; i < 16 * 16; ++i) in.rgb[i * 3] = 255;
+        std::vector<float> norm;
+        int ow = 0, oh = 0;
+        CHECA(preprocess_image(in, info, norm, ow, oh, err));
+        std::vector<float> tok1, tok2;
+        CHECA(enc.encode(norm, ow, oh, tok1, err));
+        CHECA(tok1.size() == (size_t)64 * 64);
+        CHECA(todos_finitos(tok1));
+        CHECA(enc.encode(norm, ow, oh, tok2, err));
+        CHECA(tok1 == tok2);  // determinístico
+        // Imagem azul: os embeddings TÊM que mudar (o sinal atravessa
+        // o encoder; com pesos zerados não mudariam).
+        ImagePixels in2;
+        in2.w = 16; in2.h = 16;
+        in2.rgb.assign(16 * 16 * 3, 0);
+        for (int i = 0; i < 16 * 16; ++i) in2.rgb[i * 3 + 2] = 255;
+        std::vector<float> norm2;
+        CHECA(preprocess_image(in2, info, norm2, ow, oh, err));
+        std::vector<float> tok3;
+        CHECA(enc.encode(norm2, ow, oh, tok3, err));
+        float diff = 0.f;
+        for (size_t i = 0; i < tok1.size(); ++i) diff = std::max(diff, std::fabs(tok1[i] - tok3[i]));
+        CHECA(diff > 1e-6f);
+        // E imagem toda preta também difere da vermelha.
+        ImagePixels in3;
+        in3.w = 16; in3.h = 16;
+        in3.rgb.assign(16 * 16 * 3, 0);
+        std::vector<float> norm3;
+        CHECA(preprocess_image(in3, info, norm3, ow, oh, err));
+        std::vector<float> tok4;
+        CHECA(enc.encode(norm3, ow, oh, tok4, err));
+        float diff2 = 0.f;
+        for (size_t i = 0; i < tok1.size(); ++i) diff2 = std::max(diff2, std::fabs(tok1[i] - tok4[i]));
+        CHECA(diff2 > 1e-6f);
+    }
+    // Encoder recusa projetor que não é lfm2.
+    {
+        escreve_mmproj_minimo(base + "/qwen.gguf", "qwen2vl_merger", false);
+        GgufFile gq;
+        CHECA(gq.load(base + "/qwen.gguf"));
+        MmprojInfo iq;
+        CHECA(load_mmproj(gq, base + "/qwen.gguf", iq, err));
+        VisionEncoder encq;
+        CHECA(!encq.load(gq, iq, err));
+        CHECA(err.find("lfm2") != std::string::npos);
+    }
+    // Encoder com pesos zerados: forma ok, tudo finito (o pipeline
+    // não quebra mesmo sem sinal).
+    {
+        escreve_mmproj_minimo(base + "/zero.gguf", "lfm2", false);
+        GgufFile gz;
+        CHECA(gz.load(base + "/zero.gguf"));
+        MmprojInfo iz;
+        CHECA(load_mmproj(gz, base + "/zero.gguf", iz, err));
+        VisionEncoder encz;
+        CHECA(encz.load(gz, iz, err));
+        ImagePixels in;
+        in.w = 16; in.h = 16;
+        in.rgb.assign(16 * 16 * 3, 128);
+        std::vector<float> norm;
+        int ow = 0, oh = 0;
+        CHECA(preprocess_image(in, iz, norm, ow, oh, err));
+        std::vector<float> tok;
+        CHECA(encz.encode(norm, ow, oh, tok, err));
+        CHECA(tok.size() == (size_t)64 * 64 && todos_finitos(tok));
+    }
+
+    fs::remove_all(base, ec);
+}
+
 static void teste_gguf_corrompido() {
     // Arquivo truncado / lixo: load() devolve false, não derruba nada.
     {
@@ -944,6 +1451,9 @@ int main() {
     teste_familias();
     teste_scan_selecao();
     teste_mmproj();
+    teste_jpeg();
+    teste_tiling();
+    teste_visao();
     teste_gguf_corrompido();
     if (falhas) {
         std::printf("\n%d teste(s) FALHARAM\n", falhas);

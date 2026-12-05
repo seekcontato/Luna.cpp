@@ -103,8 +103,17 @@ bool Tokenizer::load(const std::vector<std::string>& tokens,
         "<|begin_of_text|>", "<think>", "</think>",
         "<|startoftext|>", "<|tool_call_start|>", "<|tool_call_end|>",
         "<|tool_list_start|>", "<|tool_list_end|>",
-        "<start_of_turn>", "<end_of_turn>", "<bos>", "<eos>", "<pad>", "<unk>"
+        "<start_of_turn>", "<end_of_turn>", "<bos>", "<eos>", "<pad>", "<unk>",
+        // Marcadores de imagem do LFM2.5-VL (1.5.1): <image> é o
+        // placeholder substituído pelos embeddings; <|image_start|> e
+        // <|image_end|> cercam a imagem; <|img_thumbnail|> marca o
+        // thumbnail e <|img_row_R_col_C|> cada tile do tiling.
+        "<image>", "<|image_start|>", "<|image_end|>", "<|img_thumbnail|>",
     };
+    // <|img_row_R_col_C|> para R,C em 1..10 (grade máxima 10 tiles).
+    for (int r = 1; r <= 10; ++r)
+        for (int c = 1; c <= 10; ++c)
+            specials_.push_back("<|img_row_" + std::to_string(r) + "_col_" + std::to_string(c) + "|>");
     std::vector<std::string> keep;
     for (auto& s : specials_) if (tok_to_id_.count(s)) keep.push_back(s);
     specials_ = std::move(keep);
@@ -129,8 +138,11 @@ std::vector<std::string> Tokenizer::pre_tokenize(const std::string& text) const 
     auto flush = [&]() { if (!cur.empty()) { out.push_back(cur); cur.clear(); } };
 
     for (size_t i = 0; i < text.size(); ++i) {
-        // Especiais primeiro
+        // Especiais primeiro (todos começam com '<' — o teste rápido
+        // evita varrer a lista a cada caractere; com os 100 marcadores
+        // <|img_row_R_col_C|> do LFM2.5-VL a lista ficou longa).
         bool matched = false;
+        if (text[i] == '<')
         for (auto& sp : specials_) {
             if (text.compare(i, sp.size(), sp) == 0) {
                 flush();

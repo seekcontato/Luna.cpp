@@ -1,10 +1,12 @@
 # luna-lite
 
-> Versão 1.4.3 — correção do validador de mmproj: dims GGUF de
-> `v.patch_embd.weight` lidas na ordem certa (o mmproj real do
-> LFM2.5-VL-1.6B era marcado como inválido à toa) e encoder
-> SigLIP2 NaFlex corrigido para 27 camadas / hidden 1152 — a visão
-> em si ainda NÃO funciona (2026-12-05). Ver [MELHORIAS.md](MELHORIAS.md) §11.6.
+> Versão 1.5.1 — a visão funciona de verdade: encoder SigLIP2 NaFlex
+> + projetor LFM2, `luna describe` descreve a foto (PNG/JPEG/PPM/BMP),
+> com `forward_embd()` nos backends LFM2/LFM3 e tiling 512 + thumbnail
+> do LFM2.5-VL (2026-12-05). Ver [MELHORIAS.md](MELHORIAS.md) §13 (JPEG)
+> e §14 (tiling).
+> A 1.5.0 continua documentada lá (§12): a visão de verdade (sem JPEG).
+> A 1.4.3 continua documentada lá (§11.6): correção do validador de mmproj.
 > A 1.4.2 continua documentada lá (§11): base do projetor de visão.
 > A 1.4.1 continua documentada lá (§10): pasta "Modelos" do Android
 > na busca padrão do scan (2026-12-05).
@@ -203,27 +205,32 @@ O jeito mais simples — um comando só, uma pergunta, uma resposta:
 ./build/luna run qwen2.5 "explica o que é recursão em uma frase"
 ```
 
-## Visão (mmproj) — base na 1.4.2, corrigida na 1.4.3, a visão em si ainda NÃO funciona
+## Visão (mmproj) — funciona na 1.5.1
 
-Um modelo VL (ex: LFM2.5-VL-1.6B) precisa de **dois** arquivos: o
+Um modelo VL (ex: LFM2.5-VL-450M) precisa de **dois** arquivos: o
 modelo de linguagem e o projetor de visão (`mmproj-*.gguf`, arch
 `clip`), que guarda o encoder de visão + o projetor que mapeia a
 imagem para o espaço do LLM. Sem o mmproj certo, o modelo VL roda
 só texto no luna — foi o que aconteceu com o LFM2.5-VL-1.6B no
 Termux ("Olá! Como posso ajudar?").
 
-O que o luna 1.4.3 **faz**: valida o mmproj e o par modelo+mmproj,
-com diagnóstico em português. O que ele **não faz**: rodar o encoder
-de visão nem decodificar a foto — então **não descreve imagem
-nenhuma ainda**. Detalhes e o que falta: MELHORIAS.md §11.
-
-Na 1.4.3, o validador foi corrigido: as dims de `v.patch_embd.weight`
-são lidas na ordem GGUF (`[patch, patch, 3, embedding_length]` — ex:
-LFM2.5-VL-1.6B é `[16, 16, 3, 1152]`), e não na ordem PyTorch. Antes,
-o mmproj oficial do LFM2.5-VL-1.6B era marcado como INVÁLIDO com 3
-problemas falsos. O encoder esperado do tipo `lfm2` também foi
-corrigido: SigLIP2 NaFlex, 27 camadas, hidden 1152 (o valor antigo,
-12 camadas / hidden 768, era o SigLIP2-B, outro encoder).
+O que o luna 1.5.1 **faz**: decodifica a foto (PNG, JPEG, PPM, BMP),
+roda o encoder SigLIP2 NaFlex + o projetor MLP LFM2 e injeta os
+embeddings de imagem no LLM — o `describe` descreve a foto de
+verdade, com a resposta gerada pelo modelo. Foto grande usa o
+**tiling do LFM2.5-VL**: tiles 512x512 (2 a 10, na grade de aspecto
+mais próximo) + thumbnail global, com os marcadores
+`<|image_start|>`, `<|img_row_R_col_C|>`, `<|img_thumbnail|>` e
+`<|image_end|>`; o limite de 256 tokens de imagem é **por vista**
+(tile ou thumbnail) e o total chega a 2816 tokens (10 tiles +
+thumbnail) — o `describe` recusa com mensagem clara se prompt +
+imagem + resposta não couberem na janela do modelo. Os parâmetros
+do tiling saem dos metadados `preproc_*` do mmproj (ou dos padrões
+do LFM2.5-VL quando o mmproj é antigo). O que ele **não faz**:
+JPEG progressivo (só baseline — é o que sai da câmera do celular),
+nem outros projetores que não o `lfm2` — e a visão só funciona com
+LLM LFM2/LFM3, que têm `forward_embd()`. Detalhes: MELHORIAS.md
+§13 (JPEG) e §14 (tiling).
 
 ```bash
 # Validar um mmproj (e o par com um LLM, se passar --modelo):
@@ -231,21 +238,29 @@ corrigido: SigLIP2 NaFlex, 27 camadas, hidden 1152 (o valor antigo,
 ./build/luna mmproj /storage/emulated/0/Modelos/mmproj-LFM2.5-VL-1.6b-Q8_0.gguf \
   --modelo /storage/emulated/0/Modelos/LFM2.5-VL-1.6B-Q4_K_M.gguf
 
-# Pipeline de visão (valida tudo e PARA no encoder, com o motivo):
-./build/luna describe -m LFM2.5-VL-1.6B \
-  --mmproj /storage/emulated/0/Modelos/mmproj-LFM2.5-VL-1.6b-Q8_0.gguf \
-  --image foto.png "descreva a imagem em português"
+# Descrever uma foto de verdade (comece pelo par mais leve, o 450M):
+# a foto pode ser JPEG direto da câmera do celular (1.5.1):
+./build/luna describe -m LFM2.5-VL-450M \
+  --mmproj /storage/emulated/0/Modelos/mmproj-LFM2.5-VL-450m-Q8_0.gguf \
+  --image foto.jpg "descreva a imagem em português"
+# Foto grande usa tiling 512 + thumbnail sozinho; --tile-size N
+# força outro tamanho de tile (ex: 256) e --max limita a resposta:
+./build/luna describe -m LFM2.5-VL-450M \
+  --mmproj /storage/emulated/0/Modelos/mmproj-LFM2.5-VL-450m-Q8_0.gguf \
+  --image foto.jpg "descreva a imagem em português" --tile-size 256 --max 128
 ```
 
 No `scan`, um mmproj aparece como `mmproj (projetor de visao)` —
 não é modelo de linguagem, então o `run`/`chat` não o escolhe.
-Pares do Sergio (ver §11): LFM2.5-VL-1.6B/450M + mmproj LFM2.5
-são o par certo no papel; LFM3-VL-2B + mmproj LFM3 também; o
-mmproj do Qwen3.5 não roda (sem backend qwen35) e o Gemma-3n
-também não (sem backend Gemma). Atenção à RAM: modelo + mmproj
-juntos passam de 1 GB nos VL maiores — no celular, prefira o
-LFM2.5-VL-450M (218 MB + mmproj 98 MB).
-
+Pares do Sergio: LFM2.5-VL-450M + mmproj 450m e LFM2.5-VL-1.6B +
+mmproj 1.6b são os pares certos; LFM3-VL-2B + mmproj LFM3 também
+(backend lfm3 com `forward_embd()`); o mmproj do Qwen3.5 não roda
+(sem backend qwen35) e o Gemma-3n também não (sem backend Gemma).
+Atenção à RAM: modelo + mmproj juntos passam de 1 GB nos VL
+maiores — no celular, prefira o LFM2.5-VL-450M (218 MB + mmproj
+98 MB). A qualidade da descrição com o modelo real só se testa
+no celular, com o mmproj real — aqui ela foi validada com modelos
+sintéticos (ver §13 e §14).
 
 O `run` mostra, em `stderr`, **uma linha por token conforme ele é gerado**
 (não um resumo médio no final, e não redesenhando a mesma linha por cima

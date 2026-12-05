@@ -1,5 +1,6 @@
 #include "luna/gguf.h"
 #include "luna/mmproj.h"
+#include "luna/vision.h"
 #include "luna/quant.h"
 #include "luna/backend.h"
 #include "luna/engine.h"
@@ -50,9 +51,10 @@ static void usage(const char* p) {
         "  %s tokenize <modelo> \"texto\"\n"
         "  %s validate <modelo>           (diagnostico: GGUF, backend, tokenizer em portugues)\n"
         "  %s mmproj <arquivo> [--modelo <llm>]  (valida um projetor de visao .gguf)\n"
-        "  %s describe -m <modelo-vl> --mmproj <arquivo> --image <foto> \"pergunta\"\n"
-        "             (pipeline de visao: valida o par e a foto; o encoder de visao\n"
-        "              ainda NAO roda neste build — ver MELHORIAS.md §11)\n"
+        "  %s describe -m <modelo-vl> --mmproj <arquivo> --image <foto> \"pergunta\" [--max N] [--temp F] [--tile-size N]\n"
+        "             (visao: descreve a foto de verdade — PNG/JPEG/PPM/BMP (JPEG baseline).\n"
+        "              Fotos grandes usam tiling 512 + thumbnail (ate 10 tiles + 256 tokens/vista).\n"
+        "              So funciona com LLM LFM2/LFM3 + projetor lfm2 — ver MELHORIAS.md §13)\n"
         "  %s families                    (quais familias de modelos locais sao suportadas)\n"
         "\n"
         "O scan procura SOMENTE arquivos .gguf, nas pastas de modelo:\n"
@@ -863,7 +865,7 @@ static int cmd_verify(int argc, char** argv) {
     return ok ? 0 : 2;
 }
 
-// ---------- mmproj / describe: base do projetor de visão (1.4.2) ----------
+// ---------- mmproj / describe: visão de verdade (1.5.0) ----------
 // resolve_or_report só procura em ./models/ e na pasta atual; um mmproj
 // mora em geral na pasta "Modelos" do Android, então aqui a busca usa
 // todas as pastas de modelo (default_model_dirs).
@@ -916,18 +918,26 @@ static int cmd_mmproj(int argc, char** argv) {
         std::string comp = mmproj_compat(info, g.arch(), hidden);
         std::printf("par com '%s' (%s, hidden %d): %s\n",
                     mpath.c_str(), g.arch().c_str(), hidden,
-                    comp.empty() ? "COMPATIVEL (no papel — a visao ainda nao roda, ver §11)" : comp.c_str());
+                    comp.empty() ? "COMPATIVEL (visao roda com 'luna describe', ver MELHORIAS.md §13)" : comp.c_str());
         return (info.valid && comp.empty()) ? 0 : 2;
     }
     return info.valid ? 0 : 2;
 }
 
-// Pipeline de visão: valida o modelo VL (texto), o mmproj, o par e a
-// foto — e PARA aí, com erro claro, porque o encoder de visão ainda
-// não está implementado (ver MELHORIAS.md §11). Não finge que viu
-// a imagem: sem encoder, não há embeddings de imagem para injetar.
+// Pipeline de visão (1.5.0/1.5.1): valida o modelo VL, o mmproj, o par e a
+// foto; decodifica a foto (PNG/JPEG/PPM/BMP), roda o encoder
+// SigLIP2 + projetor LFM2 e injeta os embeddings de imagem no LLM com
+// forward_embd(), no lugar do token <image> do template oficial do
+// LFM2.5-VL. A resposta é gerada pelo MODELO, não pelo luna — com pesos
+// sintéticos/zerados ela sai sem sentido, mas o pipeline roda; com o
+// modelo real do Sergio, a qualidade depende dos pesos reais (o mmproj
+// real dele não está nesta máquina, então a qualidade real só se testa
+// no Termux dele).
 static int cmd_describe(int argc, char** argv) {
     std::string modelo, mmproj, imagem, pergunta;
+    int max_tokens = 0;
+    int tile_size = 0;  // 0 = o do mmproj (512 no LFM2.5-VL real)
+    float temp = -1.f;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         auto val = [&](const char* nome) -> std::string {
@@ -939,16 +949,19 @@ static int cmd_describe(int argc, char** argv) {
         std::string v;
         if (!(v = val("--mmproj")).empty()) { mmproj = v; continue; }
         if (!(v = val("--image")).empty()) { imagem = v; continue; }
+        if (!(v = val("--max")).empty()) { max_tokens = std::atoi(v.c_str()); continue; }
+        if (!(v = val("--temp")).empty()) { temp = (float)std::atof(v.c_str()); continue; }
+        if (!(v = val("--tile-size")).empty()) { tile_size = std::atoi(v.c_str()); continue; }
         if (a == "--help" || a == "-h") { usage(argv[0]); return 0; }
         if (pergunta.empty() && a[0] != '-') pergunta = a;
     }
     if (modelo.empty() || mmproj.empty() || imagem.empty()) {
-        std::fprintf(stderr, "uso: luna describe -m <modelo-vl> --mmproj <arquivo> --image <foto> \"pergunta\"\n");
+        std::fprintf(stderr, "uso: luna describe -m <modelo-vl> --mmproj <arquivo> --image <foto> \"pergunta\" [--max N] [--temp F] [--tile-size N]\n");
         return 1;
     }
     if (pergunta.empty()) pergunta = "descreva a imagem em portugues";
 
-    // 1) LLM (só texto, como hoje).
+    // 1) LLM.
     std::string mpath;
     if (!resolve_any(modelo, mpath)) return 1;
     ChatState S;
@@ -956,6 +969,14 @@ static int cmd_describe(int argc, char** argv) {
     attach_brain(S, o);
     S.brain = nullptr;  // describe não grava lembranças
     if (!load_model_smart(S, mpath, false)) return 1;
+    if (!S.backend->supports_forward_embd()) {
+        std::fprintf(stderr, "visao: o backend '%s' nao tem injecao de embeddings (forward_embd) — "
+                             "a visao so funciona com LFM2 e LFM3 neste build.\n",
+                     S.gguf.arch().c_str());
+        return 2;
+    }
+    if (temp >= 0.f) S.sampling.temperature = temp;
+    if (max_tokens > 0) S.max_tokens = max_tokens;
     int hidden = 0;
     if (const TensorInfo* te = S.gguf.tensor("token_embd.weight")) hidden = (int)te->dims[0];
 
@@ -976,29 +997,156 @@ static int cmd_describe(int argc, char** argv) {
         return 2;
     }
 
-    // 3) Foto: só o cabeçalho (dimensões). Pixels não são decodificados.
-    int w = 0, h = 0;
-    std::string fmt;
-    if (!read_image_size(imagem, w, h, fmt, err)) {
+    // 3) Foto: decodifica os pixels (PNG/JPEG/PPM/BMP — JPEG baseline, 1.5.1)
+    // e pré-processa em vistas (tiles + thumbnail, 1.5.1).
+    ImagePixels px;
+    if (!decode_image(imagem, px, err)) {
         std::fprintf(stderr, "imagem: %s\n", err.c_str());
         return 1;
     }
-    int toks = info.image_tokens(w, h);
-    std::printf("imagem: %s (%s), %dx%d -> ~%d tokens de imagem (estimado)\n",
-                imagem.c_str(), fmt.c_str(), w, h, toks);
-    std::printf("pergunta: %s\n", pergunta.c_str());
-    std::printf("janela do LLM: %d tokens (imagem usaria ~%d)\n",
-                S.backend->max_seq_len(), toks > 0 ? toks : 0);
+    TileConfig tcfg = tile_config_for(info);
+    if (tile_size > 0) tcfg.tile_size = tile_size;
+    int patch_v = info.vision.patch_size > 0 ? info.vision.patch_size : 16;
+    int scale_v = info.vision.scale_factor > 1 ? info.vision.scale_factor : 1;
+    TilePlan plan = plan_lfm2_tiling(px.w, px.h, patch_v, scale_v, tcfg);
+    std::vector<ImageView> views;
+    if (!preprocess_image_tiled(px, info, tcfg, views, err)) {
+        std::fprintf(stderr, "imagem: %s\n", err.c_str());
+        return 1;
+    }
+    if (plan.tiled)
+        std::printf("imagem: %s, %dx%d -> tiling %dx%d (grade %dx%d) + thumbnail %dx%d = %d tokens de imagem\n",
+                    imagem.c_str(), px.w, px.h, plan.refined_w, plan.refined_h,
+                    plan.grid_cols, plan.grid_rows, plan.overview_w, plan.overview_h,
+                    plan.total_tokens);
+    else
+        std::printf("imagem: %s, %dx%d -> smart resize %dx%d (sem tiling) = %d tokens de imagem\n",
+                    imagem.c_str(), px.w, px.h, plan.overview_w, plan.overview_h,
+                    plan.overview_tokens);
 
-    // 4) Fronteira do pipeline: o encoder ainda não existe.
-    std::fprintf(stderr,
-        "[visao] PARADO AQUI: o encoder de visao ainda nao esta implementado neste build (1.4.3).\n"
-        "O mmproj e o par modelo+mmproj sao validos, e a foto foi lida (%dx%d, ~%d tokens),\n"
-        "mas nao ha como transformar os pixels em embeddings de imagem sem o encoder ViT\n"
-        "(SigLIP2 NaFlex no LFM2-VL) nem decodificador de PNG/JPEG, e o backend nao tem\n"
-        "injecao de embeddings. Sem isso, responder seria inventar. Ver MELHORIAS.md §11.\n",
-        w, h, toks > 0 ? toks : 0);
-    return 2;
+    // 4) Encoder + projetor -> embeddings do LLM (uma codificação por vista).
+    GgufFile gm;
+    if (!gm.load(ppath)) { std::fprintf(stderr, "nao consegui recarregar o mmproj '%s'\n", ppath.c_str()); return 1; }
+    VisionEncoder enc;
+    if (!enc.load(gm, info, err)) {
+        std::fprintf(stderr, "encoder: %s\n", err.c_str());
+        return 2;
+    }
+    std::vector<float> img_emb;
+    std::vector<int> view_tokens;
+    for (size_t vi = 0; vi < views.size(); ++vi) {
+        std::vector<float> toks;
+        if (!enc.encode(views[vi].norm, views[vi].w, views[vi].h, toks, err)) {
+            std::fprintf(stderr, "encoder: %s\n", err.c_str());
+            return 2;
+        }
+        int nt = (int)(toks.size() / (size_t)hidden);
+        int esperado = enc.n_tokens_for(views[vi].w, views[vi].h);
+        if (nt != esperado)
+            std::fprintf(stderr, "[visao] aviso: vista %zu (%dx%d) gerou %d tokens, esperava %d — continuo com o que o encoder gerou.\n",
+                         vi, views[vi].w, views[vi].h, nt, esperado);
+        view_tokens.push_back(nt);
+        img_emb.insert(img_emb.end(), toks.begin(), toks.end());
+    }
+    int n_img = (int)(img_emb.size() / (size_t)hidden);
+    if (n_img != plan.total_tokens)
+        std::fprintf(stderr, "[visao] aviso: o encoder gerou %d tokens de imagem, o plano previa %d — continuo com o que o encoder gerou.\n",
+                     n_img, plan.total_tokens);
+    std::printf("visao: %d tokens de imagem em %zu vista(s), %d dims cada (encoder %s)\n",
+                n_img, views.size(), hidden, info.encoder.c_str());
+
+    // 5) Prompt no template oficial do LFM2.5-VL (ChatML) com os
+    // marcadores de tiling (_build_image_tokens do transformers):
+    //   <|image_start|> [por tile: <|img_row_R_col_C|> + N embeddings]
+    //   [<|img_thumbnail|> + M embeddings] <|image_end|>
+    // Imagem sem tiling: só <|image_start|> + embeddings + <|image_end|>.
+    // Os marcadores vão por forward(id) quando existem no vocab; se o
+    // modelo não tem o marcador, ele é pulado com aviso (o mmproj
+    // sintético de teste tem todos; o LFM2.5-VL real também).
+    const Tokenizer& tok = S.backend->tokenizer();
+    std::string sys = "<|startoftext|><|im_start|>system\n"
+                      "You are a helpful multimodal assistant by Liquid AI.<|im_end|>\n";
+    std::string user_pre = "<|im_start|>user\n";
+    std::string user_pos = pergunta + "<|im_end|>\n<|im_start|>assistant\n";
+    auto ids_pre = tok.encode(sys + user_pre);
+    auto ids_pos = tok.encode(user_pos);
+    struct FeedItem { int32_t id; const float* emb; };
+    std::vector<FeedItem> img_feed;
+    auto add_marker = [&](const std::string& name) {
+        int32_t id = tok.id_of(name);
+        if (id < 0) {
+            std::fprintf(stderr, "[visao] aviso: marcador '%s' nao existe no vocab do modelo — pulando.\n", name.c_str());
+            return;
+        }
+        img_feed.push_back({id, nullptr});
+    };
+    add_marker("<|image_start|>");
+    {
+        size_t off = 0;
+        for (size_t vi = 0; vi < views.size(); ++vi) {
+            if (plan.tiled) {
+                if (views[vi].thumbnail) {
+                    add_marker("<|img_thumbnail|>");
+                } else {
+                    char buf[40];
+                    std::snprintf(buf, sizeof(buf), "<|img_row_%d_col_%d|>", views[vi].row, views[vi].col);
+                    add_marker(buf);
+                }
+            }
+            for (int t = 0; t < view_tokens[vi]; ++t)
+                img_feed.push_back({-1, &img_emb[(off + (size_t)t) * (size_t)hidden]});
+            off += (size_t)view_tokens[vi];
+        }
+    }
+    add_marker("<|image_end|>");
+    int total = (int)ids_pre.size() + (int)img_feed.size() + (int)ids_pos.size();
+    int limite = S.backend->max_seq_len();
+    if (total + S.max_tokens > limite) {
+        std::fprintf(stderr, "visao: prompt (%d) + imagem (%d) + resposta (%d) nao cabem na janela do modelo (%d tokens).\n",
+                     (int)ids_pre.size() + (int)ids_pos.size(), n_img, S.max_tokens, limite);
+        return 2;
+    }
+    S.backend->reset();
+    int pos = 0;
+    for (int32_t id : ids_pre) S.backend->forward(id, pos++);
+    for (auto& it : img_feed) {
+        if (it.emb) S.backend->forward_embd(it.emb, pos++);
+        else S.backend->forward(it.id, pos++);
+    }
+    for (int32_t id : ids_pos) S.backend->forward(id, pos++);
+
+    // 6) Geração (mesma amostragem do chat, com streaming).
+    Sampler sampler(S.sampling);
+    sampler.set_special_ids(tok.bos_id(), tok.eos_id());
+    std::vector<float> logits(S.backend->vocab_size());
+    std::vector<int32_t> seen(ids_pre);
+    seen.insert(seen.end(), ids_pos.begin(), ids_pos.end());
+    const int32_t eos_id = tok.eos_id();
+    const int32_t im_end_id = tok.id_of("<|im_end|>");
+    std::string out;
+    auto t0 = std::chrono::steady_clock::now();
+    int gen = 0;
+    for (int s = 0; s < S.max_tokens && pos < limite - 2; ++s) {
+        std::memcpy(logits.data(), S.backend->logits(), logits.size() * sizeof(float));
+        int32_t nx = sampler.sample(logits, S.backend->vocab_size(), seen);
+        seen.push_back(nx);
+        const std::string& ts = tok.token_str(nx);
+        if (nx == eos_id || nx == im_end_id || ts == "<|im_end|>" ||
+            ts == "<|endoftext|>" || ts == "<|eot_id|>")
+            break;
+        S.backend->forward(nx, pos);
+        ++pos;
+        std::string piece = tok.decode({nx}, false);
+        out += piece;
+        ++gen;
+        std::fputs(piece.c_str(), stdout);
+        std::fflush(stdout);
+    }
+    std::fputc('\n', stdout);
+    double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[visao] %d tokens gerados em %.1fs (%.1f tok/s), %d tokens de imagem\n",
+                 gen, el, el > 0 ? gen / el : 0, n_img);
+    return 0;
 }
 
 // ---------- validate: diagnóstico completo de um .gguf ----------
@@ -1164,7 +1312,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { usage(argv[0]); return 1; }
     std::string cmd = argv[1];
     if (cmd == "--help" || cmd == "-h" || cmd == "help") { usage(argv[0]); return 0; }
-    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.4.3 (C++20, sem dependencias de ML)\n"); return 0; }
+    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.5.1 (C++20, sem dependencias de ML)\n"); return 0; }
     if (cmd == "families")              return cmd_families();
     if (cmd == "mmproj" && argc >= 3)   return cmd_mmproj(argc, argv);
     if (cmd == "describe")              return cmd_describe(argc, argv);

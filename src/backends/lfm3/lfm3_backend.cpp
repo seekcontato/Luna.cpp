@@ -536,13 +536,25 @@ void Lfm3Backend::forward_conv(Layer& L, int l, int pos) {
 
 void Lfm3Backend::forward(int32_t tid, int pos) {
     int H = cfg_.hidden_size;
-    int FF = cfg_.intermediate_size;
 
     if (tid < 0 || tid >= cfg_.vocab_size || pos < 0 || pos >= cfg_.max_seq_len) return;
     auto deq_emb = get_dequant(emb_->type);
     if (!deq_emb) return;
     size_t epr = ggml_row_bytes(emb_->type, H);
     deq_emb((const uint8_t*)emb_->data + (size_t)tid * epr, x_.data(), H);
+    forward_hidden(pos);
+}
+
+void Lfm3Backend::forward_embd(const float* emb, int pos) {
+    int H = cfg_.hidden_size;
+    if (!emb || pos < 0 || pos >= cfg_.max_seq_len) return;
+    std::memcpy(x_.data(), emb, (size_t)H * sizeof(float));
+    forward_hidden(pos);
+}
+
+void Lfm3Backend::forward_hidden(int pos) {
+    int H = cfg_.hidden_size;
+    int FF = cfg_.intermediate_size;
 
     float* w = norm_w_.data();
 

@@ -11,6 +11,8 @@ class Lfm3Backend : public IArchBackend {
 public:
     bool load(GgufFile& g) override;
     void forward(int32_t token, int pos) override;
+    void forward_embd(const float* emb, int pos) override;
+    bool supports_forward_embd() const override { return true; }
     void reset() override;
     void reset_conv() override;
 
@@ -127,6 +129,10 @@ private:
 
     void forward_attn(Layer& L, int l, int pos, bool is_swa);
     void forward_conv(Layer& L, int l, int pos);
+    // Camadas + norm final + logits, com x_ já preenchido (pelo
+    // embedding do token em forward() ou pelo vetor pronto em
+    // forward_embd()). Mesmo caminho nos dois casos.
+    void forward_hidden(int pos);
 };
 
 }

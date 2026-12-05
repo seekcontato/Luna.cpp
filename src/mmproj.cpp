@@ -117,6 +117,16 @@ int MmprojInfo::image_tokens(int w, int h) const {
     return patches / (s * s);
 }
 
+int MmprojInfo::tile_tokens() const {
+    if (vision.patch_size <= 0 || vision.tile_size <= 0) return -1;
+    int s = vision.scale_factor > 1 ? vision.scale_factor : 1;
+    if (vision.spatial_merge_size > 1) s *= vision.spatial_merge_size;
+    int pw = vision.tile_size / vision.patch_size;
+    if (pw <= 0) return -1;
+    int per_side = (pw + s - 1) / s;  // ceil: igual ao pixel-unshuffle
+    return per_side * per_side;
+}
+
 int MmprojInfo::image_tokens_default() const {
     int sz = vision.image_size > 0 ? vision.image_size : 256;
     return image_tokens(sz, sz);
@@ -165,6 +175,26 @@ bool load_mmproj(GgufFile& g, const std::string& path, MmprojInfo& out, std::str
     if (v.scale_factor <= 0) v.scale_factor = 1;
     v.feature_layer = (int)g.get_int("clip.vision.feature_layer", -1);
     v.spatial_merge_size = (int)g.get_int("clip.vision.spatial_merge_size", 0);
+    // Tiling do LFM2.5-VL (1.5.1): o convert_hf_to_gguf.py recente
+    // escreve os parâmetros do processor_config.json nestas chaves
+    // (llama.cpp #30840); mmproj antigo não tem — usa os padrões.
+    v.min_tiles = (int)g.get_int("clip.vision.preproc_min_tiles", 2);
+    v.max_tiles = (int)g.get_int("clip.vision.preproc_max_tiles", 10);
+    v.tile_size = (int)g.get_int("clip.vision.preproc_tile_size", 512);
+    v.max_pixels_tolerance = g.get_float("clip.vision.preproc_max_pixels_tolerance", 2.0f);
+    {
+        int tf = (v.patch_size > 0 ? v.patch_size : 16) * (v.scale_factor > 1 ? v.scale_factor : 1);
+        int64_t min_px = g.get_int("clip.vision.image_min_pixels", 0);
+        int64_t max_px = g.get_int("clip.vision.image_max_pixels", 0);
+        v.min_image_tokens = min_px > 0 ? (int)(min_px / ((int64_t)tf * tf)) : 64;
+        v.max_image_tokens = max_px > 0 ? (int)(max_px / ((int64_t)tf * tf)) : 256;
+        if (v.min_image_tokens <= 0) v.min_image_tokens = 64;
+        if (v.max_image_tokens <= 0) v.max_image_tokens = 256;
+    }
+    if (v.min_tiles < 1 || v.max_tiles < v.min_tiles || v.tile_size < 16 || v.max_pixels_tolerance <= 0.f)
+        out.warnings.push_back("parametros de tiling (preproc_*) fora do esperado no metadata — o luna usa valores sanos (min 2, max 10, tile 512, tolerancia 2.0) no lugar.");
+    if (v.min_image_tokens > v.max_image_tokens)
+        out.warnings.push_back("image_min_pixels maior que image_max_pixels no metadata — o luna usa 64..256 tokens por vista.");
     v.use_gelu = get_bool_meta(g, "clip.use_gelu", false);
     v.use_silu = get_bool_meta(g, "clip.use_silu", false);
     v.eps = g.get_float("clip.vision.attention.layer_norm_epsilon", 0.f);
@@ -389,7 +419,16 @@ std::string mmproj_report(const MmprojInfo& m) {
                   (unsigned long long)m.ram_mb_estimate());
     line("tamanho", buf);
     int toks = m.image_tokens_default();
-    line("tokens por imagem", toks > 0 ? std::to_string(toks) + " (na image_size declarada)" : "(nao da pra calcular)");
+    line("tokens por imagem", toks > 0 ? std::to_string(toks) + " (1 vista, na image_size declarada)" : "(nao da pra calcular)");
+    if (m.projector_type == "lfm2") {
+        int tt = m.tile_tokens();
+        std::snprintf(buf, sizeof(buf), "tile %d, %d..%d tiles, tolerancia %.1f; %d tokens/tile, %d..%d tokens/vista; max com tiling: %d tokens",
+                      m.vision.tile_size, m.vision.min_tiles, m.vision.max_tiles,
+                      m.vision.max_pixels_tolerance, tt > 0 ? tt : -1,
+                      m.vision.min_image_tokens, m.vision.max_image_tokens,
+                      tt > 0 ? (m.vision.max_tiles + 1) * tt : -1);
+        line("tiling (LFM2.5-VL)", buf);
+    }
     if (!m.warnings.empty()) {
         o += "avisos:\n";
         for (auto& w : m.warnings) o += "  - " + w + "\n";
@@ -399,8 +438,10 @@ std::string mmproj_report(const MmprojInfo& m) {
         for (auto& p : m.problems) o += "  - " + p + "\n";
     }
     o += std::string("resultado: ") + (m.valid ? "OK (mmproj valido)" : "INVALIDO (veja os problemas acima)") + "\n";
-    o += "visao: AINDA NAO FUNCIONA neste build — o luna valida o mmproj e o par modelo+mmproj, "
-         "mas nao roda o encoder de visao nem decodifica a foto. Ver MELHORIAS.md §11.\n";
+    if (m.projector_type == "lfm2")
+        o += "visao: funciona neste build para projetor 'lfm2' (encoder SigLIP2 + MLP, tiling 512 + thumbnail) — use 'luna describe'. Ver MELHORIAS.md §13.\n";
+    else
+        o += "visao: encoder de visao so implementado para projetor 'lfm2' neste build — outros tipos sao validados, mas nao rodam. Ver MELHORIAS.md §12.\n";
     return o;
 }
 
@@ -485,8 +526,7 @@ bool read_image_size(const std::string& path, int& w, int& h, std::string& fmt, 
         if (w <= 0 || h <= 0) { err = "cabecalho PPM com dimensoes invalidas."; return false; }
         return true;
     }
-    err = "formato de imagem nao reconhecido pelo cabecalho (esperava PNG, JPEG, BMP ou PPM). "
-          "O luna ainda nao decodifica pixels — e nem o cabecalho deste arquivo foi reconhecido.";
+    err = "formato de imagem nao reconhecido pelo cabecalho (esperava PNG, JPEG, BMP ou PPM).";
     return false;
 }
 

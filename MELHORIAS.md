@@ -1175,3 +1175,359 @@ em texto no Qwen2.5 respondeu "Olá! Como posso ajudar você
 hoje" (10 tokens). O mmproj real do Sergio não está nesta
 máquina — a confirmação dele no Termux (`luna mmproj` no arquivo
 de 556 MB) é o teste que falta, e deve dar OK agora.
+
+## 12. Visão de verdade (encoder SigLIP2 + projetor LFM2) — versão 1.5.0 (2026-12-05)
+
+**O que era:** o `luna describe` validava modelo + mmproj + foto e
+parava no encoder (exit 2), sem descrever nada. O usuário pediu
+para a visão funcionar de verdade.
+
+**O que foi implementado (arquivos novos `include/luna/vision.h` /
+`src/vision.cpp`, sem dependência externa de ML):**
+
+- **Decodificação de imagem** (`decode_image`): PPM P6, BMP 24/32
+  bits e PNG (inflate DEFLATE próprio + unfiltro Sub/Up/Average/
+  Paeth; tipos de cor 0/2/3/4/6, 8 e 16 bits, paleta; entrelaçado
+  Adam7 é recusado). **JPEG ainda NÃO é suportado** — o `describe`
+  recusa com exit 1 e mensagem clara ("converta a foto para PNG").
+- **Pré-processamento** (`preprocess_image`): o smart resize do
+  clip.cpp para o projetor LFM2 (total_factor = patch x scale = 32;
+  mín. 64, máx. 256 tokens de imagem; resize bilinear cabendo no
+  tamanho, preenchimento rgb(122,116,104)) + normalização com
+  `clip.vision.image_mean/std` do mmproj. **Sem tiling:** uma única
+  imagem; imagens grandes são reduzidas, pequenas ampliadas.
+- **Encoder ViT SigLIP2 NaFlex genérico** (`VisionEncoder`): lê
+  block_count, embedding_length, feed_forward, head_count,
+  patch_size e image_size do metadata — o 450M usa o NaFlex base
+  86M (hidden 768, 12 camadas) e o 1.6B o shape-optimized 400M
+  (hidden 1152, 27 camadas). Patch conv (dims GGUF
+  [patch, patch, 3, E]), posição aprendida (interpola bilinear
+  quando o nº de patches difere do guardado; para 256x256 é
+  identidade), blocos pre-LN com atenção bidirecional, FFN com
+  **GELU tanh** (SigLIP2: `gelu_pytorch_tanh`, fonte: docs do
+  transformers) e post-LN. Pesos quantizados são dequantizados
+  uma vez por matmul (não uma vez por token) e os tokens são
+  processados em paralelo pelo pool de threads.
+- **Pixel-unshuffle x2 + projetor MLP** (ordem exata do clip.cpp
+  `PROJECTOR_TYPE_LFM2`): o patch (x, y) vai para o token
+  (x/2, y/2) com canal `e + E*(x%2) + 2E*(y%2)`; depois LayerNorm
+  (eps 1e-5), mm.1 + bias, **GELU erf** (como o `ggml_gelu` do
+  clip) e mm.2 + bias até o hidden do LLM.
+- **Injeção no LLM**: `IArchBackend::forward_embd()` novo
+  (padrão: não suportado) e implementado nos backends **LFM2 e
+  LFM3** (o `forward()` foi refatorado para `forward_hidden()`,
+  o mesmo caminho nos dois casos). O `describe` monta o prompt
+  no template oficial do LFM2.5-VL (ChatML, sistema "You are a
+  helpful multimodal assistant by Liquid AI.") e alimenta os N
+  tokens de imagem nas posições do `<image>` — o token em si não
+  é processado. A resposta é gerada pelo MODELO (amostragem do
+  chat, `--max`/`--temp` aceitos), com streaming em stdout.
+- **Ferramenta de teste**: `tools/gerar_lfm2_teste.py` gera um
+  LFM2 sintético mínimo (2 camadas: 1 attn + 1 conv, hidden 64,
+  vocab por caractere com os especiais ChatML) e
+  `tools/gerar_mmproj_teste.py` ganhou `--fill F` (pesos com
+  padrão determinístico, para provar o fluxo do sinal).
+
+**O que NÃO foi (e por quê):**
+
+- **JPEG**: decodificador DCT é centenas de linhas e não coube
+  com segurança; PNG/PPM/BMP cobrem o uso (o celular salva foto
+  em JPEG — converta para PNG antes, ou peça o suporte JPEG numa
+  próxima versão).
+- **Tiling / resolução variável**: o smart resize já lida com
+  qualquer tamanho de foto (até 256 tokens); o tiling 512 do
+  LFM2.5-VL (vários tiles + thumbnail) fica para depois — a
+  qualidade em foto grande pode ser menor que no llama.cpp.
+- **Outros projetores e LLMs**: só o projetor `lfm2` (SigLIP2)
+  e só LLM LFM2/LFM3 têm visão; Qwen2/Qwen3/GPT-2 recusam o
+  `describe` com mensagem clara, e `qwen35`/Gemma continuam sem
+  backend. A posição é interpolada **bilinear** (o llama.cpp usa
+  interpolação com outro modo) — para 256x256 é identidade, então
+  não afeta o caso principal.
+- **Qualidade com o modelo real**: o mmproj real do Sergio não
+  está nesta máquina. O pipeline foi validado de ponta a ponta
+  com modelos sintéticos (abaixo); a qualidade da descrição com
+  o LFM2.5-VL-450M/1.6B real só se confirma no Termux dele.
+  Com pesos sintéticos, a saída é sem sentido (esperado) — o
+  que se prova é o pipeline, não a semântica.
+- **Velocidade/RAM**: o encoder é escalar e o ViT de 27 camadas
+  é pesado — no celular, descrever uma foto pode levar de
+  dezenas de segundos a minutos, e o par 1.6B + mmproj passa de
+  1,2 GB. Comece sempre pelo **LFM2.5-VL-450M** (218 MB + 98 MB).
+
+**Testes novos (em `teste_visao()`, +57 verificações):**
+pixel-unshuffle com a ordem exata do clip (valores distintos por
+patch/canal); decodificação PPM/BMP/PNG com pixels conferidos
+(o PNG de teste é um 2x2 RGB válido, com inflate dinâmico);
+JPEG recusado com a palavra "JPEG" na mensagem; preprocess
+(16x16 -> smart resize 64x64, vermelho normalizado para
+(1, -1, -1)); encoder com mmproj sintético de pesos com padrão:
+64 tokens x 64 dims, finitos, determinísticos, e **imagens
+diferentes geram embeddings diferentes** (vermelho x azul e
+vermelho x preto, diff > 1e-6); encoder recusa projetor
+`qwen2vl_merger`; encoder com pesos zerados não quebra.
+
+**Verificação (observada):** build do zero (Release, `-Wall
+-Wextra`, `LUNA_BUILD_TESTS=ON`, log em `/tmp/luna150-build.log`):
+**0 erros, 0 warnings**; testes unitários (`./build/luna_testes`):
+**384 verificações, 0 falhas** (eram 327 na 1.4.3; +57 novas);
+`luna describe` de ponta a ponta (LFM2 sintético + mmproj
+sintético + PPM 16x16, `--max 20 --temp 0`): roda e gera texto,
+exit 0; com mmproj `--fill 0.5`, a foto vermelha e a azul geram
+textos **diferentes** (a imagem influencia a geração); JPEG é
+recusado (exit 1); Qwen2.5 é recusado ("sem injecao de
+embeddings"); sem regressão — `scan` acha os 2 modelos locais,
+`validate` OK em Qwen2.5-0.5B e mini-gpt-teste, `run` em texto
+no Qwen2.5 continua OK. **Versão:** `luna-lite 1.5.0`
+(`--version`, README, esta seção). Não publicado no GitHub —
+código pronto só localmente.
+
+**Para testar no Termux do Sergio (depois de `git pull` + rebuild):**
+
+```bash
+./build/luna describe -m LFM2.5-VL-450M \
+  --mmproj /storage/emulated/0/Modelos/mmproj-LFM2.5-VL-450m-Q8_0.gguf \
+  --image foto.png "descreva a imagem em português"
+```
+
+## 13. JPEG de verdade no `describe` — versão 1.5.1 (2026-12-05)
+
+**O que era:** a visão da 1.5.0 só aceitava PNG/PPM/BMP — a foto do
+celular sai em JPEG, e o `describe` recusava com "converta a foto
+para PNG". O usuário pediu para continuar o projeto enquanto tomava
+café, com o JPEG e o tiling 512 como próximos passos.
+
+**O que foi implementado (arquivos novos `include/luna/jpeg.h` /
+`src/jpeg.cpp`, sem dependência externa):**
+
+- **Decodificador JPEG baseline** (`decode_jpeg`): SOF0 e SOF1
+  (sequencial estendido, decodifica igual ao baseline), 8 bits,
+  1 componente (cinza) ou 3 (YCbCr, ou RGB quando o APP14 Adobe diz
+  transform 0), subsampling 4:4:4 / 4:2:2 / 4:2:0 / 4:1:1 (e outros
+  fatores 1..4, upsampling de croma por repetição do vizinho mais
+  próximo), tabelas de Huffman e de quantização quaisquer (lidas do
+  arquivo), marcadores de restart (DRI/RSTn) e byte stuffing (FF00).
+  IDCT float própria; limites de segurança (largura/altura <= 8192,
+  no máximo 16M pixels — uma foto de celular 4032x3024 tem 12,2M);
+  arquivo truncado ou com tabela inválida devolve false, sem ler
+  fora do buffer.
+- **Não cobre (recusa com mensagem clara):** progressivo (SOF2),
+  aritmético (SOF9/10/11), 12 bits, 4 componentes (CMYK/YCCK) e
+  JPEG sem o quadro SOF.
+- **Ligação:** `decode_image` (src/vision.cpp) já despacha JPEG
+  pelo magic `FF D8`; o `describe` aceita o arquivo direto, sem
+  conversão. Mensagens desatualizadas foram corrigidas (`--help`,
+  comentários, `vision.h`, e a mensagem do `sniff_image` em
+  mmproj.cpp que dizia que o luna "ainda não decodifica pixels").
+- **Ferramenta de teste**: `tools/gerar_jpeg_teste.py` gera os
+  fixtures JPEG de verdade embutidos em `tests/jpeg_fixtures.h`
+  (PIL + codificador próprio em Python com restart) e
+  `teste_jpeg()` confere os pixels contra o PIL.
+
+**O que NÃO foi (e por quê):**
+
+- **Tiling / resolução variável 512**: implementado na 1.5.1 —
+  ver §14 abaixo (tiles 512 + thumbnail, com os marcadores
+  `<|image_start|>` / `<|img_row_R_col_C|>` / `<|img_thumbnail|>` /
+  `<|image_end|>`).
+- **Qualidade com o modelo real**: o mmproj real do Sergio não
+  está nesta máquina. O pipeline foi validado de ponta a ponta com
+  modelos sintéticos (abaixo); a qualidade da descrição com o
+  LFM2.5-VL-450M/1.6B real só se confirma no Termux dele. Com
+  pesos sintéticos, a saída é sem sentido (esperado) — o que se
+  prova é o pipeline, não a semântica.
+
+**Testes novos (em `teste_jpeg()`, +30 verificações):**
+4:4:4 8x8 vermelho sólido (PIL, q95, ±4); 4:2:0 16x16 gradiente
+(PIL, q90 — cantos ±6, interior ±12, diferença documentada:
+vizinho mais próximo no luna x "fancy upsampling" triangular no
+libjpeg); cinza 8x8 gradiente (R=G=B, ±4); restart 4:2:0 34x18
+com RST a cada 2 MCUs e restart 4:4:4 (borda exata ±4);
+progressivo recusado com "progressivo" na mensagem; truncado
+recusado com "JPEG" na mensagem, sem crash.
+
+**Verificação (observada):** build do zero (Release, `-Wall
+-Wextra`, `LUNA_BUILD_TESTS=ON`, log em `/tmp/luna151-build.log`):
+**0 erros, 0 warnings**; testes unitários (`./build/luna_testes`):
+**415 verificações, 0 falhas** (eram 384 na 1.5.0; +30 novas do
+JPEG em `teste_jpeg()`, mais o ajuste no teste de visão que agora
+aceita JPEG de verdade); `luna describe` de ponta a ponta
+(LFM2 sintético + mmproj sintético `--fill 0.5` + JPEG 32x32
+vermelho e azul, `--max 20 --temp 0`): roda e gera texto, exit 0
+nos dois, "32x32 -> smart resize 64x64", 64 tokens de imagem —
+o JPEG decodifica e alimenta o encoder como o PNG; com pesos
+sintéticos o texto gerado é sem sentido nos dois casos (o mesmo
+que já acontecia com PPM — a prova de que a imagem influencia
+está nos embeddings, conferida em `teste_visao()`); sem
+regressão — `scan`/`validate`/`run` em texto no Qwen2.5 continuam
+OK. **Versão:** `luna-lite 1.5.1` (`--version`, README, esta
+seção). Não publicado no GitHub — código pronto só localmente.
+
+**Para testar no Termux do Sergio (depois de `git pull` + rebuild):**
+
+```bash
+./build/luna describe -m LFM2.5-VL-450M \
+  --mmproj /storage/emulated/0/Modelos/mmproj-LFM2.5-VL-450m-Q8_0.gguf \
+  --image foto.jpg "descreva a imagem em português"
+```
+
+## 14. Tiling 512 + thumbnail do LFM2.5-VL — versão 1.5.1 (2026-12-05)
+
+**O que era:** a visão da 1.5.0/§13 processava uma única imagem com
+smart resize (mín. 64, máx. 256 tokens de imagem): foto grande era
+reduzida para caber numa vista só e perdia detalhe. O LFM2.5-VL
+oficial divide a foto em tiles 512x512 + um thumbnail global.
+
+**O que foi implementado (mesma versão 1.5.1 do JPEG):**
+
+- **Metadados de tiling no mmproj** (`src/mmproj.cpp`): o
+  `load_mmproj` lê `clip.vision.preproc_min_tiles`,
+  `preproc_max_tiles`, `preproc_tile_size`,
+  `preproc_max_pixels_tolerance` e `clip.vision.image_min/max_pixels`
+  (que viram `min/max_image_tokens`); mmproj antigo, sem essas
+  chaves, usa os padrões do `processor_config.json` do LFM2.5-VL
+  (min 2, max 10 tiles, tile 512, tolerância 2.0, 64..256 tokens por
+  vista). Valores absurdos geram aviso, não erro. O `luna mmproj`
+  mostra a linha de tiling (tile, grade, tokens/tile e o máximo com
+  tiling) e o texto "COMPATIVEL (no papel...)" do `mmproj --modelo`
+  foi corrigido — a visão roda desde a 1.5.0.
+- **Plano de tiling** (`plan_lfm2_tiling`, `src/vision.cpp`, função
+  pura, sem I/O): segue o processador oficial do LFM2.5-VL
+  (transformers `Lfm2VlImageProcessorFast` e llama.cpp tools/mtmd,
+  PR #19454, com o refinamento #30261): a imagem é "grande" quando
+  o smart resize passa de `max_tokens * patch² * scale² *
+  tolerância` pixels; a grade é a de aspecto mais próximo entre as
+  grades com 2..10 tiles; a imagem é esticada para a grade e
+  cortada em tiles em ordem de linha; o thumbnail é o smart resize.
+  Tudo em **double** (o `transformers` usa float64): com float, o
+  caso 400x600 dá thumbnail 416x608 (errado) e grade 2x5 para
+  720x1600 (errado); com double dá 384x608 e 2x4 (certo).
+- **Smart resize compartilhado** (`smart_resize_dims`): a mesma
+  conta (double, round half-to-even como o `round()` do Python)
+  serve o `preprocess_image` e o thumbnail do tiling — o
+  `preprocess_image` antigo, em float, foi refatorado para usá-la
+  (o comportamento para os tamanhos já testados não mudou).
+- **Vistas** (`preprocess_image_tiled`): tiles em ordem de linha
+  (row 1..N, col 1..M) e o **thumbnail por último** — a ordem dos
+  marcadores do modelo. O resize refinado estica a imagem para a
+  grade (PAD_NONE do llama.cpp #30261); o thumbnail usa o
+  fit+pad de sempre.
+- **`luna describe` com tiling**: `--tile-size N` força outro
+  tamanho de tile (0 = o do mmproj); cada vista é codificada
+  separada pelo encoder e os embeddings são concatenados; os
+  marcadores vão por `forward(id)` — `<|image_start|>`, por tile
+  `<|img_row_R_col_C|>` (1-based), `<|img_thumbnail|>` e
+  `<|image_end|>` (sem tiling, só início + fim); se o modelo não
+  tem o marcador no vocab, ele é pulado com aviso em stderr. A
+  checagem de janela conta marcadores + todos os tokens de imagem
+  e recusa (exit 2, mensagem clara) quando não cabe.
+- **Tokenizer** (`src/tokenizer.cpp`): os marcadores de imagem do
+  LFM2 (`<image>`, `<|image_start|>`, `<|image_end|>`,
+  `<|img_thumbnail|>` e os 100 `<|img_row_R_col_C|>`) entraram na
+  lista de especiais (só ficam os que existem no vocab) e o
+  `pre_tokenize` só varre a lista quando o caractere é `<`.
+  Ressalva: tokenizadores **por caractere** (MiniGPT e o LFM2
+  sintético, sem merges) não passam pelo `pre_tokenize` — o
+  `encode()` deles quebra os especiais em caracteres, como já
+  acontecia com `<|im_start|>` antes desta versão. No `describe`
+  isso não atrapalha (os marcadores vão por `id_of`, não por
+  `encode()`), e no modelo real (BPE) os especiais são agrupados
+  normalmente.
+- **`n_tokens_for` corrigido (ceil, não floor)**: o pixel-unshuffle
+  completa a borda com zeros, então um resto de patch ainda vira
+  um token — antes o `n_tokens_for()` discordava do `encode()`
+  para tamanhos não múltiplos de `patch*scale` (ex: 36x36 com
+  patch 4 e scale 2 dá 25 tokens, não 16).
+- **Geradores sintéticos**: `tools/gerar_lfm2_teste.py` inclui os
+  103 marcadores no vocab (230 tokens) e
+  `tools/gerar_mmproj_teste.py` escreve as 6 chaves `preproc_*`
+  (o `escreve_mmproj_minimo` dos testes unitários também).
+
+**O limite de 256 tokens é POR VISTA, não o total.** Cada tile
+512x512 tem 256 tokens e o thumbnail tem no máximo 256 — o total
+de uma foto é `(n_tiles + 1) * tokens_por_vista`, até 2816 tokens
+(10 tiles + thumbnail). O plano conferido contra o processador
+oficial (oráculo Python, patch 16, scale 2):
+
+| foto | grade | thumbnail | tokens (tiles + thumb) |
+|---|---|---|---|
+| 512x512 | sem tiling | 512x512 | 256 |
+| 1024x1024 | 2x2 | 512x512 | 1280 |
+| 2000x600 | 3x1 | 928x256 | 1000 |
+| 400x600 | sem tiling | 384x608 | 228 |
+| 720x1600 | 2x4 | 320x736 | 2278 |
+| 1080x1920 | 2x4 | 384x672 | 2300 |
+| 2560x1440 | 4x2 | 672x384 | 2300 |
+| 4032x3024 (foto de celular) | 3x2 | 576x416 | 1770 |
+| 300x500 | sem tiling | 288x512 | 144 |
+| 100x5000 | sem tiling | 64x3616 | 226 |
+
+**O que NÃO foi (e por quê):**
+
+- **Visão para Qwen2-VL (projetor `qwen2vl_merger`)**: não foi
+  feito nesta rodada. Precisa de um encoder ViT novo (patch 14),
+  de rotary embeddings na torre de visão e do projetor merger —
+  um trabalho grande, fora do escopo do JPEG + tiling, e mexer
+  nele agora arriscaria o que já funciona. O validador continua
+  reconhecendo o tipo `qwen2vl_merger`, mas o `describe` recusa
+  (o encoder é só `lfm2` e o backend Qwen2 não tem
+  `forward_embd`). É o próximo passo depois de validar o tiling
+  com o modelo real no Termux.
+- **JPEG 12 bits / progressivo / aritmético / CMYK**: continuam
+  recusados com mensagem clara (ver §13).
+- **Qualidade com o modelo real**: o mmproj real do Sergio não
+  está nesta máquina — o pipeline foi validado de ponta a ponta
+  com modelos sintéticos (abaixo); a qualidade da descrição com
+  o LFM2.5-VL-450M/1.6B real só se confirma no Termux dele.
+
+**Testes novos (em `teste_tiling()`, +~100 verificações):** plano
+contra o oráculo Python (10 tamanhos, grade + thumbnail + tokens
+exatos); `smart_resize_dims` direto no caso 400x600 (384x608, o
+que muda com float); `min_tiles == max_tiles == 1` nunca usa
+tiling; grade pequena 3x3 com tile 64 (total 832); saneamento do
+`tile_config_for` com metadata absurdo; vistas de uma imagem
+256x256 (metade vermelha, metade azul): 9 tiles em ordem de linha
++ thumbnail por último, com o conteúdo certo em cada tile
+(centro do tile (1,1) vermelho, (1,3) azul); encoder por vista
+(64 tokens/tile, 256 no thumbnail, total 832) com embeddings
+diferentes entre tiles de cores diferentes; `n_tokens_for` com
+ceil (36x36 = 25).
+
+**Verificação (observada):** build do zero (Release, `-Wall
+-Wextra`, `LUNA_BUILD_TESTS=ON`): **0 erros, 0 warnings**;
+testes unitários (`./build/luna_testes`): **522 verificações, 0
+falhas** (eram 415 na §13; +107 novas do tiling e dos asserts de
+`preproc_*` no `teste_mmproj`); build ASan/UBSan também passa os
+522 sem erros. `luna describe` de ponta a ponta (LFM2 sintético,
+ctx 512, + mmproj sintético `--fill 0.01 --llm-hidden 64`):
+PNG e JPEG pequenos sem tiling (64 tokens, exit 0); PNG 256x256
+`--tile-size 16` (grade 3x3 + thumbnail, 292 tokens, 10 vistas,
+exit 0); JPEG 256x256 com o mesmo plano (exit 0, mesma saída que
+o PNG); faixa 512x128 `--tile-size 32` (grade 4x1 + thumbnail,
+320 tokens, 5 vistas, exit 0); imagens diferentes geram saídas
+diferentes (com `--temp 0.9`, 3 rodadas de cada: vermelho/azul e
+verde sólido dão textos disjuntos; com `--temp 0` o greedy
+parava no EOS e as duas saíam vazias — pesos aleatórios, não
+erro do pipeline); `--tile-size 32` (400 tokens de imagem) é
+recusado com exit 2 e mensagem clara (prompt 167 + imagem 400 +
+resposta 16 > janela 512 — o prompt do modelo sintético é longo
+porque o tokenizer por caractere não agrupa os especiais; no
+modelo real, BPE, o prompt é bem menor). Sem regressão: `scan`
+acha os 2 modelos, `validate` OK no Qwen2.5-0.5B e no
+mini-gpt-teste, `run` em texto no Qwen2.5 responde em português.
+**Versão:** `luna-lite 1.5.1` (`--version`, README, esta seção).
+Não publicado no GitHub — código pronto só localmente.
+
+**Para testar no Termux do Sergio (depois de `git pull` + rebuild):**
+
+```bash
+# Foto JPEG direto da câmera — tiling 512 + thumbnail automático:
+./build/luna describe -m LFM2.5-VL-450M \
+  --mmproj /storage/emulated/0/Modelos/mmproj-LFM2.5-VL-450m-Q8_0.gguf \
+  --image foto.jpg "descreva a imagem em português"
+# Uma foto 4032x3024 vira grade 3x2 + thumbnail = 1770 tokens de
+# imagem. Se a janela não couber, o luna recusa com a conta
+# (prompt + imagem + resposta); aí use --tile-size 256 (64
+# tokens/tile) ou --max menor. Comece pelo 450M (218 MB + mmproj
+# 98 MB) — o 1.6B + mmproj passa de 1,2 GB no celular.
+```

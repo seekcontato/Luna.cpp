@@ -8,6 +8,8 @@ class Lfm2Backend : public IArchBackend {
 public:
     bool load(GgufFile& g) override;
     void forward(int32_t token, int pos) override;
+    void forward_embd(const float* emb, int pos) override;
+    bool supports_forward_embd() const override { return true; }
     void reset() override;
     void reset_conv() override;
 
@@ -98,6 +100,11 @@ private:
     void rope_partial(float* q, float* k, int pos);
     void forward_attn(Layer& L, int l, int pos);
     void forward_conv(Layer& L, int l, int pos);
+    // Camadas + norm final + logits, com x_ já preenchido (pelo
+    // embedding do token em forward() ou pelo vetor pronto em
+    // forward_embd()). É o mesmo caminho nos dois casos: os
+    // embeddings de imagem passam pelas mesmas camadas do LLM.
+    void forward_hidden(int pos);
 };
 
 }

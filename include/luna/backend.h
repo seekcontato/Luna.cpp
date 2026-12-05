@@ -14,6 +14,15 @@ public:
     virtual bool load(GgufFile& g) = 0;
     virtual void forward(int32_t token, int pos) = 0;
 
+    // Alimenta um vetor de embedding já pronto (ex: de imagem) em vez
+    // do embedding de um token. É assim que os embeddings de imagem do
+    // encoder de visão entram no LLM: cada token de imagem ocupa uma
+    // posição da sequência com o seu vetor de hidden. Padrão: não
+    // suportado (não faz nada) — backends que implementam devolvem
+    // true em supports_forward_embd(). Ver include/luna/vision.h.
+    virtual void forward_embd(const float* emb, int pos) { (void)emb; (void)pos; }
+    virtual bool supports_forward_embd() const { return false; }
+
     // Processa n tokens de uma vez, começando na posição start_pos.
     //
     // O padrão é o loop ingênuo (um forward por token) — igual ao comportamento
