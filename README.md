@@ -1,10 +1,13 @@
 # luna-lite
 
-> Versão 1.5.1 — a visão funciona de verdade: encoder SigLIP2 NaFlex
-> + projetor LFM2, `luna describe` descreve a foto (PNG/JPEG/PPM/BMP),
-> com `forward_embd()` nos backends LFM2/LFM3 e tiling 512 + thumbnail
-> do LFM2.5-VL (2026-12-05). Ver [MELHORIAS.md](MELHORIAS.md) §13 (JPEG)
-> e §14 (tiling).
+> Versão 1.5.3 — a norma de entrada do projetor (`mm.input_norm`)
+> é opcional: o mmproj oficial do LFM2.5-VL-450M não tem esse tensor
+> e o encoder agora pula a normalização, como o llama.cpp (2026-12-05).
+> Ver [MELHORIAS.md](MELHORIAS.md) §16.
+> A 1.5.2 continua documentada lá (§15): nome parcial não confunde
+> LLM com mmproj, e o mesmo arquivo por dois caminhos (symlink) conta
+> uma vez só (2026-12-05).
+> A 1.5.1 continua documentada lá (§13 JPEG e §14 tiling).
 > A 1.5.0 continua documentada lá (§12): a visão de verdade (sem JPEG).
 > A 1.4.3 continua documentada lá (§11.6): correção do validador de mmproj.
 > A 1.4.2 continua documentada lá (§11): base do projetor de visão.
@@ -252,6 +255,16 @@ LLM LFM2/LFM3, que têm `forward_embd()`. Detalhes: MELHORIAS.md
 
 No `scan`, um mmproj aparece como `mmproj (projetor de visao)` —
 não é modelo de linguagem, então o `run`/`chat` não o escolhe.
+Na 1.5.2, isso vale também para o nome parcial: `LFM2.5-VL-450M`
+resolve para o LLM mesmo com o mmproj do mesmo modelo na pasta, e
+o mesmo arquivo por dois caminhos (ex: `/storage/emulated/0/Modelos`
+e `~/storage/shared/Modelos`, que é um link para a mesma pasta)
+conta uma só vez — ver [MELHORIAS.md](MELHORIAS.md) §15.
+Na 1.5.3, a norma de entrada do projetor (`mm.input_norm.weight`)
+é **opcional**: o mmproj oficial do LFM2.5-VL-450M não tem esse
+tensor (só `mm.1`/`mm.2`) e o encoder pula a normalização, como o
+llama.cpp — ver [MELHORIAS.md](MELHORIAS.md) §16. Um mmproj sem os
+lineares do projetor (`mm.1`/`mm.2`) continua inválido.
 Pares do Sergio: LFM2.5-VL-450M + mmproj 450m e LFM2.5-VL-1.6B +
 mmproj 1.6b são os pares certos; LFM3-VL-2B + mmproj LFM3 também
 (backend lfm3 com `forward_embd()`); o mmproj do Qwen3.5 não roda

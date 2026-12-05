@@ -12,8 +12,11 @@ namespace luna {
 // Pipeline (o mesmo do llama.cpp, tools/mtmd/clip.cpp, PROJECTOR_TYPE_LFM2):
 //   foto -> decodifica pixels -> smart resize (clip, LFM2) -> normaliza
 //   -> patches 16x16 -> ViT SigLIP2 (LayerNorm, atenção, GELU tanh)
-//   -> pixel-unshuffle x2 -> LayerNorm -> MLP (mm.1 GELU, mm.2)
-//   -> embeddings no espaço do LLM -> forward_embd() no backend.
+//   -> pixel-unshuffle x2 -> LayerNorm de entrada do projetor
+//   (OPCIONAL, 1.5.3: o mmproj oficial do LFM2.5-VL-450M não tem
+//   mm.input_norm — o llama.cpp pula a normalização nesse caso)
+//   -> MLP (mm.1 GELU, mm.2) -> embeddings no espaço do LLM
+//   -> forward_embd() no backend.
 //
 // O encoder é GENÉRICO: lê block_count, embedding_length, feed_forward,
 // head_count, patch_size e image_size do metadata do mmproj — o 450M usa

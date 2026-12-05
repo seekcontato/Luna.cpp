@@ -72,6 +72,11 @@ struct MmprojInfo {
     bool has_vision_encoder = false;
     bool has_text_encoder = false;
     bool has_llava_projector = false;
+    // Norma de entrada do projetor (mm.input_norm.weight): OPCIONAL
+    // (1.5.3). O mmproj oficial do LFM2.5-VL-450M não tem esse tensor
+    // (só mm.1/mm.2) e o encoder pula a normalização nesse caso, como
+    // o llama.cpp ("in LFM2-VL input norm is optional"). Não invalida.
+    bool has_mm_input_norm = false;
     MmprojVision vision;
     int      n_tensors = 0;
     uint64_t file_bytes = 0;

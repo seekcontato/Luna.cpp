@@ -642,6 +642,52 @@ static void teste_scan_selecao() {
     CHECA(!resolve_model_path("nao-existe", {base}, resolvido, cands));
     CHECA(cands.empty());
 
+    // ---- 1.5.2: mmproj nunca é modelo; mesmo arquivo por 2 caminhos conta 1x ----
+    // Pasta separada com o par do Sergio: LLM LFM2.5-VL-450M + seu mmproj.
+    fs::create_directories(base + "/vl");
+    escreve_gguf_minimo(base + "/vl/LFM2.5-VL-450M-Q4_K_M.gguf", "lfm2");
+    escreve_gguf_minimo(base + "/vl/mmproj-LFM2.5-VL-450m-Q8_0.gguf", "clip");
+    auto vl = scan_models({base + "/vl"}, 3);
+    CHECA(vl.size() == 2);  // o scan continua LISTANDO o mmproj, marcado como projetor
+    CHECA(vl[0].filename == "LFM2.5-VL-450M-Q4_K_M.gguf");
+    CHECA(is_runnable_model(vl[0]));
+    CHECA(vl[1].arch == "clip" && !is_runnable_model(vl[1]));
+    // Nome parcial que bate no LLM e no mmproj resolve só o LLM.
+    CHECA(resolve_model_path("LFM2.5-VL-450M", {base + "/vl"}, resolvido, cands));
+    CHECA(resolvido == vl[0].path);
+    CHECA(cands.size() == 1);
+    // O mesmo nome, pedindo projetor, resolve só o mmproj.
+    CHECA(resolve_model_path("LFM2.5-VL-450M", {base + "/vl"}, resolvido, cands, ResolveKind::Mmproj));
+    CHECA(resolvido == vl[1].path);
+    CHECA(cands.size() == 1);
+    // Nome que só bate no mmproj não resolve como modelo.
+    CHECA(!resolve_model_path("mmproj-LFM2.5", {base + "/vl"}, resolvido, cands));
+    CHECA(cands.empty());
+    // Escolha por número/nome na lista com mmproj ignora o projetor.
+    CHECA(select_model_by_input(vl, "LFM2.5-VL-450M", caminho, cands));
+    CHECA(caminho == vl[0].path);
+    CHECA(select_model_by_input(vl, "1", caminho, cands));
+    CHECA(caminho == vl[0].path);
+    CHECA(!select_model_by_input(vl, "2", caminho, cands));  // só há 1 modelo rodável
+    // ".gguf" bate nos 2 arquivos, mas só 1 é modelo — resolve para o LLM.
+    CHECA(select_model_by_input(vl, ".gguf", caminho, cands));
+    CHECA(caminho == vl[0].path);
+    CHECA(cands.size() == 1);
+
+    // Mesmo arquivo por dois caminhos (symlink, como
+    // ~/storage/shared/Modelos -> /storage/emulated/0/Modelos no
+    // Termux): 1 entrada só, no scan e na resolução.
+    const std::string base_link = "/tmp/luna_testes_scan_link";
+    fs::remove_all(base_link, ec);
+    fs::create_directories(base_link);
+    fs::create_directory_symlink(base + "/vl", base_link + "/Modelos");
+    auto vl_dup = scan_models({base + "/vl", base_link + "/Modelos"}, 3);
+    CHECA(vl_dup.size() == 2);
+    CHECA(resolve_model_path("LFM2.5-VL-450M", {base + "/vl", base_link + "/Modelos"}, resolvido, cands));
+    CHECA(cands.size() == 1);
+    CHECA(resolvido == vl[0].path);
+    fs::remove_all(base_link, ec);
+
     fs::remove_all(base, ec);
 }
 
@@ -654,7 +700,13 @@ static void escreve_mmproj_minimo(const std::string& caminho, const std::string&
                                   std::vector<uint64_t> mm2_dims = {128, 64},
                                   int emb = 64, int patch = 4, int img = 16, int proj = 64,
                                   int ff = 128, int heads = 2,
-                                  float fill = 0.f) {
+                                  float fill = 0.f, bool sem_norm = false,
+                                  std::vector<uint64_t> norm_dims = {},
+                                  bool sem_projetor = false) {
+    // `sem_norm` (1.5.3): omite mm.input_norm.weight, como o mmproj
+    // OFICIAL do LFM2.5-VL-450M (só mm.1/mm.2 no projetor). `norm_dims`
+    // vazio = tamanho certo (emb*4); passe outro valor para testar a
+    // norma com tamanho errado. `sem_projetor`: omite mm.1/mm.2.
     // `fill` > 0: os pesos saem com um padrão determinístico
     // (fill * ((i % 7) + 1)) em vez de zeros — é o que o teste de
     // visão usa para provar que o sinal da imagem atravessa o
@@ -703,11 +755,19 @@ static void escreve_mmproj_minimo(const std::string& caminho, const std::string&
         tens.push_back({p + "ffn_down.weight", {128, 64}});
     }
     tens.push_back({"v.post_ln.weight", {(uint64_t)emb}});
-    tens.push_back({"mm.input_norm.weight", {256}});
-    tens.push_back({"mm.1.weight", {256, 128}});
-    tens.push_back({"mm.1.bias", {128}});
-    tens.push_back({"mm.2.weight", mm2_dims});
-    tens.push_back({"mm.2.bias", {(uint64_t)proj}});
+    if (!sem_norm) {
+        // A norma cobre os emb*4 canais depois do pixel-unshuffle
+        // (igual à entrada do mm.1); norm_dims vazio = tamanho certo.
+        std::vector<uint64_t> nd = norm_dims.empty()
+            ? std::vector<uint64_t>{(uint64_t)emb * 4} : norm_dims;
+        tens.push_back({"mm.input_norm.weight", nd});
+    }
+    if (!sem_projetor) {
+        tens.push_back({"mm.1.weight", {256, 128}});
+        tens.push_back({"mm.1.bias", {128}});
+        tens.push_back({"mm.2.weight", mm2_dims});
+        tens.push_back({"mm.2.bias", {(uint64_t)proj}});
+    }
 
     // Metadados (23 chaves; as 6 últimas são o tiling do LFM2.5-VL,
     // 1.5.1 — total_factor do sintético é 8, então 64 tokens = 4096 px).
@@ -878,6 +938,40 @@ static void teste_mmproj() {
     // Tokens do LFM2.5-VL real: imagem 256, patch 16 -> 256
     // patches, unshuffle x2 -> 64 tokens.
     CHECA(il.image_tokens_default() == 64);
+
+    // 1.5.3 — norma de entrada do projetor OPCIONAL: o mmproj
+    // OFICIAL do LFM2.5-VL-450M (201 tensores) não tem
+    // mm.input_norm.weight (só mm.1/mm.2) e mesmo assim é válido.
+    // O validador registra has_mm_input_norm; o encoder pula a
+    // normalização nesse caso, como o llama.cpp ("in LFM2-VL input
+    // norm is optional"). O mmproj "bom" (com norma) registra true.
+    CHECA(info.has_mm_input_norm);
+    escreve_mmproj_minimo(base + "/sem-norm.gguf", "lfm2", false,
+                          {4, 4, 3, 64}, {128, 64}, 64, 4, 16, 64, 128, 2, 0.f, true);
+    MmprojInfo isn;
+    CHECA(load_mmproj(base + "/sem-norm.gguf", isn, err));
+    CHECA(isn.valid);
+    CHECA(isn.problems.empty());
+    CHECA(!isn.has_mm_input_norm);
+    CHECA(mmproj_compat(isn, "lfm2", 64).empty());
+    // Norma PRESENTE com tamanho errado continua sendo problema.
+    escreve_mmproj_minimo(base + "/norm-errada.gguf", "lfm2", false,
+                          {4, 4, 3, 64}, {128, 64}, 64, 4, 16, 64, 128, 2, 0.f, false, {999});
+    MmprojInfo ine;
+    CHECA(load_mmproj(base + "/norm-errada.gguf", ine, err));
+    CHECA(!ine.valid);
+    bool achou_norm = false;
+    for (auto& p : ine.problems) if (p.find("mm.input_norm") != std::string::npos) achou_norm = true;
+    CHECA(achou_norm);
+    // Sem o projetor (mm.1/mm.2) o mmproj continua inválido.
+    escreve_mmproj_minimo(base + "/sem-projetor.gguf", "lfm2", false,
+                          {4, 4, 3, 64}, {128, 64}, 64, 4, 16, 64, 128, 2, 0.f, false, {}, true);
+    MmprojInfo isp;
+    CHECA(load_mmproj(base + "/sem-projetor.gguf", isp, err));
+    CHECA(!isp.valid);
+    bool achou_proj = false;
+    for (auto& p : isp.problems) if (p.find("projetor") != std::string::npos) achou_proj = true;
+    CHECA(achou_proj);
 
     // 1.4.3 — a ordem ANTIGA (PyTorch) tem que continuar sendo
     // recusada: patch_embd [64, 3, 4, 4] não é formato GGUF.
@@ -1406,6 +1500,53 @@ static void teste_visao() {
         std::vector<float> tok;
         CHECA(encz.encode(norm, ow, oh, tok, err));
         CHECA(tok.size() == (size_t)64 * 64 && todos_finitos(tok));
+    }
+    // 1.5.3 — encoder com mmproj SEM mm.input_norm (o formato REAL
+    // do LFM2.5-VL-450M, 201 tensores): carrega sem erro, codifica,
+    // e imagens diferentes geram embeddings diferentes — o sinal
+    // atravessa o projetor sem a normalização de entrada.
+    {
+        escreve_mmproj_minimo(base + "/sem-norm.gguf", "lfm2", false,
+                              {4, 4, 3, 64}, {128, 64}, 64, 4, 16, 64, 128, 2, 0.01f, true);
+        GgufFile gs;
+        CHECA(gs.load(base + "/sem-norm.gguf"));
+        MmprojInfo is;
+        CHECA(load_mmproj(gs, base + "/sem-norm.gguf", is, err));
+        CHECA(is.valid && !is.has_mm_input_norm);
+        VisionEncoder encs;
+        CHECA(encs.load(gs, is, err));
+        auto codifica_cor = [&](int canal) {
+            ImagePixels in;
+            in.w = 16; in.h = 16;
+            in.rgb.assign(16 * 16 * 3, 0);
+            for (int i = 0; i < 16 * 16; ++i) in.rgb[i * 3 + canal] = 255;
+            std::vector<float> norm;
+            int ow = 0, oh = 0;
+            CHECA(preprocess_image(in, is, norm, ow, oh, err));
+            std::vector<float> tok;
+            CHECA(encs.encode(norm, ow, oh, tok, err));
+            CHECA(tok.size() == (size_t)64 * 64 && todos_finitos(tok));
+            return tok;
+        };
+        std::vector<float> t_verm = codifica_cor(0);
+        std::vector<float> t_azul = codifica_cor(2);
+        float diff = 0.f;
+        for (size_t i = 0; i < t_verm.size(); ++i)
+            diff = std::max(diff, std::fabs(t_verm[i] - t_azul[i]));
+        CHECA(diff > 1e-6f);
+    }
+    // Encoder recusa mmproj sem o projetor (mm.1/mm.2).
+    {
+        escreve_mmproj_minimo(base + "/sem-projetor.gguf", "lfm2", false,
+                              {4, 4, 3, 64}, {128, 64}, 64, 4, 16, 64, 128, 2, 0.f, false, {}, true);
+        GgufFile gp;
+        CHECA(gp.load(base + "/sem-projetor.gguf"));
+        MmprojInfo ip;
+        CHECA(load_mmproj(gp, base + "/sem-projetor.gguf", ip, err));
+        CHECA(!ip.valid);
+        VisionEncoder encp;
+        CHECA(!encp.load(gp, ip, err));
+        CHECA(err.find("mm.1.weight") != std::string::npos);
     }
 
     fs::remove_all(base, ec);

@@ -74,6 +74,8 @@ static void usage(const char* p) {
         "\n"
         "<modelo> pode ser um caminho completo OU um pedaco do nome do arquivo\n"
         "(ex: \"qwen2.5-0.5b\") -- procura em ./models/ e na pasta atual.\n"
+        "Arquivos mmproj (projetores de visao) nunca sao escolhidos como modelo —\n"
+        "mesmo que o nome bata neles; valide com 'luna mmproj <arquivo>'.\n"
         "Dica: LUNA_THREADS=N ajusta quantos nucleos usar (padrao: 4 em ARM, ate 8 em PC).\n"
         "      LUNA_BATCH=N tokens por lote no prefill (padrao 32; 1 = modo antigo).\n"
         "      LUNA_KV_F16=0 guarda o KV cache em f32 em vez de f16.\n"
@@ -161,15 +163,28 @@ static void print_where_to_put() {
 // (ou o nome parcial) do usuário. Com 1 modelo só, escolhe ele direto.
 // Devolve false quando não há modelo, o usuário cancelou (Enter vazio)
 // ou a entrada não é um terminal sem dados (pipe/script vazio).
+// A lista de escolha só tem modelos rodáveis: mmproj (projetores de
+// visão) aparecem no `scan`, mas nunca aqui — senão o número que o
+// usuário vê não bateria com o número que resolve.
 static bool pick_model_interactive(const std::vector<ModelEntry>& models, std::string& out_path) {
-    if (models.empty()) { print_where_to_put(); return false; }
-    if (models.size() == 1) {
-        std::printf("[auto] so tem um modelo: '%s' (%s)\n", models[0].filename.c_str(), models[0].path.c_str());
-        out_path = models[0].path;
+    std::vector<ModelEntry> runnable;
+    for (auto& m : models) if (is_runnable_model(m)) runnable.push_back(m);
+    if (runnable.empty()) {
+        if (!models.empty()) {
+            std::fprintf(stderr, "so encontrei projetores de visao (mmproj) — nenhum modelo de linguagem para rodar.\n");
+            std::fprintf(stderr, "use 'luna mmproj <arquivo>' para validar um projetor, ou coloque um modelo .gguf numa pasta de modelo.\n");
+        } else print_where_to_put();
+        return false;
+    }
+    // Daqui pra frente, `lista` é a lista de escolha: só modelos rodáveis.
+    const std::vector<ModelEntry>& lista = runnable;
+    if (lista.size() == 1) {
+        std::printf("[auto] so tem um modelo: '%s' (%s)\n", lista[0].filename.c_str(), lista[0].path.c_str());
+        out_path = lista[0].path;
         return true;
     }
-    std::printf("Modelos encontrados (%zu):\n", models.size());
-    print_model_list(models);
+    std::printf("Modelos encontrados (%zu):\n", lista.size());
+    print_model_list(lista);
     for (int tentativa = 0; tentativa < 3; ++tentativa) {
         std::printf("escolha o numero (ou o nome parcial, Enter cancela): ");
         std::fflush(stdout);
@@ -187,7 +202,7 @@ static bool pick_model_interactive(const std::vector<ModelEntry>& models, std::s
         if (vazio) { std::fprintf(stderr, "cancelado.\n"); return false; }
 
         std::vector<ModelEntry> cands;
-        if (select_model_by_input(models, line, out_path, cands)) {
+        if (select_model_by_input(lista, line, out_path, cands)) {
             std::printf("[auto] modelo escolhido: '%s'\n", out_path.c_str());
             return true;
         }
@@ -868,15 +883,20 @@ static int cmd_verify(int argc, char** argv) {
 // ---------- mmproj / describe: visão de verdade (1.5.0) ----------
 // resolve_or_report só procura em ./models/ e na pasta atual; um mmproj
 // mora em geral na pasta "Modelos" do Android, então aqui a busca usa
-// todas as pastas de modelo (default_model_dirs).
-static bool resolve_any(const std::string& query, std::string& out_path) {
+// todas as pastas de modelo (default_model_dirs). O `kind` diz o que a
+// busca pode devolver: por padrão só modelos rodáveis — um mmproj nunca
+// resolve como LLM, mesmo que o nome bata nele ("LFM2.5-VL-450M" bate
+// no LLM e no mmproj do mesmo modelo); para o argumento --mmproj, o
+// chamador passa ResolveKind::Mmproj e só o projetor resolve.
+static bool resolve_any(const std::string& query, std::string& out_path,
+                        ResolveKind kind = ResolveKind::Runnable) {
     std::error_code ec;
     if (std::filesystem::exists(query, ec) && std::filesystem::is_regular_file(query, ec)) {
         out_path = query;
         return true;
     }
     std::vector<ModelEntry> cands;
-    if (resolve_model_path(query, default_model_dirs(), out_path, cands)) return true;
+    if (resolve_model_path(query, default_model_dirs(), out_path, cands, kind)) return true;
     if (cands.empty())
         std::fprintf(stderr, "nao achei '%s' em nenhuma pasta de modelo.\n", query.c_str());
     else {
@@ -899,7 +919,7 @@ static int cmd_mmproj(int argc, char** argv) {
     }
     if (path.empty()) { usage(argv[0]); return 1; }
     std::string real;
-    if (!resolve_any(path, real)) return 1;
+    if (!resolve_any(path, real, ResolveKind::Mmproj)) return 1;
 
     MmprojInfo info;
     std::string err;
@@ -982,7 +1002,7 @@ static int cmd_describe(int argc, char** argv) {
 
     // 2) mmproj + par.
     std::string ppath;
-    if (!resolve_any(mmproj, ppath)) return 1;
+    if (!resolve_any(mmproj, ppath, ResolveKind::Mmproj)) return 1;
     MmprojInfo info;
     std::string err;
     if (!load_mmproj(ppath, info, err)) {
@@ -1312,7 +1332,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { usage(argv[0]); return 1; }
     std::string cmd = argv[1];
     if (cmd == "--help" || cmd == "-h" || cmd == "help") { usage(argv[0]); return 0; }
-    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.5.1 (C++20, sem dependencias de ML)\n"); return 0; }
+    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.5.3 (C++20, sem dependencias de ML)\n"); return 0; }
     if (cmd == "families")              return cmd_families();
     if (cmd == "mmproj" && argc >= 3)   return cmd_mmproj(argc, argv);
     if (cmd == "describe")              return cmd_describe(argc, argv);

@@ -320,6 +320,7 @@ bool load_mmproj(GgufFile& g, const std::string& path, MmprojInfo& out, std::str
     // variam por tipo: LLaVA usa mm.0/mm.1; LFM2 usa
     // mm.input_norm + mm.1/mm.2; Gemma3 usa mm.0/mm.1.
     bool tem_mm = false;
+    bool tem_mm_linear = false;  // ao menos um mm.N.weight (a MLP)
     int64_t saida_mm = -1;
     int melhor_mm = -1;
     for (auto& t : g.tensors()) {
@@ -339,6 +340,7 @@ bool load_mmproj(GgufFile& g, const std::string& path, MmprojInfo& out, std::str
                 std::isdigit((unsigned char)t.name[3]) &&
                 t.name.rfind(".weight") == t.name.size() - 7 &&
                 t.n_dims >= 2) {
+                tem_mm_linear = true;
                 int idx = t.name[3] - '0';
                 if (idx > melhor_mm) { melhor_mm = idx; saida_mm = (int64_t)t.dims[1]; }
             }
@@ -346,9 +348,27 @@ bool load_mmproj(GgufFile& g, const std::string& path, MmprojInfo& out, std::str
     }
     if (!tem_mm)
         out.problems.push_back("nenhum tensor 'mm.*' encontrado: falta o projetor (a MLP que mapeia a imagem para o espaco do LLM).");
+    else if (!tem_mm_linear)
+        out.problems.push_back("o projetor nao tem os lineares mm.1/mm.2 (o arquivo so tem tensores mm.* auxiliares, como mm.input_norm) — falta a MLP do projetor.");
     else if (saida_mm > 0 && v.projection_dim > 0 && saida_mm != v.projection_dim)
         out.problems.push_back("a saida do projetor (" + std::to_string(saida_mm) +
                                ") nao bate com clip.vision.projection_dim (" + std::to_string(v.projection_dim) + ").");
+
+    // Norma de entrada do projetor (mm.input_norm): OPCIONAL (1.5.3).
+    // O mmproj oficial do LFM2.5-VL-450M (201 tensores) não tem esse
+    // tensor — os únicos mm.* dele são mm.1/mm.2 — e o encoder pula
+    // a normalização nesse caso, como o llama.cpp. Só é problema
+    // quando o tensor EXISTE com o tamanho errado (a norma cobre os
+    // embedding_length*scale^2 canais depois do pixel-unshuffle).
+    out.has_mm_input_norm = has("mm.input_norm.weight");
+    if (out.has_mm_input_norm) {
+        const TensorInfo* n = g.tensor("mm.input_norm.weight");
+        int64_t esperado = (int64_t)v.embedding_length * v.scale_factor * v.scale_factor;
+        if (n && n->n_elements != esperado)
+            out.problems.push_back("'mm.input_norm.weight' com " + std::to_string(n->n_elements) +
+                                   " elementos (esperava embedding_length*scale^2 = " +
+                                   std::to_string(esperado) + ").");
+    }
 
     // Quantização: todo tensor precisa ter dequantizador (o parser já
     // recusa tipos sem suporte, mas um mmproj com tensor sem dequant
@@ -414,6 +434,9 @@ std::string mmproj_report(const MmprojInfo& m) {
                   m.vision.projection_dim, m.vision.scale_factor,
                   m.vision.use_gelu ? ", GELU" : (m.vision.use_silu ? ", SiLU" : ""));
     line("imagem/projetor", buf);
+    line("norma de entrada do projetor",
+         m.has_mm_input_norm ? "presente (mm.input_norm.weight)"
+                             : "ausente (opcional — o encoder pula a normalizacao, como o llama.cpp)");
     std::snprintf(buf, sizeof(buf), "%d tensores, %.1f MB (RAM estimada: ~%llu MB)",
                   m.n_tensors, m.file_bytes / (1024.0 * 1024.0),
                   (unsigned long long)m.ram_mb_estimate());

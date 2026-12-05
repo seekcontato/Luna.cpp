@@ -737,8 +737,37 @@ bool VisionEncoder::load(GgufFile& g, const MmprojInfo& info, std::string& err) 
     pos_ = need("v.position_embd.weight"); if (!pos_) return false;
     post_ln_w_ = g.tensor("v.post_ln.weight");
     post_ln_b_ = g.tensor("v.post_ln.bias");
-    mm_norm_w_ = need("mm.input_norm.weight"); if (!mm_norm_w_) return false;
+    // Norma de entrada do projetor (mm.input_norm): OPCIONAL (1.5.3).
+    // O mmproj OFICIAL do LFM2.5-VL-450M (LiquidAI, 201 tensores,
+    // 98 MB) NÃO tem mm.input_norm.weight nem .bias — os únicos
+    // tensores mm.* dele são mm.1.bias, mm.1.weight, mm.2.bias e
+    // mm.2.weight. Conferido lendo o cabeçalho GGUF do arquivo
+    // real (só o cabeçalho, com os nomes dos 201 tensores): não
+    // há nenhum tensor com "norm" no nome. O nome GGUF é esse
+    // mesmo (llama.cpp TN_MM_INP_NORM, tools/mtmd/clip-impl.h;
+    // convert_hf_to_gguf.py mapeia multi_modal_projector.layer_norm
+    // para ele) — não há outro nome para procurar. O llama.cpp
+    // atual (mtmd_graph_siglip::build) diz "in LFM2-VL input norm
+    // is optional": só aplica a norma quando o tensor existe; sem
+    // ele, pula a normalização (é o forward do transformers com
+    // projector_use_layernorm=False). O luna antigo exigia o tensor
+    // e parava o describe no mmproj real do Sergio com "falta o
+    // tensor 'mm.input_norm.weight' no mmproj".
+    // Quando o tensor EXISTE mas tem o tamanho errado, aí sim é
+    // problema: recusa (a norma cobre os E*scale^2 canais depois
+    // do pixel-unshuffle, igual à entrada do mm.1).
+    mm_norm_w_ = g.tensor("mm.input_norm.weight");
     mm_norm_b_ = g.tensor("mm.input_norm.bias");
+    if (mm_norm_w_ && mm_norm_w_->n_elements != (int64_t)embd_ * scale_ * scale_) {
+        err = "mm.input_norm.weight com tamanho errado no mmproj (esperava embedding_length*scale^2 = " +
+              std::to_string((int64_t)embd_ * scale_ * scale_) + ").";
+        return false;
+    }
+    if (mm_norm_b_ && mm_norm_b_->n_elements != (int64_t)embd_ * scale_ * scale_) {
+        err = "mm.input_norm.bias com tamanho errado no mmproj (esperava embedding_length*scale^2 = " +
+              std::to_string((int64_t)embd_ * scale_ * scale_) + ").";
+        return false;
+    }
     mm1_ = need("mm.1.weight"); if (!mm1_) return false;
     mm1_b_ = g.tensor("mm.1.bias");
     mm2_ = need("mm.2.weight"); if (!mm2_) return false;
@@ -951,13 +980,18 @@ bool VisionEncoder::encode(const std::vector<float>& norm_img, int w, int h,
     int n_tok = (int)(merged.size() / ((size_t)E * scale_ * scale_));
     int E4 = E * scale_ * scale_;
 
-    // 5) Projetor MLP: LayerNorm (eps 1e-5, como o ggml_norm do clip),
-    // mm.1 + bias, GELU (erf, como o ggml_gelu do clip), mm.2 + bias.
+    // 5) Projetor MLP: LayerNorm de entrada SÓ quando o mmproj tem
+    // mm.input_norm (opcional, 1.5.3 — o mmproj oficial do 450M não
+    // tem; o llama.cpp pula a normalização nesse caso, e o luna faz
+    // o mesmo). Depois: mm.1 + bias, GELU (erf, como o ggml_gelu do
+    // clip), mm.2 + bias.
     std::vector<float> proj_in = merged;
-    for (int t = 0; t < n_tok; ++t)
-        layernorm_vec(&proj_in[(size_t)t * E4], &proj_in[(size_t)t * E4],
-                      mm_norm_w_f_.empty() ? nullptr : mm_norm_w_f_.data(),
-                      mm_norm_b_f_.empty() ? nullptr : mm_norm_b_f_.data(), E4, 1e-5f);
+    if (mm_norm_w_) {
+        for (int t = 0; t < n_tok; ++t)
+            layernorm_vec(&proj_in[(size_t)t * E4], &proj_in[(size_t)t * E4],
+                          mm_norm_w_f_.empty() ? nullptr : mm_norm_w_f_.data(),
+                          mm_norm_b_f_.empty() ? nullptr : mm_norm_b_f_.data(), E4, 1e-5f);
+    }
     std::vector<float> mm1_b, mm2_b;
     if (mm1_b_) dequant_small(mm1_b_, mm1_b);
     if (mm2_b_) dequant_small(mm2_b_, mm2_b);

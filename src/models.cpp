@@ -5,6 +5,9 @@
 #include <cctype>
 #include <cstdlib>
 #include <set>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -24,6 +27,35 @@ static std::string trim(const std::string& s) {
 
 static bool is_gguf_file(const fs::path& p) {
     return to_lower(p.extension().string()) == ".gguf";
+}
+
+// Identidade de um arquivo (ou pasta) no disco: o mesmo arquivo
+// alcançado por dois caminhos (symlink, bind mount, pasta repetida em
+// $LUNA_MODELS_DIR) tem o mesmo par (dispositivo, inode). Comparar só
+// o caminho escrito não basta: no Termux, ~/storage/shared/Modelos é
+// um link para /storage/emulated/0/Modelos, e o `canonical()` pode
+// falhar em alguns caminhos do Android — o par (dev, inode) não
+// depende de resolver o caminho. No Windows, sem stat POSIX, cai
+// para o caminho canônico.
+static std::string file_identity_key(const fs::path& p) {
+#ifndef _WIN32
+    struct stat st {};
+    if (::stat(p.c_str(), &st) == 0) {
+        return "dev=" + std::to_string((unsigned long long)st.st_dev) +
+               ":ino=" + std::to_string((unsigned long long)st.st_ino);
+    }
+#endif
+    std::error_code ec;
+    fs::path c = fs::canonical(p, ec);
+    if (!ec) return "canon=" + c.string();
+    return "abs=" + fs::weakly_canonical(fs::absolute(p, ec)).string();
+}
+
+bool is_runnable_model(const ModelEntry& m) {
+    // arch "clip" = projetor de visão (mmproj), não modelo de linguagem.
+    // Arquivo quebrado (arch "?") continua candidato: ele falha depois,
+    // na carga, com o erro de GGUF inválido.
+    return m.arch != "clip";
 }
 
 static ModelEntry entry_from_path(const fs::path& p) {
@@ -64,7 +96,8 @@ std::vector<ModelEntry> discover_models(const std::string& dir) {
 bool resolve_model_path(const std::string& query,
                          const std::vector<std::string>& search_dirs,
                          std::string& out_path,
-                         std::vector<ModelEntry>& candidates) {
+                         std::vector<ModelEntry>& candidates,
+                         ResolveKind kind) {
     candidates.clear();
 
     // 1) caminho direto que já existe — usa sem procurar em nada
@@ -75,12 +108,21 @@ bool resolve_model_path(const std::string& query,
     }
 
     // 2) procura por substring (case-insensitive) do nome do arquivo em
-    //    cada diretório de busca
+    //    cada diretório de busca, só com o tipo pedido e sem repetir o
+    //    mesmo arquivo físico alcançado por dois caminhos.
+    auto aceita = [&](const ModelEntry& m) {
+        if (kind == ResolveKind::Any) return true;
+        bool runnable = is_runnable_model(m);
+        return kind == ResolveKind::Runnable ? runnable : !runnable;
+    };
     std::string q = to_lower(query);
+    std::set<std::string> vistos;  // identidade (dev+inode): mesma pasta por dois nomes não duplica
     for (auto& dir : search_dirs) {
         for (auto& m : discover_models(dir)) {
-            if (to_lower(m.filename).find(q) != std::string::npos)
-                candidates.push_back(m);
+            if (!aceita(m)) continue;
+            if (to_lower(m.filename).find(q) == std::string::npos) continue;
+            if (!vistos.insert(file_identity_key(fs::path(m.path))).second) continue;
+            candidates.push_back(m);
         }
     }
 
@@ -162,15 +204,19 @@ std::vector<ModelEntry> scan_models(const std::vector<std::string>& roots, int m
     std::vector<ModelEntry> out;
     if (max_depth < 0) max_depth = 0;
     const size_t kMaxFiles = 1000;
-    std::set<std::string> seen;  // caminho canônico: mesma pasta por dois nomes não duplica
+    // Desduplicação pela identidade do arquivo no disco (dev+inode),
+    // não só pelo caminho escrito: a mesma pasta por dois nomes
+    // (ex: /storage/emulated/0/Modelos e ~/storage/shared/Modelos no
+    // Termux) não duplica nem a raiz nem os arquivos. Conjuntos
+    // separados para raízes e arquivos: uma raiz e um arquivo nunca
+    // têm a mesma identidade, mas misturar os dois escondia o motivo.
+    std::set<std::string> seen_roots;  // diretório-raiz já varrido
+    std::set<std::string> seen_files;  // arquivo .gguf já listado
 
     for (auto& root : roots) {
         std::error_code ec;
         if (!fs::exists(root, ec) || !fs::is_directory(root, ec)) continue;
-        fs::path canon = fs::canonical(root, ec);
-        if (ec) canon = fs::absolute(root, ec);
-        std::string canon_str = canon.string();
-        if (!seen.insert(canon_str).second) continue;  // raiz já varrida por outro nome
+        if (!seen_roots.insert(file_identity_key(fs::path(root))).second) continue;  // raiz já varrida por outro nome
 
         fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
         if (ec) continue;
@@ -189,9 +235,7 @@ std::vector<ModelEntry> scan_models(const std::vector<std::string>& roots, int m
             if (!it->is_regular_file(sec)) continue;
             if (!is_gguf_file(p)) continue;
             // Mesmo arquivo alcançado por dois caminhos (link, bind mount).
-            fs::path fcanon = fs::canonical(p, sec);
-            std::string key = sec ? p.string() : fcanon.string();
-            if (!seen.insert(key).second) continue;
+            if (!seen_files.insert(file_identity_key(p)).second) continue;
             out.push_back(entry_from_path(p));
         }
     }
@@ -212,16 +256,22 @@ bool select_model_by_input(const std::vector<ModelEntry>& models,
                            std::string& out_path,
                            std::vector<ModelEntry>& candidates) {
     candidates.clear();
+    // mmproj nunca é escolha de modelo: filtra antes de numerar, para
+    // o número e o nome parcial baterem com a lista de escolha que o
+    // run/chat/auto mostra (o scan continua listando o mmproj).
+    std::vector<ModelEntry> runnable;
+    for (auto& m : models) if (is_runnable_model(m)) runnable.push_back(m);
+    const std::vector<ModelEntry>& lista = runnable;  // daqui pra frente, só modelos rodáveis
     std::string s = trim(input);
-    if (s.empty() || models.empty()) return false;
+    if (s.empty() || lista.empty()) return false;
 
     // Número: posição na lista (1 = primeiro).
     bool all_digits = true;
     for (char c : s) if (!std::isdigit((unsigned char)c)) all_digits = false;
     if (all_digits) {
         long n = std::strtol(s.c_str(), nullptr, 10);
-        if (n >= 1 && n <= (long)models.size()) {
-            out_path = models[(size_t)n - 1].path;
+        if (n >= 1 && n <= (long)lista.size()) {
+            out_path = lista[(size_t)n - 1].path;
             return true;
         }
         return false;  // fora da lista: não adivinha
@@ -229,7 +279,7 @@ bool select_model_by_input(const std::vector<ModelEntry>& models,
 
     // Nome parcial (sem diferenciar maiúsculas/minúsculas).
     std::string q = to_lower(s);
-    for (auto& m : models) {
+    for (auto& m : lista) {
         if (to_lower(m.filename).find(q) != std::string::npos ||
             to_lower(m.path).find(q) != std::string::npos)
             candidates.push_back(m);

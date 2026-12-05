@@ -20,6 +20,9 @@ Uso:
   (F * ((i % 7) + 1)) em vez de zeros: com pesos zerados, qualquer
   imagem gera os mesmos embeddings; com --fill, imagens diferentes
   geram embeddings diferentes (é o que o teste de visão verifica).
+  --sem-norm gera o mmproj SEM mm.input_norm.weight, como o mmproj
+  oficial do LFM2.5-VL-450M (a norma de entrada do projetor é
+  opcional — o encoder pula a normalização nesse caso).
 """
 import argparse
 import struct
@@ -71,7 +74,11 @@ PROJ_HIDDEN = 128
 LLM_HIDDEN = 64  # saida do projetor (mm.2) = hidden do LLM de teste
 
 
-def gerar(saida, projetor="lfm2", ruim=False, llm_hidden=LLM_HIDDEN, fill=0.0):
+def gerar(saida, projetor="lfm2", ruim=False, llm_hidden=LLM_HIDDEN, fill=0.0, sem_norm=False):
+    # --sem-norm (1.5.3): gera o mmproj SEM mm.input_norm.weight,
+    # como o mmproj OFICIAL do LFM2.5-VL-450M (201 tensores: só
+    # mm.1/mm.2 no projetor). A norma de entrada do projetor é
+    # opcional no llama.cpp — o encoder pula a normalização.
     # ATENÇÃO (1.4.3): as dims aqui são as dims GGUF, ou seja, o
     # REVERSO da ordem PyTorch. Um linear PyTorch [saida, entrada]
     # vira GGUF [entrada, saida]; uma conv PyTorch
@@ -98,7 +105,10 @@ def gerar(saida, projetor="lfm2", ruim=False, llm_hidden=LLM_HIDDEN, fill=0.0):
         tensores.append((p + "ffn_down.weight", [FF, EMB]))
     tensores.append(("v.post_ln.weight", [EMB]))
     # Projetor LFM2: pixel-unshuffle x2 -> 64*4 = 256 entradas.
-    tensores.append(("mm.input_norm.weight", [EMB * 4]))
+    # A norma de entrada é opcional (1.5.3): o mmproj oficial do
+    # LFM2.5-VL-450M não tem mm.input_norm.weight.
+    if not sem_norm:
+        tensores.append(("mm.input_norm.weight", [EMB * 4]))
     tensores.append(("mm.1.weight", [EMB * 4, PROJ_HIDDEN]))
     tensores.append(("mm.1.bias", [PROJ_HIDDEN]))
     tensores.append(("mm.2.weight", [PROJ_HIDDEN, llm_hidden]))
@@ -184,9 +194,11 @@ def main():
                     help="hidden do LLM com o qual o projetor e compativel (padrao: 64)")
     ap.add_argument("--fill", type=float, default=0.0,
                     help="preenche os pesos com fill*((i%%7)+1) em vez de zeros (padrao: 0 = zeros)")
+    ap.add_argument("--sem-norm", action="store_true",
+                    help="gera sem mm.input_norm.weight, como o mmproj oficial do LFM2.5-VL-450M")
     args = ap.parse_args()
     projetor = "tipo-xyz" if args.projetor == "desconhecido" else args.projetor
-    tamanho, n_tensores = gerar(args.saida, projetor, args.ruim, args.llm_hidden, args.fill)
+    tamanho, n_tensores = gerar(args.saida, projetor, args.ruim, args.llm_hidden, args.fill, args.sem_norm)
     print(f"mmproj de teste gerado: {args.saida}")
     print(f"  projetor: {projetor} | ruim: {args.ruim} | fill: {args.fill}")
     print(f"  tamanho: {tamanho} bytes | tensores: {n_tensores} | "

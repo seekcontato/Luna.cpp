@@ -1531,3 +1531,235 @@ Não publicado no GitHub — código pronto só localmente.
 # tokens/tile) ou --max menor. Comece pelo 450M (218 MB + mmproj
 # 98 MB) — o 1.6B + mmproj passa de 1,2 GB no celular.
 ```
+
+## 15. Nome parcial não confunde LLM com mmproj; mesmo arquivo por 2 caminhos conta 1x — versão 1.5.2 (2026-12-05)
+
+**O que era (relato real do Sergio, no Termux):**
+
+```bash
+./build/luna describe -m LFM2.5-VL-450M \
+  --mmproj /storage/emulated/0/Modelos/mmproj-LFM2.5-VL-450m-Q8_0.gguf \
+  --image foto.jpg "descreva a imagem em português"
+```
+
+respondia:
+
+```
+'LFM2.5-VL-450M' bate com 4 arquivos — seja mais especifico:
+  - /storage/emulated/0/Modelos/LFM2.5-VL-450M-Q4_K_M.gguf
+  - /storage/emulated/0/Modelos/mmproj-LFM2.5-VL-450m-Q8_0.gguf
+  - /data/data/com.termux/files/home/storage/shared/Modelos/LFM2.5-VL-450M-Q4_K_M.gguf
+  - /data/data/com.termux/files/home/storage/shared/Modelos/mmproj-LFM2.5-VL-450m-Q8_0.gguf
+```
+
+Eram dois bugs somados no mesmo erro:
+
+1. **O resolvedor por nome parcial tratava o mmproj como modelo.**
+   `resolve_model_path` procurava por substring no nome do arquivo em
+   todos os `.gguf` das pastas de modelo — e "LFM2.5-VL-450M" bate
+   também em `mmproj-LFM2.5-VL-450m-Q8_0.gguf`. Um mmproj (arch
+   `clip`) nunca é um modelo rodável, mas entrava como candidato em
+   `-m`, `run`, `chat`, `auto` e na escolha por nome parcial.
+2. **O mesmo arquivo aparecia 2 vezes, por 2 caminhos.** No Termux,
+   `~/storage/shared/Modelos` é um link para
+   `/storage/emulated/0/Modelos` — a mesma pasta, o mesmo arquivo.
+   O `scan_models` já desduplicava por caminho canônico e não tinha
+   esse problema (confirmado com um symlink de teste: o scan listava
+   cada arquivo 1x), mas o `resolve_model_path` não desduplicava
+   nada: varria cada pasta de busca e somava os achados.
+
+**O que foi corrigido (`src/models.cpp`, `include/luna/models.h`, `src/main.cpp`):**
+
+- **`is_runnable_model()`** (novo): `arch != "clip"`. Arquivo quebrado
+  (arch `?`) continua candidato a modelo — ele falha depois, na carga,
+  com o erro de GGUF inválido.
+- **`ResolveKind`** (novo enum): `Runnable` (só modelos de linguagem,
+  o padrão), `Mmproj` (só projetores) e `Any`. `resolve_model_path`
+  filtra os candidatos pelo tipo pedido: `-m`/`run`/`chat`/`auto`
+  usam `Runnable`; o argumento `--mmproj` do `describe` e o `luna
+  mmproj` usam `Mmproj` — então `luna mmproj LFM2.5-VL-450M` resolve
+  só o projetor, e `-m LFM2.5-VL-450M` resolve só o LLM.
+- **`select_model_by_input()`** ignora mmproj antes de numerar: o
+  número e o nome parcial batem com a lista de escolha do
+  `run`/`chat`/`auto`, que também passou a mostrar só modelos
+  rodáveis (`pick_model_interactive` filtra antes de imprimir; se só
+  houver mmproj, avisa que não há modelo de linguagem para rodar).
+  O `scan` e o `luna models` continuam listando o mmproj, marcado
+  como projetor.
+- **Desduplicação pela identidade do arquivo no disco**
+  (`file_identity_key()`, novo): par (dispositivo, inode) via
+  `stat()` — o mesmo arquivo por symlink, bind mount ou pasta
+  repetida em `$LUNA_MODELS_DIR` tem o mesmo par, mesmo quando o
+  `canonical()` falha em caminhos do Android. Sem isso, o `canonical`
+  era a única proteção e o `resolve_model_path` não tinha nenhuma.
+  Aplicada em `scan_models` (conjuntos separados para raízes e
+  arquivos), em `resolve_model_path` (candidatos) e, por tabela, em
+  `run`, `chat`, `auto`, `describe` e `models --all`. No Windows,
+  sem `stat` POSIX, cai para o caminho canônico.
+- `--help` avisa que mmproj nunca é escolhido como modelo.
+
+**Verificação (observada, não inventada):**
+
+- **Build do zero** (Release, `-Wall -Wextra`, `LUNA_BUILD_TESTS=ON`):
+  **0 erros, 0 warnings**.
+- **Testes unitários: 546 verificações, 0 falhas** (eram 522 na 1.5.1;
+  +24 novas em `teste_scan_selecao()`): LLM + mmproj do mesmo modelo
+  na mesma pasta — o nome parcial resolve só o LLM, pedindo projetor
+  resolve só o mmproj, nome que só bate no mmproj não resolve como
+  modelo; escolha por número/nome ignora o projetor; mesma pasta por
+  symlink (pasta + link) dá 1 entrada só no scan e 1 candidato só na
+  resolução. Um teste novo nasceu errado (esperava que ".gguf" fosse
+  ambíguo com 1 modelo rodável — mas com 1 só ele resolve) e foi
+  corrigido no teste, não no código.
+- **Reprodução do erro do Sergio, antes e depois:** com o binário
+  1.5.1, `LUNA_MODELS_DIR` apontando para a pasta real + o link, o
+  `describe -m LFM2.5-VL-450M` devolvia os mesmos 4 arquivos; com o
+  binário 1.5.2, o `-m` resolve para o LLM e o `--mmproj` resolve
+  para o projetor (o pipeline para depois, no `forward_embd`, porque
+  o LLM do teste era um GPT-2 sintético — esperado). `luna run` com
+  o nome parcial e LLM+mmproj lado a lado também resolve e roda.
+- **Sem regressão:** `scan` acha os 2 modelos locais; `validate` OK
+  no Qwen2.5-0.5B e no mini-gpt-teste; `run` em texto no Qwen2.5
+  responde em português.
+- **Versão:** `luna-lite 1.5.2` (`--version`, README, esta seção).
+  Não publicado no GitHub — código pronto só localmente.
+
+**Para testar no Termux do Sergio (depois de `git pull` + rebuild):**
+
+```bash
+./build/luna describe -m LFM2.5-VL-450M \
+  --mmproj /storage/emulated/0/Modelos/mmproj-LFM2.5-VL-450m-Q8_0.gguf \
+  --image foto.jpg "descreva a imagem em português"
+# Agora o -m resolve direto para o LLM, sem pedir para ser mais específico.
+# O --mmproj pode ser só o nome parcial também:
+#   --mmproj LFM2.5-VL-450M  -> resolve só o projetor
+```
+
+## 16. Norma de entrada do projetor é opcional — versão 1.5.3 (2026-12-05)
+
+**O erro do Sergio no Termux:** com o luna 1.5.2, o comando
+
+```bash
+./build/luna describe -m /storage/emulated/0/Modelos/LFM2.5-VL-450M-Q4_K_M.gguf \
+  --mmproj /storage/emulated/0/Modelos/mmproj-LFM2.5-VL-450m-Q8_0.gguf \
+  --image /storage/emulated/0/foto.png "descreva a imagem em português"
+```
+
+carregava o modelo LFM2, validava o mmproj como OK (tipo lfm2,
+SigLIP2 NaFlex, torre 12 camadas hidden 768 FF 3072, patch 16,
+imagem 256, projeção 1024, unshuffle x2, GELU, 201 tensores,
+98.1 MB), carregava a foto PNG (720x713 → smart resize 512x480,
+sem tiling, 240 tokens de imagem) — e parava na última linha com:
+
+```
+encoder: falta o tensor 'mm.input_norm.weight' no mmproj.
+```
+
+### O que estava errado na premissa
+
+A tarefa chegou com a hipótese de que o tensor existia com outro
+nome e o encoder procurava o nome errado. **Não era isso.** A
+verificação foi feita lendo o cabeçalho GGUF do arquivo real
+(LiquidAI `LFM2.5-VL-450M-GGUF`, `mmproj-LFM2.5-VL-450m-Q8_0.gguf`,
+201 tensores, 32 metadados) — só o cabeçalho, com os nomes dos 201
+tensores, sem baixar o arquivo: os únicos tensores `mm.*` dele são
+**`mm.1.bias`, `mm.1.weight`, `mm.2.bias` e `mm.2.weight`**. Não há
+nenhum tensor com `norm` no nome no arquivo inteiro.
+
+O nome `mm.input_norm.weight` estava certo, e é o único nome
+possível — confirmado na fonte:
+
+- **llama.cpp** `tools/mtmd/clip-impl.h`: `TN_MM_INP_NORM` =
+  `"mm.input_norm"` (o `.weight` é o sufixo de peso do GGUF);
+- **llama.cpp** `convert_hf_to_gguf.py`: o LayerNorm do projetor
+  do HF (`multi_modal_projector.layer_norm`) é exportado como
+  `mm.input_norm`;
+- **llama.cpp** `tools/mtmd/clip.cpp`, `mtmd_graph_siglip::build`:
+  o comentário diz **"in LFM2-VL input norm is optional"** — a
+  norma só é aplicada quando `model.mm_input_norm_w` existe; sem
+  ela, a normalização é pulada. É o forward do transformers com
+  `projector_use_layernorm=False`: o HF `Lfm2VlMultiModalProjector`
+  tem `layer_norm = None` nesse caso, então o `convert_hf_to_gguf`
+  não escreve tensor nenhum.
+
+Ou seja: o mmproj oficial do 450M **não tem** norma de entrada do
+projetor — e o luna 1.5.2 exigia esse tensor como obrigatório
+(`need("mm.input_norm.weight")` em `src/vision.cpp`), recusando um
+mmproj oficial perfeitamente válido. O erro não era de nome, era de
+obrigatoriedade.
+
+### O que mudou
+
+- **`src/vision.cpp` (`VisionEncoder::load()`):** `mm.input_norm`
+  passou de obrigatório para **opcional** — o encoder carrega com
+  ou sem ele. Quando o tensor EXISTE com o tamanho errado
+  (esperado: `embedding_length * scale^2`, os canais depois do
+  pixel-unshuffle, igual à entrada do `mm.1`), o load recusa com
+  o motivo em pt-BR. `include/luna/vision.h` documenta a opção.
+- **`src/vision.cpp` (`VisionEncoder::encode()`, passo 5):** o
+  LayerNorm de entrada do projetor só é aplicado quando o tensor
+  existe; sem ele, os embeddings vão direto para o `mm.1` + GELU
+  + `mm.2` — exatamente o que o llama.cpp faz.
+- **`include/luna/mmproj.h` / `src/mmproj.cpp`:** o validador
+  registra `has_mm_input_norm` e o relatório do `luna mmproj`
+  mostra a linha `norma de entrada do projetor: presente
+  (mm.input_norm.weight)` ou `ausente (opcional — o encoder pula
+  a normalização, como o llama.cpp)`. A validação também ficou
+  mais rigorosa no outro sentido: um mmproj que só tem tensores
+  `mm.*` auxiliares (ex: só `mm.input_norm`, sem `mm.1`/`mm.2`)
+  agora é recusado com "o projetor não tem os lineares mm.1/mm.2"
+  — antes ele passava, porque só se checava se existia algum
+  `mm.*`. Um mmproj sem o projetor continua inválido; só a norma
+  é que é opcional.
+- **`tools/gerar_mmproj_teste.py`:** nova opção `--sem-norm`,
+  que gera o mmproj sintético SEM `mm.input_norm.weight`, como o
+  oficial do 450M (24 tensores em vez de 25).
+- **`tests/teste_unidade.cpp`:** o fixture `escreve_mmproj_minimo`
+  ganhou `sem_norm`, `norm_dims` (para testar a norma com tamanho
+  errado) e `sem_projetor`; a norma agora é escrita com o tamanho
+  certo (`emb*4`) em vez do fixo 256. Testes novos: mmproj sem
+  norma valida OK (`has_mm_input_norm == false`) e é compatível
+  com lfm2; norma com tamanho errado é recusada citando
+  `mm.input_norm`; mmproj sem `mm.1`/`mm.2` é recusado citando o
+  projetor; o encoder carrega um mmproj sem norma, codifica, e
+  imagens diferentes (vermelho x azul) geram embeddings diferentes
+  e finitos; o encoder recusa o mmproj sem projetor citando
+  `mm.1.weight`.
+
+**Verificação (observada, não inventada):**
+
+- **Build do zero** (Release, `-Wall -Wextra`, `LUNA_BUILD_TESTS=ON`):
+  **0 erros, 0 warnings**.
+- **Testes unitários: 574 verificações, 0 falhas** (eram 546 na
+  1.5.2; +28 novas). O primeiro run falhou em 3 checagens e revelou
+  o buraco no validador (mmproj sem `mm.1`/`mm.2` passava) — o
+  validador foi endurecido e os testes passaram.
+- **`luna mmproj` com o gerador `--sem-norm`:** resultado OK
+  (mmproj válido), com a linha nova `norma de entrada do projetor:
+  ausente (opcional — ...)`. Com norma, a linha diz `presente
+  (mm.input_norm.weight)`.
+- **`luna describe` sintético** (LFM2 + mmproj sintético + PNG
+  16x16, `--max 20`): com mmproj sem norma roda até o fim (64
+  tokens de imagem, 1 vista) e a imagem vermelha gera saída
+  diferente da azul — o sinal atravessa o projetor sem a norma.
+  Com norma também roda. (Saída sem sentido, esperado: os pesos
+  dos modelos sintéticos são aleatórios/não treinados.)
+- **Sem regressão:** `scan` acha os 2 modelos locais (Qwen2.5-0.5B
+  e mini-gpt-teste); `validate` OK nos dois; `run` em texto no
+  Qwen2.5 responde em português ("Recursão é um conceito
+  matemático usado para repetir a mesma expressão ou sequ...",
+  20 tokens, 5.81 tok/s).
+- **Versão:** `luna-lite 1.5.3` (`--version`, README, esta seção).
+  Não publicado no GitHub — código pronto só localmente.
+
+**Para testar no Termux do Sergio (depois de `git pull` + rebuild):**
+
+```bash
+./build/luna describe -m /storage/emulated/0/Modelos/LFM2.5-VL-450M-Q4_K_M.gguf \
+  --mmproj /storage/emulated/0/Modelos/mmproj-LFM2.5-VL-450m-Q8_0.gguf \
+  --image /storage/emulated/0/foto.png "descreva a imagem em português"
+# Agora o encoder não para mais no mm.input_norm: a descrição da
+# foto do Sonic deve ser gerada. A qualidade da descrição com o
+# modelo real só se confirma aqui — os pesos reais não existem
+# nesta VM.
+```
