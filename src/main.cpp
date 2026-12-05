@@ -1,4 +1,5 @@
 #include "luna/gguf.h"
+#include "luna/gpu.h"
 #include "luna/mmproj.h"
 #include "luna/vision.h"
 #include "luna/quant.h"
@@ -56,6 +57,8 @@ static void usage(const char* p) {
         "              Fotos grandes usam tiling 512 + thumbnail (ate 10 tiles + 256 tokens/vista).\n"
         "              So funciona com LLM LFM2/LFM3 + projetor lfm2 — ver MELHORIAS.md §13)\n"
         "  %s families                    (quais familias de modelos locais sao suportadas)\n"
+        "  %s gpu [bench]                 (GPU Vulkan: dispositivo e disponibilidade;\n"
+        "             'gpu bench' compara GPU vs CPU num matmul sintetico — ver MELHORIAS.md §17)\n"
         "\n"
         "O scan procura SOMENTE arquivos .gguf, nas pastas de modelo:\n"
         "  ./models/, ./Modelos, pasta atual, ~/models, ~/Modelos, ~/.luna/models, ~/Download,\n"
@@ -79,8 +82,11 @@ static void usage(const char* p) {
         "Dica: LUNA_THREADS=N ajusta quantos nucleos usar (padrao: 4 em ARM, ate 8 em PC).\n"
         "      LUNA_BATCH=N tokens por lote no prefill (padrao 32; 1 = modo antigo).\n"
         "      LUNA_KV_F16=0 guarda o KV cache em f32 em vez de f16.\n"
-        "      LUNA_SYS_PROMPT=full | \"texto\" troca o prompt de sistema.\n",
-        p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p);
+        "      LUNA_SYS_PROMPT=full | \"texto\" troca o prompt de sistema.\n"
+        "      LUNA_GPU=auto | 0 | 1 liga/desliga/exige a GPU Vulkan (padrao: auto;\n"
+        "      sem GPU, cai para a CPU em silencio). LUNA_GPU_CACHE=0 desliga o\n"
+        "      cache de pesos da GPU (sobe o peso a cada matmul — mais lento).\n",
+        p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p);
 }
 
 static bool resolve_or_report(const std::string& query, std::string& out_path) {
@@ -770,6 +776,81 @@ static int cmd_chat(int argc, char** argv) {
     return chat_loop(S);
 }
 
+// ---------- gpu: sonda Vulkan + comparativo GPU vs CPU (1.6.0) ----------
+static int cmd_gpu(int argc, char** argv) {
+    if (argc >= 3 && std::string(argv[2]) == "bench") {
+        std::printf("%s", gpu_report().c_str());
+        // Matrizes sintéticas determinísticas (LCG): F32 e Q4_K, 1024x1024, lote 8.
+        const int NI = 1024, NO = 1024, B = 8;
+        auto rnd = [](uint32_t& s) {
+            s = s * 1664525u + 1013904223u;
+            return (float)((s >> 8) & 0xFFFF) / 65535.0f - 0.5f;
+        };
+        uint32_t s = 12345;
+        std::vector<float> x((size_t)B * NI), wf((size_t)NO * NI);
+        for (auto& v : x) v = rnd(s);
+        for (auto& v : wf) v = rnd(s) * 0.02f;
+        // Q4_K com d=1, dmin=0, escalas=1: o valor dequantizado é o nibble (0..15).
+        const size_t bpr = ggml_row_bytes(GgmlType::Q4_K, NI);
+        std::vector<uint8_t> wq((size_t)NO * bpr, 0);
+        for (int i = 0; i < NO; ++i) {
+            uint8_t* row = wq.data() + (size_t)i * bpr;
+            for (int k = 0; k < NI / 256; ++k) {
+                uint8_t* blk = row + (size_t)k * 144;
+                blk[0] = 0x00; blk[1] = 0x3C;  // d = 1.0 (fp16)
+                blk[2] = 0x00; blk[3] = 0x00;  // dmin = 0.0
+                for (int j = 0; j < 12; ++j) blk[4 + j] = 1;  // escalas = 1
+                for (int j = 0; j < 128; ++j)
+                    blk[16 + j] = (uint8_t)(((i + k * 7 + j) & 0xF) | (((i + j) & 0xF) << 4));
+            }
+        }
+        auto roda = [&](const char* nome, GgmlType ty, const void* w, bool na_gpu) {
+            std::vector<float> ref((size_t)B * NO), got((size_t)B * NO, -12345.f);
+            if (!gpu_reference_gemm(ref.data(), x.data(), w, ty, NI, NO, B)) {
+                std::printf("%s: referencia sem suporte\n", nome);
+                return;
+            }
+            TensorInfo t;
+            t.name = "bench";
+            t.type = ty;
+            t.n_dims = 2;
+            t.dims[0] = (uint64_t)NI;
+            t.dims[1] = (uint64_t)NO;
+            t.data = w;
+            t.n_bytes = (ty == GgmlType::F32) ? (size_t)NO * NI * 4 : (size_t)NO * bpr;
+            const int R = 10;
+            double macs = (double)NI * NO * B;
+            // CPU de referência (a mesma matemática do shader, em double).
+            auto t0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < R; ++r) gpu_reference_gemm(ref.data(), x.data(), w, ty, NI, NO, B);
+            double dt_ref = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / R;
+            auto t1 = std::chrono::steady_clock::now();
+            bool fez = false;
+            for (int r = 0; r < R; ++r) fez = gpu_matmul(got.data(), x.data(), t, NI, NO, B);
+            double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count() / R;
+            std::printf("%s: CPU de referencia %.2f GFLOP/s\n", nome,
+                        dt_ref > 0 ? macs / dt_ref / 1e9 : 0);
+            if (!fez) {
+                std::printf("%s: GPU nao fez o matmul (sem GPU, tipo sem suporte ou pequeno) — fallback para CPU\n", nome);
+                return;
+            }
+            double maxd = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i)
+                maxd = std::max(maxd, (double)std::fabs((double)ref[i] - (double)got[i]));
+            std::printf("%s: GPU %.2f GFLOP/s | max |GPU-CPU| = %.6g %s\n", nome,
+                        dt > 0 ? macs / dt / 1e9 : 0, maxd,
+                        maxd < 1e-2 ? "(OK)" : "(DIVERGENTE — investigue antes de confiar)");
+            (void)na_gpu;
+        };
+        roda("F32 ", GgmlType::F32, wf.data(), true);
+        roda("Q4_K", GgmlType::Q4_K, wq.data(), true);
+        return 0;
+    }
+    if (argc >= 3) { usage(argv[0]); return 1; }
+    std::printf("%s", gpu_report().c_str());
+    return 0;
+}
+
 // ---------- bench: velocidade real deste aparelho ----------
 static int cmd_bench(int argc, char** argv) {
     if (argc < 3) { usage(argv[0]); return 1; }
@@ -1332,7 +1413,8 @@ int main(int argc, char** argv) {
     if (argc < 2) { usage(argv[0]); return 1; }
     std::string cmd = argv[1];
     if (cmd == "--help" || cmd == "-h" || cmd == "help") { usage(argv[0]); return 0; }
-    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.5.3 (C++20, sem dependencias de ML)\n"); return 0; }
+    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.6.0 (C++20, sem dependencias de ML)\n"); return 0; }
+    if (cmd == "gpu")                   return cmd_gpu(argc, argv);
     if (cmd == "families")              return cmd_families();
     if (cmd == "mmproj" && argc >= 3)   return cmd_mmproj(argc, argv);
     if (cmd == "describe")              return cmd_describe(argc, argv);

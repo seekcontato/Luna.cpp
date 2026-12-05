@@ -1750,7 +1750,18 @@ obrigatoriedade.
   matemático usado para repetir a mesma expressão ou sequ...",
   20 tokens, 5.81 tok/s).
 - **Versão:** `luna-lite 1.5.3` (`--version`, README, esta seção).
-  Não publicado no GitHub — código pronto só localmente.
+  Publicado no GitHub junto com a 1.5.2 em 2026-12-05, commit
+  `989a213b` (branch `main`, `seekcontato/Luna.cpp`).
+
+**Resultado real no celular do Sergio (2026-12-05, após o pull do
+commit `989a213b` + rebuild):** o comando acima rodou até o fim —
+**62 tokens gerados em 5,6 s (11,0 tok/s), 240 tokens de imagem**.
+A descrição acertou que é o Sonic the Hedgehog e as cores vibrantes,
+mas leu o texto do topo como “Não aumente ou diminua” quando na foto
+está escrito **“NÃO AUMENTE O BRILHO!”** — a leitura de texto (OCR)
+do 450M é o ponto fraco a testar em seguida (prompt focado em
+transcrever o texto, ou o LFM2.5-VL-1.6B com o mmproj dele, com
+atenção à RAM: 1,6B + mmproj passa de 1,2 GB).
 
 **Para testar no Termux do Sergio (depois de `git pull` + rebuild):**
 
@@ -1762,4 +1773,196 @@ obrigatoriedade.
 # foto do Sonic deve ser gerada. A qualidade da descrição com o
 # modelo real só se confirma aqui — os pesos reais não existem
 # nesta VM.
+```
+
+## 17. Aceleração por GPU (Vulkan compute) — versão 1.6.0 (2026-12-05)
+
+**O pedido do Sergio:** depois de comparar o luna com o llama.cpp,
+ele escolheu "Aceleração por GPU" como o próximo recurso. Até a 1.5.3
+o luna era só CPU (com dotprod/AVX2 no `fastmm.cpp`).
+
+### 17.1 O que foi investigado antes de escrever qualquer código
+
+**O celular do Sergio:** Samsung A32, Helio G80, GPU **Mali-G52 MC2**,
+~1,2 GB de RAM livre, Android via Termux. Três rotas possíveis:
+
+| Rota | Veredito | Motivo |
+|---|---|---|
+| **CUDA** | impossível | Só existe em GPU NVIDIA. Não há no celular (nem nesta VM). |
+| **OpenCL** | não usada | O driver OpenCL do fornecedor mora em `/vendor` e não é exposto de forma estável para apps do Termux (sem pacote de headers/loader confiável); o backend OpenCL do próprio llama.cpp é menos mantido que o Vulkan. Observação externa: o projeto amv-runtime usa OpenCL no Mali-G68 (Galaxy A35/A53) e Vulkan no resto — ou seja, OpenCL até existe em alguns Mali, mas não é o caminho padrão. |
+| **Vulkan compute** | **escolhida** | É o caminho documentado para GPU no Android: o llama.cpp roda com `GGML_VULKAN=ON` no Termux, usando o `libvulkan.so` do sistema, sem root (ex: MERaLiON-2B-3B validado num Honor Magic 8 Pro Air via Termux + llama.cpp Vulkan; o README do pocket-agent documenta `pkg install vulkan-loader-android vulkan-headers shaderc` + `-DGGML_VULKAN=ON`). O Mali-G52 tem Vulkan 1.1 com compute shaders. |
+
+**Dois avisos honestos antes de qualquer promessa de velocidade:**
+
+1. **A GPU não soma RAM.** No Mali a memória é unificada: CPU e GPU
+   usam a mesma RAM. O par LFM2.5-VL-1.6B + mmproj (697 + 556 MB)
+   continua não cabendo em 1,2 GB livres, com ou sem GPU.
+2. **O ganho é incerto no decode.** Gerar um token por vez é GEMV
+   (matriz x vetor), limitado pela leitura da RAM — e a GPU lê a
+   mesma RAM. O ganho claro é no **prefill** (GEMM, lote de até 32
+   tokens: o peso é lido uma vez para 32 tokens) e na cabeça de
+   projeção (vocab 151936 linhas). Num Mali de 2 núcleos, o ganho
+   pode ser pequeno ou até zero no decode — por isso a 1.6.0 traz
+   `luna gpu bench` e `LUNA_GPU=0` para medir no aparelho real, em
+   vez de afirmar um número. O amv-runtime relata que, em alguns
+   aparelhos médios, a GPU não ganhou da CPU na geração de tokens.
+
+### 17.2 O que foi implementado
+
+**Arquivos novos:** `include/luna/gpu.h`, `src/gpu.cpp`,
+`shaders/gemm.comp`, `cmake/spv_to_header.cmake`.
+
+- **Detecção (`luna gpu`):** abre o `libvulkan.so` com `dlopen` em
+  tempo de execução (nunca linkado — o binário sobe normalmente sem
+  Vulkan instalado), cria instância Vulkan 1.0, enumera os
+  dispositivos físicos, escolhe o melhor com fila de compute
+  (discreta > integrada > virtual > CPU) e mostra nome, driver,
+  versão da API e o motivo quando não há GPU. Sem Vulkan no build,
+  sem loader ou sem dispositivo, o relatório diz isso em pt-BR.
+- **Compute shader (`shaders/gemm.comp`, SPIR-V embutido no binário):**
+  `y[b, i] = sum_j W[i, j] * x[b, j]`, uma invocação por elemento de
+  saída — o lote vira GEMM e o token único vira GEMV. Dois modos:
+  **F32** (pesos float direto) e **Q4_K** (dequant no shader, com a
+  mesma fórmula do `dequant_q4_K`/`gsm_k4`: valor =
+  `d*escala*q - dmin*min`). A ordem de soma dentro de uma linha é a
+  mesma do caminho genérico de CPU, então o resultado bate com a CPU
+  a menos de arredondamento float. O shader é compilado com
+  `glslangValidator -V` no build e validado com `spirv-val`.
+- **Offload do matmul:** os 5 backends ganharam o mesmo gancho de
+  uma linha no início de cada `matmul` (e no `matmul_batch` do
+  Qwen2/Qwen3): `if (gpu_matmul(...)) return;` — quando devolve
+  false, o caminho de CPU de sempre roda, sem mudar nada. Só tenta
+  a GPU quando o matmul tem **>= 1M MACs** (n_in*n_out*lote) — os
+  matmuls pequenos (ex: atenção 896x896) ficam na CPU, onde o custo
+  de despachar superaria o ganho.
+- **Cache de pesos na GPU:** cada tensor é enviado uma vez só e fica
+  num VkBuffer (a chave é ponteiro + tamanho + impressão digital do
+  conteúdo, para o caso de um mmap novo reutilizar o mesmo endereço
+  com outro conteúdo). `gpu_cache_clear()` é chamado ao carregar
+  outro modelo (`load_model_smart`, `src/engine.cpp`).
+  `LUNA_GPU_CACHE=0` desliga o cache (sobe o peso a cada matmul).
+- **Controle por ambiente:** `LUNA_GPU=auto` (padrão: usa se houver,
+  CPU se não houver, em silêncio), `LUNA_GPU=0` (só CPU),
+  `LUNA_GPU=1` (exige a GPU: avisa uma vez em stderr se ela não
+  existir, mas **ainda cai para a CPU** — nunca trava a geração).
+- **`luna gpu bench`:** matrizes sintéticas determinísticas
+  (1024x1024, lote 8) em F32 e Q4_K; mede a referência de CPU e,
+  quando há GPU, a GPU e o `max |GPU-CPU|`. Sem GPU, mostra só a
+  referência e diz que a GPU não fez o matmul (exit 0 — fallback é
+  o comportamento desenhado, não erro).
+- **Build condicional (`CMakeLists.txt`, `LUNA_VULKAN`, padrão OFF):**
+  o build padrão continua compilando em qualquer lugar, sem headers
+  de Vulkan. Com `-DLUNA_VULKAN=ON` é preciso `vulkan-headers` +
+  `glslangValidator` (Termux: `pkg install vulkan-headers
+  vulkan-loader-android shaderc`; Ubuntu: `apt install libvulkan-dev
+  glslang-tools`). O shader é compilado para SPIR-V e embutido como
+  header C gerado (`gpu_spirv.h`, via `cmake/spv_to_header.cmake`,
+  sem depender de Python nem de `xxd`). Mesmo no build com Vulkan,
+  o `libvulkan.so` **não é linkado** (`ldd` não mostra libvulkan) —
+  é `dlopen` puro.
+- **Referência em CPU da matemática do shader**
+  (`gpu_reference_gemm`, `src/gpu.cpp`): F32 e Q4_K escritos direto
+  do layout do bloco, sem chamar `dequant_q4_K` — é o que os testes
+  e o `luna gpu bench` usam para conferir o shader.
+- **Versão:** `luna-lite 1.6.0` (`--version`, README, esta seção).
+  Não publicado no GitHub — código pronto só localmente, como pedido.
+
+### 17.3 O que NÃO foi (e por quê)
+
+- **Q8_0 / Q5_0 / Q6_K / outros tipos na GPU:** só F32 e Q4_K têm
+  shader na 1.6.0 — são os tipos dos modelos que o Sergio roda
+  (Qwen2.5-0.5B e LFM Q4_K_M; MiniGPT de teste é F32). Os demais
+  usam o caminho rápido de CPU (`fastmm`) ou o genérico, como antes.
+  Cada tipo novo é um kernel a mais no shader.
+- **Atenção, normas e embeddings na GPU:** só o matmul foi para a
+  GPU. O resto do forward continua na CPU — o matmul é o gargalo
+  (a cabeça de projeção sozinha é ~29% do custo do modelo).
+- **Visão na GPU:** o encoder ViT (`src/vision.cpp`) continua na
+  CPU. O `matmul_batch` dele não usa o gancho da GPU nesta versão.
+- **OpenCL e CUDA:** ver §17.1 — fora do escopo por decisão, não
+  por esquecimento.
+- **Nenhum ganho medido num aparelho real:** não há GPU nesta VM
+  (ver §17.4) — o `luna gpu bench` no celular do Sergio é o teste
+  que falta. Não há número de tok/s com GPU neste documento porque
+  não há onde medir aqui.
+
+### 17.4 Testes e validação (resultados observados)
+
+- **Build do zero, padrão (sem Vulkan)** (Release, `-Wall -Wextra`,
+  `LUNA_BUILD_TESTS=ON`, log em `/tmp/luna160-build-off.log`):
+  **0 erros, 0 warnings**.
+- **Build do zero, com Vulkan** (`-DLUNA_VULKAN=ON`, log em
+  `/tmp/luna160-build-vk.log`): **0 erros, 0 warnings**; o shader
+  compila (`glslangValidator -V`) e o SPIR-V passa no `spirv-val`
+  (8.772 bytes, `gemm.spv`).
+- **Testes unitários (`./build/luna_testes`): 598 verificações,
+  0 falhas** (eram 574 na 1.5.3; +24 novas em `teste_gpu()`).
+  O build com Vulkan passa os mesmos testes (599 linhas `ok:` no
+  log — a diferença de 1 é artefato de intercalação stdout/stderr
+  na contagem, não um teste a mais; 0 falhas nos dois).
+  `teste_gpu()` cobre: `LUNA_GPU=0` desliga (gpu_matmul devolve
+  false sem tocar na saída), sonda estável e sem crash sem GPU,
+  relatório não vazio, referência F32 == dot direto (37x53, lote 3),
+  referência Q4_K == `dequant_q4_K` + dot (n_in 256, 300 e 512 —
+  o 300 exercita a cauda não múltipla de 256), tipo sem suporte
+  (Q8_K) e argumentos inválidos recusados, `gpu_cache_clear()`.
+- **ASan/UBSan** (Debug, `-fsanitize=address,undefined`,
+  build sem Vulkan): testes passam, `luna gpu bench` e `luna run`
+  no mini-gpt rodam sem nenhum erro de sanitizador.
+- **Sem GPU nesta VM (o fato central):** `vulkaninfo` devolve
+  `vkCreateInstance: Found no drivers!`. O `luna gpu` do build
+  com Vulkan acha o loader (`libvulkan.so.1` existe) e relata
+  `0 dispositivos — vkCreateInstance falhou (sem driver Vulkan
+  neste aparelho)`; o do build padrão diz que foi compilado sem
+  Vulkan. Nos dois, `luna gpu bench` roda a referência de CPU
+  (F32 0,76 GFLOP/s; Q4_K 0,61 GFLOP/s — referência em double,
+  lenta de propósito, não é o matmul de produção) e diz que a GPU
+  não fez o matmul, exit 0.
+- **Fallback com GPU exigida:** `LUNA_GPU=1 ./build-vulkan/luna
+  run qwen2.5 ...` imprime **uma vez** `[gpu] GPU exigida por
+  LUNA_GPU=1, mas indisponivel (vkCreateInstance falhou...) —
+  caindo para CPU.` e gera a resposta normalmente (20 tokens,
+  6,03 tok/s).
+- **Sem regressão nos modelos locais reais:**
+  - `validate` OK em Qwen2.5-0.5B Q4_K_M e mini-gpt-teste
+    (nos dois builds).
+  - `run` Qwen2.5 em português ("Explique o que e recursao..."):
+    20 tokens, resposta correta, nos dois builds.
+  - `bench` Qwen2.5-0.5B: build padrão — prefill 5,64/8,10 tok/s
+    (1x1/lote), decode 7,01 tok/s; build com Vulkan (CPU, sem GPU)
+    — 6,67/8,28 tok/s, decode 6,15 tok/s. Na faixa do 1.5.3
+    (~6 tok/s) — o gancho da GPU não custa nada quando ela não
+    existe.
+  - `verify` mini-gpt-teste: top-1 igual SIM, OK. `scan` acha os
+    2 modelos locais.
+- **Atenção — o SDK Vulkan sumiu desta VM no meio do trabalho:**
+  um reinício do serviço apagou os pacotes instalados via apt
+  (`libvulkan-dev`, `glslang-tools`, `vulkan-tools` — fora de
+  `~/workspace`, portanto efêmeros). Os binários `build-vulkan/`
+  já compilados continuam funcionando (o loader `libvulkan.so.1`
+  faz parte da imagem base), e todos os resultados acima foram
+  medidos com eles. Mas **recompilar a variante com Vulkan aqui
+  exige reinstalar o SDK** (`apt install libvulkan-dev
+  glslang-tools`) — a reinstalação pediu aprovação e o prazo
+  expirou sem resposta, então não foi refeita. O build padrão
+  (sem Vulkan) não precisa de nada disso e recompila normalmente.
+
+**Para testar no Termux do Sergio (depois de `git pull` + rebuild):**
+
+```bash
+# 1. Instale o necessário para o build com Vulkan (só na primeira vez):
+pkg install vulkan-headers vulkan-loader-android shaderc
+# 2. Recompile com a GPU ligada:
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DLUNA_VULKAN=ON
+cmake --build build -j$(nproc)
+# 3. Veja se o celular enxerga a GPU (Mali-G52):
+./build/luna gpu
+# 4. Compare GPU vs CPU no matmul sintético:
+./build/luna gpu bench
+# 5. Rode um modelo e compare com a CPU (LUNA_GPU=0):
+./build/luna bench Qwen2.5-0.5B
+LUNA_GPU=0 ./build/luna bench Qwen2.5-0.5B
+# Se a GPU não aparecer no passo 3, rode `vulkaninfo --summary` no
+# Termux: sem ICD (driver) exposto, o luna cai para CPU sozinho —
+# não é bug, é o aparelho sem driver Vulkan acessível.
 ```

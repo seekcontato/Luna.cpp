@@ -9,6 +9,7 @@
 // o que falhou e sai com código 1. Nada aqui depende de um .gguf real:
 // o teste de GGUF corrompido escreve arquivos temporários em /tmp.
 #include "luna/gguf.h"
+#include "luna/gpu.h"
 #include "luna/mmproj.h"
 #include "luna/vision.h"
 #include "luna/jpeg.h"
@@ -1552,6 +1553,121 @@ static void teste_visao() {
     fs::remove_all(base, ec);
 }
 
+static void teste_gpu() {
+    // A GPU é opcional: estes testes valem com e sem Vulkan no build e
+    // com e sem dispositivo. O LUNA_GPU=0 aqui garante o desligamento
+    // (o modo é lido uma vez por processo — este teste roda primeiro).
+    setenv("LUNA_GPU", "0", 1);
+    setenv("LUNA_GPU_CACHE", "1", 1);
+#ifdef LUNA_VULKAN
+    CHECA(gpu_built_with_vulkan());
+#else
+    CHECA(!gpu_built_with_vulkan());
+#endif
+    CHECA(gpu_mode() == GpuMode::Off);
+    CHECA(!gpu_maybe_available());
+    // A sonda não derruba nada e é estável entre chamadas.
+    GpuDeviceInfo d1 = gpu_probe();
+    GpuDeviceInfo d2 = gpu_probe();
+    CHECA(d1.available == d2.available);
+    CHECA(d1.built_with_vulkan == gpu_built_with_vulkan());
+    if (!d1.available) CHECA(!d1.reason.empty());
+    // Relatório não vazio e em pt-BR.
+    std::string rep = gpu_report();
+    CHECA(!rep.empty());
+    CHECA(rep.find("GPU") != std::string::npos);
+    // Com a GPU desligada, gpu_matmul devolve false e NÃO toca na saída.
+    {
+        float x[4] = {1, 2, 3, 4};
+        float w[8] = {1, 0, 0, 0, 0, 1, 0, 0};
+        float o[2] = {-777.f, -777.f};
+        TensorInfo t;
+        t.type = GgmlType::F32;
+        t.data = w;
+        CHECA(!gpu_matmul(o, x, t, 4, 2, 1));
+        CHECA(o[0] == -777.f && o[1] == -777.f);
+    }
+    // Referência F32 == produto escalar direto (matriz 37x53, lote 3).
+    {
+        const int NI = 37, NO = 53, B = 3;
+        uint32_t s = 999;
+        auto rnd = [&]() {
+            s = s * 1664525u + 1013904223u;
+            return (float)((s >> 8) & 0xFFFF) / 65535.0f - 0.5f;
+        };
+        std::vector<float> x((size_t)B * NI), w((size_t)NO * NI), ref((size_t)B * NO), got((size_t)B * NO);
+        for (auto& v : x) v = rnd();
+        for (auto& v : w) v = rnd();
+        CHECA(gpu_reference_gemm(ref.data(), x.data(), w.data(), GgmlType::F32, NI, NO, B));
+        for (int b = 0; b < B; ++b)
+            for (int i = 0; i < NO; ++i) {
+                double acc = 0;
+                for (int j = 0; j < NI; ++j) acc += (double)w[(size_t)i * NI + j] * x[(size_t)b * NI + j];
+                got[(size_t)b * NO + i] = (float)acc;
+            }
+        double maxd = 0, maxa = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            maxd = std::max(maxd, (double)std::fabs((double)ref[i] - (double)got[i]));
+            maxa = std::max(maxa, (double)std::fabs((double)ref[i]));
+        }
+        CHECA(maxd < 1e-4 * (1.0 + maxa));
+    }
+    // Referência Q4_K == dequant_q4_K + dot (blocos com d=1, dmin=0,
+    // escalas=1 — o valor dequantizado é o nibble 0..15).
+    // Inclui n_in NÃO múltiplo de 256 (300) para exercitar a cauda.
+    for (int NI : {256, 300, 512}) {
+        const int NO = 17, B = 2;
+        size_t bpr = ggml_row_bytes(GgmlType::Q4_K, NI);
+        std::vector<uint8_t> w((size_t)NO * bpr, 0);
+        for (int i = 0; i < NO; ++i) {
+            uint8_t* row = w.data() + (size_t)i * bpr;
+            for (int k = 0; k < (NI + 255) / 256; ++k) {
+                uint8_t* blk = row + (size_t)k * 144;
+                blk[0] = 0x00; blk[1] = 0x3C;  // d = 1.0
+                blk[2] = 0x00; blk[3] = 0x00;  // dmin = 0.0
+                for (int j = 0; j < 12; ++j) blk[4 + j] = 1;
+                for (int j = 0; j < 128; ++j)
+                    blk[16 + j] = (uint8_t)(((i + j) & 0xF) | (((i * 3 + j) & 0xF) << 4));
+            }
+        }
+        uint32_t s = 4242;
+        auto rnd = [&]() {
+            s = s * 1664525u + 1013904223u;
+            return (float)((s >> 8) & 0xFFFF) / 65535.0f - 0.5f;
+        };
+        std::vector<float> x((size_t)B * NI), ref((size_t)B * NO), got((size_t)B * NO);
+        for (auto& v : x) v = rnd();
+        CHECA(gpu_reference_gemm(ref.data(), x.data(), w.data(), GgmlType::Q4_K, NI, NO, B));
+        auto deq = get_dequant(GgmlType::Q4_K);
+        CHECA(deq != nullptr);
+        std::vector<float> row(NI);
+        for (int b = 0; b < B; ++b)
+            for (int i = 0; i < NO; ++i) {
+                deq(w.data() + (size_t)i * bpr, row.data(), NI);
+                double acc = 0;
+                for (int j = 0; j < NI; ++j) acc += (double)row[j] * x[(size_t)b * NI + j];
+                got[(size_t)b * NO + i] = (float)acc;
+            }
+        double maxd = 0, maxa = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            maxd = std::max(maxd, (double)std::fabs((double)ref[i] - (double)got[i]));
+            maxa = std::max(maxa, (double)std::fabs((double)ref[i]));
+        }
+        CHECA(maxd < 1e-3 * (1.0 + maxa));
+    }
+    // Tipo sem suporte na referência (Q8_K) e argumentos inválidos.
+    {
+        float x[4] = {1, 2, 3, 4}, w[8] = {0}, o[2] = {0};
+        CHECA(!gpu_reference_gemm(o, x, w, GgmlType::Q8_K, 4, 2, 1));
+        CHECA(!gpu_reference_gemm(nullptr, x, w, GgmlType::F32, 4, 2, 1));
+        CHECA(!gpu_reference_gemm(o, x, w, GgmlType::F32, 0, 2, 1));
+    }
+    // Cache: limpar não derruba nada e zera as estatísticas.
+    gpu_cache_clear();
+    CHECA(gpu_cache_entries() == 0);
+    CHECA(gpu_cache_bytes() == 0);
+}
+
 static void teste_gguf_corrompido() {
     // Arquivo truncado / lixo: load() devolve false, não derruba nada.
     {
@@ -1581,6 +1697,7 @@ static void teste_gguf_corrompido() {
 }
 
 int main() {
+    teste_gpu();
     teste_row_bytes();
     teste_dequant_cauda();
     teste_quantizacoes();

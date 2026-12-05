@@ -3,6 +3,7 @@
 #include "luna/pool.h"
 #include "luna/sdot.h"
 #include "luna/fastmm.h"
+#include "luna/gpu.h"
 #include "luna/simd.h"
 #include <cmath>
 #include <cstdlib>
@@ -170,6 +171,8 @@ void Qwen2Backend::add_bias(float* o, const TensorInfo* bias, int n) {
 
 void Qwen2Backend::matmul(float* o, const float* x, const TensorInfo& t,
                           int n_in, int n_out) {
+    // GPU (1.6.0): tenta o offload; false = cai para a CPU abaixo.
+    if (gpu_matmul(o, x, t, n_in, n_out, 1)) return;
     const uint8_t* base = (const uint8_t*)t.data;
     size_t bpr = ggml_row_bytes(t.type, n_in);
 
@@ -296,6 +299,8 @@ void Qwen2Backend::quantize_act(const float* x, int B, int n_in) {
 // o[b*n_out + i] = linha_i(W) . x[b] : a linha do peso e lida 1x para os B tokens.
 void Qwen2Backend::matmul_batch(float* o, const float* x, const TensorInfo& t,
                                 int n_in, int n_out, int B, bool prequantized) {
+    // GPU (1.6.0): tenta o offload; false = cai para a CPU abaixo.
+    if (gpu_matmul(o, x, t, n_in, n_out, B)) return;
     const uint8_t* base = (const uint8_t*)t.data;
     const size_t bpr = ggml_row_bytes(t.type, n_in);
 

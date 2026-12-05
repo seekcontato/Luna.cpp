@@ -3,6 +3,7 @@
 #include "luna/pool.h"
 #include "luna/sdot.h"
 #include "luna/fastmm.h"
+#include "luna/gpu.h"
 #include "luna/simd.h"
 #include <algorithm>
 #include <cmath>
@@ -264,6 +265,8 @@ void Qwen3Backend::quantize_act(const float* x, int B, int n_in) {
 // uma vez por token — 91 tokens de prompt = 91 leituras de 216 MB.
 void Qwen3Backend::matmul_batch(float* o, const float* x, const TensorInfo& t,
                                 int n_in, int n_out, int B, bool prequantized) {
+    // GPU (1.6.0): tenta o offload; false = cai para a CPU abaixo.
+    if (gpu_matmul(o, x, t, n_in, n_out, B)) return;
     const uint8_t* base = (const uint8_t*)t.data;
     const size_t bpr = ggml_row_bytes(t.type, n_in);
     const bool use_sdot = sdot_ok(t.type, n_in);

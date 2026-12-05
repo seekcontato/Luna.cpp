@@ -3,6 +3,7 @@
 #include "luna/pool.h"
 #include "luna/sdot.h"
 #include "luna/fastmm.h"
+#include "luna/gpu.h"
 #include "luna/simd.h"
 #include <cmath>
 #include <cstring>
@@ -192,6 +193,8 @@ void Lfm2Backend::rmsnorm(float* o, const float* x, const float* w, int n) {
 
 void Lfm2Backend::matmul(float* o, const float* x, const TensorInfo& t,
                           int n_in, int n_out) {
+    // GPU (1.6.0): tenta o offload; false = cai para a CPU abaixo.
+    if (gpu_matmul(o, x, t, n_in, n_out, 1)) return;
     const uint8_t* base = (const uint8_t*)t.data;
     size_t bpr = ggml_row_bytes(t.type, n_in);
 

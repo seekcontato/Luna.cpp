@@ -1,5 +1,6 @@
 #include <map>
 #include "luna/engine.h"
+#include "luna/gpu.h"
 #include "luna/sysinfo.h"
 #include "luna/quant.h"
 #include <algorithm>
@@ -105,6 +106,11 @@ std::string identity_report(const ChatState& S) {
 
 bool load_model_smart(ChatState& S, const std::string& path, bool verbose) {
     S.model_path = path;
+
+    // Outro modelo = outros pesos na GPU: limpa o cache de pesos da GPU
+    // (1.6.0). Sem isso, um tensor novo no mesmo endereço de mmap poderia
+    // reutilizar um buffer de GPU com o conteúdo do modelo antigo.
+    gpu_cache_clear();
 
     {   // RAM antes de mapear o arquivo
         std::error_code ec;

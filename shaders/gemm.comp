@@ -1,0 +1,89 @@
+// luna-lite 1.6.0 — GEMM/GEMV em Vulkan compute.
+// y[b, i] = sum_j W[i, j] * x[b, j]
+//   modo 0: pesos F32 (linha i = n_in floats).
+//   modo 1: pesos Q4_K (bloco de 144 bytes / 256 valores, dequant no shader:
+//           valor = d*escala*q - dmin*min, q = nibble 0..15 — a mesma
+//           fórmula do dequant_q4_K em src/quant.cpp e do gsm_k4).
+// Uma invocação por elemento de saída (b, i); o lote (prefill) vira
+// GEMM de graça, e o decode (lote 1) vira GEMV. A ordem de soma dentro
+// de uma linha é a mesma do caminho genérico de CPU, então o resultado
+// bate com a CPU a menos de erro de arredondamento float.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Pesos { uint w[]; };
+layout(std430, binding = 1) readonly buffer Entrada { float x[]; };
+layout(std430, binding = 2) buffer Saida { float y[]; };
+
+layout(push_constant) uniform Constantes {
+    uint modo;       // 0 = F32, 1 = Q4_K
+    uint n_in;
+    uint n_out;
+    uint lote;       // nº de vetores de entrada (1 = GEMV, >1 = GEMM)
+    uint row_bytes;  // bytes por linha de peso (Q4_K: 144*ceil(n_in/256))
+} pc;
+
+// Byte k (k em bytes) a partir do byte base_byte do buffer de pesos.
+uint byte_no(uint base_byte, uint k) {
+    uint a = base_byte + k;
+    return (w[a >> 2] >> ((a & 3u) * 8u)) & 0xFFu;
+}
+
+void main() {
+    uint total = pc.lote * pc.n_out;
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= total) return;
+    uint b = gid / pc.n_out;
+    uint i = gid % pc.n_out;
+    uint xb = b * pc.n_in;
+    float acc = 0.0;
+
+    if (pc.modo == 0u) {
+        // F32: linha i começa no float i*n_in.
+        uint base = i * pc.n_in;
+        for (uint j = 0u; j < pc.n_in; ++j)
+            acc += uintBitsToFloat(w[base + j]) * x[xb + j];
+    } else {
+        // Q4_K: bloco de 144 bytes = d(fp16) + dmin(fp16) + scales[12] + qs[128].
+        uint base_byte = i * pc.row_bytes;
+        uint nblocos = (pc.n_in + 255u) / 256u;
+        for (uint k = 0u; k < nblocos; ++k) {
+            uint bb = base_byte + k * 144u;
+            vec2 dd = unpackHalf2x16(w[bb >> 2]); // dd.x = d, dd.y = dmin
+            float d = dd.x;
+            float dmin = dd.y;
+            uint sc_b[12];
+            for (uint s = 0u; s < 12u; ++s) sc_b[s] = byte_no(bb + 4u, s);
+            // Escalas/minimos dos 8 sub-blocos de 32 (gsm_k4 do quant.cpp).
+            uint S[8];
+            uint M[8];
+            for (uint j = 0u; j < 8u; ++j) {
+                if (j < 4u) {
+                    S[j] = sc_b[j] & 63u;
+                    M[j] = sc_b[j + 4u] & 63u;
+                } else {
+                    S[j] = (sc_b[j + 4u] & 0xFu) | ((sc_b[j - 4u] >> 6u) << 4u);
+                    M[j] = (sc_b[j + 4u] >> 4u) | ((sc_b[j] >> 6u) << 4u);
+                }
+            }
+            for (uint g = 0u; g < 4u; ++g) {
+                float d1 = d * float(S[2u * g]);
+                float m1 = dmin * float(M[2u * g]);
+                float d2 = d * float(S[2u * g + 1u]);
+                float m2 = dmin * float(M[2u * g + 1u]);
+                for (uint l = 0u; l < 32u; ++l) {
+                    uint j0 = k * 256u + g * 64u + l;
+                    uint j1 = j0 + 32u;
+                    uint qb = byte_no(bb + 16u, g * 32u + l);
+                    if (j0 < pc.n_in)
+                        acc += x[xb + j0] * (d1 * float(qb & 0xFu) - m1);
+                    if (j1 < pc.n_in)
+                        acc += x[xb + j1] * (d2 * float(qb >> 4u) - m2);
+                }
+            }
+        }
+    }
+
+    y[gid] = acc;
+}

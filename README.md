@@ -1,9 +1,10 @@
 # luna-lite
 
-> Versão 1.5.3 — a norma de entrada do projetor (`mm.input_norm`)
-> é opcional: o mmproj oficial do LFM2.5-VL-450M não tem esse tensor
-> e o encoder agora pula a normalização, como o llama.cpp (2026-12-05).
-> Ver [MELHORIAS.md](MELHORIAS.md) §16.
+> Versão 1.6.0 — aceleração por GPU via Vulkan compute (`luna gpu`,
+> `luna gpu bench`, `LUNA_GPU=auto|0|1`): matmul F32 e Q4_K na GPU
+> quando há dispositivo Vulkan, com fallback automático para CPU e
+> build padrão sem Vulkan (2026-12-05). Ver [MELHORIAS.md](MELHORIAS.md) §17.
+> A 1.5.3 continua documentada lá (§16): `mm.input_norm` opcional.
 > A 1.5.2 continua documentada lá (§15): nome parcial não confunde
 > LLM com mmproj, e o mesmo arquivo por dois caminhos (symlink) conta
 > uma vez só (2026-12-05).
@@ -126,6 +127,25 @@ Não precisa de nenhuma flag especial de ARM — o binário detecta sozinho,
 em tempo de execução, se o chip tem a extensão dotprod (acelera matmul
 quantizado) ou não. Em qualquer um dos dois casos funciona; só muda a
 velocidade.
+
+### Android (Termux) — com GPU Vulkan (1.6.0)
+
+```bash
+pkg install cmake clang make vulkan-headers vulkan-loader-android shaderc
+cd luna-lite
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DLUNA_VULKAN=ON
+cmake --build build -j$(nproc)
+./build/luna gpu        # mostra se o celular enxerga a GPU (Mali, Adreno...)
+./build/luna gpu bench  # compara GPU vs CPU num matmul sintetico
+```
+
+Sem `-DLUNA_VULKAN=ON`, o build é só CPU (o padrão) e funciona em
+qualquer lugar. Com Vulkan, o `libvulkan.so` é aberto em tempo de
+execução (nunca linkado): sem driver Vulkan no aparelho, o luna cai
+para a CPU em silêncio. `LUNA_GPU=0` desliga a GPU; `LUNA_GPU=1`
+exige a GPU (avisa se não houver, mas ainda cai para a CPU — nunca
+trava a geração). Detalhes e limites honestos (a GPU não soma RAM;
+o ganho no decode pode ser pequeno): [MELHORIAS.md](MELHORIAS.md) §17.
 
 ## Usar
 
@@ -549,6 +569,27 @@ seção do `sdot.cpp`), e ajustar `LUNA_THREADS`. Quantização mais agressiva
 (Q4_0 em vez de Q4_K_M, por exemplo) também tende a rodar mais rápido —
 com alguma perda de qualidade — se quiser testar.
 
+## GPU — aceleração por Vulkan (1.6.0)
+
+O matmul é o gargalo da inferência. Com o build Vulkan, os matmuls
+grandes (F32 e Q4_K, a partir de 1M de MACs) rodam num compute shader
+Vulkan, com os pesos em cache na GPU; o resto continua na CPU. Sem
+GPU no aparelho — ou sem o build Vulkan — tudo cai para a CPU em
+silêncio, exatamente como antes.
+
+```bash
+./build/luna gpu        # dispositivo, driver, disponibilidade, cache
+./build/luna gpu bench  # GPU vs CPU num matmul sintetico (F32 e Q4_K)
+LUNA_GPU=0 ./build/luna bench qwen2.5   # so CPU, para comparar
+```
+
+Dois limites para não criar expectativa errada: a GPU do celular
+usa a **mesma RAM** que a CPU (memória unificada), então modelo
+grande demais continua não cabendo; e gerar token por token é
+limitado pela leitura da RAM, então o ganho aparece mais no prefill
+(lote) do que no decode. Meça no seu aparelho — `luna gpu bench` e
+`luna bench` com e sem `LUNA_GPU=0`. Detalhes: [MELHORIAS.md](MELHORIAS.md) §17.
+
 ## Cérebro, sessões e contexto "sem limite"
 
 Dois problemas diferentes, duas soluções diferentes:
@@ -658,6 +699,9 @@ src/
                       IQ com grade e variantes de GPU reconhecidos, sem
                       suporte, com motivo em pt-BR)
   sdot.cpp          matmul quantizado acelerado (dotprod com fallback)
+  gpu.cpp           GPU Vulkan compute (deteccao, shader GEMM/GEMV F32 e Q4_K,
+                      cache de pesos, fallback automatico para CPU; sem
+                      LUNA_VULKAN vira stub — ver MELHORIAS.md §17)
   simd.cpp          rmsnorm/softmax/dot — NEON em ARM, escalar em x86
   tokenizer.cpp     BPE
   sampler.cpp       top-k/top-p/temperatura/repeat-penalty
@@ -675,8 +719,12 @@ src/
   brain.cpp         cérebro (memória em disco + busca BM25) e sessões
   httpserver.cpp     servidor HTTP embutido (sockets puros) + página de chat
   factory.cpp       registro de arquiteturas, roteamento por família
-  main.cpp          CLI: run, chat, auto, scan/procurar, serve, about, brain, sessions, models, inspect, dump, tokenize, validate, mmproj, describe
+  main.cpp          CLI: run, chat, auto, scan/procurar, serve, about, brain, sessions, models, inspect, dump, tokenize, validate, mmproj, describe, gpu
   backends/<nome>/  um backend por arquitetura (forward pass escalar)
+shaders/
+  gemm.comp         compute shader Vulkan do matmul (F32 e Q4_K)
+cmake/
+  spv_to_header.cmake  embute o SPIR-V do shader no binario (build com Vulkan)
 tools/
   gerar_gguf_teste.py              GGUF GPT-2 mínimo do MiniGPT (pesos aleatórios, sem torch)
   gerar_mmproj_teste.py            mmproj GGUF sintético pequeno (pesos zerados, só p/ validar)

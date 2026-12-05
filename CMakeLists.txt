@@ -28,6 +28,51 @@ endif()
 # -----------------------------------------------------------------------------
 option(LUNA_NATIVE "Compilar com -march=native (só pra uso na mesma máquina)" OFF)
 
+# -----------------------------------------------------------------------------
+# GPU via Vulkan compute (1.6.0). Padrão DESLIGADO: o build continua
+# funcionando em qualquer lugar, sem headers de Vulkan.
+#
+# Com -DLUNA_VULKAN=ON é preciso ter vulkan-headers + glslangValidator
+# (no Termux: pkg install vulkan-headers vulkan-loader-android shaderc;
+#  no Ubuntu/Debian: apt install libvulkan-dev glslang-tools).
+# O shader (shaders/gemm.comp) é compilado para SPIR-V no build e
+# embutido no binário; em tempo de execução o libvulkan.so é aberto
+# com dlopen (nunca linkado), então o binário sobe normalmente mesmo
+# sem Vulkan instalado — só não usa a GPU. Sem GPU, tudo cai para a
+# CPU em silêncio (ver include/luna/gpu.h). CUDA e OpenCL não são
+# usados: CUDA só existe em NVIDIA (não há no celular) e o OpenCL do
+# fornecedor não é exposto de forma estável para apps Termux — o
+# caminho documentado para GPU no Android é o Vulkan (llama.cpp
+# GGML_VULKAN), que funciona no Mali via libvulkan.so, sem root.
+# -----------------------------------------------------------------------------
+option(LUNA_VULKAN "Compilar com backend de GPU Vulkan (compute shader)" OFF)
+
+if(LUNA_VULKAN)
+  find_path(VULKAN_INCLUDE_DIR NAMES vulkan/vulkan.h)
+  if(NOT VULKAN_INCLUDE_DIR)
+    message(FATAL_ERROR "LUNA_VULKAN=ON precisa de vulkan/vulkan.h (Termux: pkg install vulkan-headers; Ubuntu: apt install libvulkan-dev)")
+  endif()
+  find_program(GLSLANG_VALIDATOR NAMES glslangValidator)
+  if(NOT GLSLANG_VALIDATOR)
+    message(FATAL_ERROR "LUNA_VULKAN=ON precisa do glslangValidator (Termux: pkg install shaderc; Ubuntu: apt install glslang-tools)")
+  endif()
+  # shader -> SPIR-V -> header C embutido no binário
+  set(GEMM_SPV ${CMAKE_BINARY_DIR}/gemm.spv)
+  set(GPU_SPIRV_H ${CMAKE_BINARY_DIR}/gpu_spirv.h)
+  add_custom_command(
+    OUTPUT ${GEMM_SPV}
+    COMMAND ${GLSLANG_VALIDATOR} -V ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gemm.comp -o ${GEMM_SPV}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gemm.comp
+    COMMENT "Compilando shader Vulkan (shaders/gemm.comp -> SPIR-V)")
+  add_custom_command(
+    OUTPUT ${GPU_SPIRV_H}
+    COMMAND ${CMAKE_COMMAND} -DSPV=${GEMM_SPV} -DOUT=${GPU_SPIRV_H} -DVAR=kGemmSpv
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/spv_to_header.cmake
+    DEPENDS ${GEMM_SPV}
+    COMMENT "Embutindo SPIR-V no binario (gpu_spirv.h)")
+  add_custom_target(luna_spirv DEPENDS ${GPU_SPIRV_H})
+endif()
+
 if(MSVC)
   set(CMAKE_CXX_FLAGS_RELEASE "/O2")
 else()
@@ -45,6 +90,13 @@ list(REMOVE_ITEM LUNA_CORE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp)
 
 add_library(luna_core STATIC ${LUNA_CORE_SRC})
 target_include_directories(luna_core PUBLIC include)
+if(LUNA_VULKAN)
+  target_include_directories(luna_core PRIVATE ${CMAKE_BINARY_DIR} ${VULKAN_INCLUDE_DIR})
+  target_compile_definitions(luna_core PUBLIC LUNA_VULKAN)
+  add_dependencies(luna_core luna_spirv)
+  # dlopen (Linux/Android): o libvulkan.so é aberto em tempo de execução.
+  target_link_libraries(luna_core PUBLIC ${CMAKE_DL_LIBS})
+endif()
 
 find_package(Threads REQUIRED)
 target_link_libraries(luna_core PUBLIC Threads::Threads)
