@@ -1966,3 +1966,190 @@ LUNA_GPU=0 ./build/luna bench Qwen2.5-0.5B
 # Termux: sem ICD (driver) exposto, o luna cai para CPU sozinho —
 # não é bug, é o aparelho sem driver Vulkan acessível.
 ```
+
+## 18. GPU mais rápida (ou: a GPU da 1.6.0 era mais lenta que a CPU) — versão 1.6.1 (2026-12-05)
+
+**O pedido do Sergio:** "Melhore" — depois de testar a 1.6.0 no celular
+e ver a GPU perder feio para a CPU.
+
+**O resultado no celular dele (Mali-G52 MC2, Vulkan 1.1.131, Termux),
+bench do Qwen2.5-0.5B, 1.6.0:**
+
+| | com GPU | só CPU (`LUNA_GPU=0`) |
+|---|---|---|
+| prefill (1x1) | 1,30 tok/s | 8,29 tok/s |
+| prefill (lote) | 3,19 tok/s | 12,81 tok/s |
+| decode | 1,78 tok/s | 8,04 tok/s |
+
+A GPU deixava **4–6x mais lento**. A 1.6.1 existe para corrigir isso —
+e, se não corrigir no aparelho real, para ao menos não deixar a GPU
+atrapalhar: o padrão passa a ser o caminho mais rápido.
+
+### 18.1 A causa (investigação)
+
+O shader da 1.6.0 (`shaders/gemm.comp`, uma thread por elemento de
+saída) tinha três problemas, em ordem de importância:
+
+1. **Cada thread lia a linha inteira do peso sozinha, sem reuso.**
+   No prefill em lote, o mesmo peso era lido da RAM uma vez **por
+   token do lote** (14x no bench do Qwen2.5-0.5B). No Mali a RAM é
+   unificada e a banda é o gargalo do GEMM — ler 14x o peso é 14x
+   o tempo de memória. E a ativação `x` também era relida por cada
+   linha de saída. Nenhuma memória compartilhada, nenhum tiling.
+2. **Carga byte a byte no Q4_K.** Cada byte de `qs` custava uma
+   leitura de palavra inteira (`byte_no`: carrega o `uint`, desloca
+   e mascara) — e a escala/min era recalculada do mesmo jeito.
+   Cada MAC custava ~10 instruções escalares, sem vetorização.
+3. **Sincronização por matmul.** Cada `gpu_matmul` faz
+   `vkUpdateDescriptorSets` + grava o command buffer + `vkQueueSubmit`
+   + espera o fence. São ~169 matmuls por `forward_batch` no Qwen2.5-0.5B.
+   O custo por despacho no Mali é da ordem de dezenas de microssegundos —
+   relevante, mas **não** explica 26 ms por matmul no prefill em lote
+   (4,39 s / 169 matmuls): o culpado principal é o shader (1), não o
+   despacho. Por isso a 1.6.1 reescreve o shader e deixa o despacho
+   como está — juntar despachos por camada (submeter vários matmuls e
+   esperar uma vez só) fica para uma próxima versão, se o bench no
+   celular mostrar que ainda falta.
+
+Outras hipóteses investigadas e descartadas como causa principal:
+
+- **Cache de pesos:** funcionava — o peso subia uma vez só para a GPU
+  (o `luna gpu` mostrava o cache cheio). Não era re-upload por matmul.
+- **Transferência host↔GPU:** no Mali a memória é unificada; `x`/`o`
+  são poucos KB por matmul. Não explica segundos.
+- **Threshold de 1M MACs baixo demais:** contribuía (o decode mandava
+  os matmuls FF de 4,3M MACs para a GPU), mas o prefill em lote
+  (61M MACs por matmul FF) também perdia — então o problema não era
+  só o limiar.
+
+### 18.2 O que mudou
+
+**1. Shader com tiling (`shaders/gemm.comp`, reescrito).** Cada
+workgroup (256 threads) calcula um bloco de **32 linhas de saída x 8
+do lote** e percorre K em fatias de 32, com o peso e a entrada na
+memória compartilhada:
+
+- O peso da fatia é carregado **uma vez** e reutilizado pelos 8
+  tokens do lote; a entrada é carregada uma vez e reutilizada pelas
+  32 linhas. Tráfego de pesos por matmul cai de ~8x para ~1x.
+- A fatia de 32 casa exatamente com o sub-bloco de 32 valores do
+  Q4_K (mesma escala/min) — a escala é calculada uma vez por
+  (linha, fatia), não uma vez por valor.
+- Os 32 bytes de `qs` da fatia são carregados 4 de cada vez numa
+  palavra só (antes: 1 palavra por byte).
+- A acumulação continua na mesma ordem da CPU (fatia por fatia, k
+  crescente), em float — o resultado bate com a referência.
+
+**2. GEMV (lote 1 = decode) fica na CPU por padrão.** Gerar um token
+por vez é matriz x vetor, limitado pela leitura da RAM — e a GPU lê a
+mesma RAM, com um shader que (mesmo com tiling) não tem lote para
+reutilizar o peso. No bench da 1.6.0 o decode na GPU foi 1,78 tok/s
+contra 8,04 tok/s na CPU. `LUNA_GPU_GEMV=1` reativa o offload do
+decode, para experimentar. O `luna gpu bench` agora mostra a linha
+`GEMV (lote 1): CPU por politica ...`.
+
+**3. Limiar de offload subiu de 1M para 8M MACs** (só GEMM com lote
+>= 2 e >= 8M MACs vai para a GPU). Ajustável sem rebuildar:
+`LUNA_GPU_MIN_MACS=N` (em MACs). A decisão virou função pura e
+testável (`gpu_would_offload`, `include/luna/gpu.h`).
+
+**4. Pesos em memória device-local quando o aparelho oferece**
+(`src/gpu.cpp`, `make_buffer(..., prefer_device_local)`). Na 1.6.0
+todo buffer era `HOST_VISIBLE|HOST_COHERENT` — no Mali esse tipo pode
+ser lido sem cache pela GPU. Agora o peso tenta primeiro
+`DEVICE_LOCAL|HOST_VISIBLE` (na memória unificada é a mesma RAM, mas
+é o caminho rápido da GPU), com fallback para os tipos antigos. O
+scratch de entrada/saída continua host-coerente.
+
+**5. Referência com tiling em CPU** (`gpu_reference_gemm_tiled`,
+`src/gpu.cpp`): espelha o shader passo a passo e é testada contra a
+referência direta — valida a matemática do tiling sem precisar de GPU.
+
+**O que NÃO mudou (de propósito):** o despacho continua síncrono por
+matmul (um fence por matmul); Q8_0/Q5_0/Q6_K e a visão continuam na
+CPU; o fallback automático e o `LUNA_GPU=0` continuam funcionando.
+
+### 18.3 Testes e validação (resultados observados)
+
+- **Build do zero, padrão (sem Vulkan)** (Release, `-Wall -Wextra`,
+  log `/tmp/luna161-build-off.log`): **0 erros, 0 warnings**.
+- **Build do zero, com Vulkan** (`-DLUNA_VULKAN=ON`, log
+  `/tmp/luna161-build-vk2.log`): **0 erros, 0 warnings**; shader
+  novo compila (`glslangValidator -V`) e o SPIR-V passa no
+  `spirv-val` (10.808 bytes).
+- **Testes unitários: 643 verificações, 0 falhas** no build padrão e
+  **644 no build com Vulkan** (a diferença de 1 é a contagem de
+  `ok:` do `gpu_built_with_vulkan()` entre builds, 0 falhas nos
+  dois). Novas em `teste_gpu()`: política de offload (GEMV na CPU,
+  limiar, `LUNA_GPU_MIN_MACS`, `LUNA_GPU_GEMV=1`, tipo sem shader)
+  e referência com tiling == referência direta em F32 e Q4_K
+  (n_in 37/256/300/512/896, lotes 1/2/3/8/9/14 — fora do múltiplo
+  do bloco, para exercitar as bordas).
+- **ASan/UBSan** (Debug, build sem Vulkan): testes passam, sem nenhum
+  erro de sanitizador.
+- **O SDK Vulkan desta VM foi restaurado** a partir dos .deb em cache
+  (`/var/cache/apt/archives`: `glslang-tools`, `libvulkan-dev`,
+  `spirv-tools`, `vulkan-tools` — `dpkg -i`, sem rede). Foi o que
+  permitiu recompilar o build com Vulkan e o shader novo aqui.
+- **Shader novo rodando de verdade — SwiftShader (Vulkan por software,
+  `VK_ICD_FILENAMES=/opt/meta-chromium/vk_swiftshader_icd.json`):**
+  `luna gpu bench` — F32 GPU 0,07 GFLOP/s e Q4_K 0,08 GFLOP/s, com
+  `max |GPU-CPU|` 2,4e-07 (F32) e 2,3e-04 (Q4_K): **correto**.
+  A primeira versão do shader com tiling mediu 0,05/0,04 GFLOP/s;
+  a reestruturação da carga (escala e palavra de `qs` uma vez por
+  thread, §18.2) subiu para 0,07/0,08.
+- **Por que o número no SwiftShader é baixo (e por que ele não decide
+  nada):** o SwiftShader executa o shader na CPU, com barreiras de
+  workgroup caras — o shader com tiling tem 2 barreiras por fatia K
+  e o shader antigo, nenhuma. No SwiftShader o shader antigo media
+  0,20/0,14 GFLOP/s (mais rápido que o novo!). Isso **não** quer
+  dizer que o novo é pior no Mali: no hardware real a barreira é
+  barata e o que manda é o tráfego de memória — e é nisso que o
+  tiling ganha (peso lido 1x em vez de 8x por matmul). O número do
+  SwiftShader aqui só prova **correção**, não velocidade. A
+  velocidade no Mali só se mede no celular do Sergio.
+- **Fim a fim no SwiftShader (`luna verify` Qwen2.5-0.5B, 17 tokens,
+  referência 1x1 na CPU vs lote na GPU): top-1 igual SIM, resultado
+  OK.** `max |dlogit|` 0,44 (média 0,069) — a CPU pura dá 0,00, então
+  os 0,44 vêm do acúmulo em float do shader (a referência soma em
+  double). É erro de arredondamento, não erro de matemática: o
+  top-1 não mudou. Em amostragem com temperatura, um logit perto do
+  empate pode trocar de ordem — aceitável para geração, e o `verify`
+  existe para detectar isso.
+- **Sem regressão nos modelos locais reais (build padrão):**
+  `validate` OK em Qwen2.5-0.5B e mini-gpt-teste; `scan` acha os 2
+  modelos; `run` Qwen2.5 em português OK; `bench` Qwen2.5-0.5B
+  (CPU): prefill 5,84/6,96 tok/s (1x1/lote), decode 6,11 tok/s —
+  na faixa da 1.6.0, o gancho novo não custa nada quando a GPU não
+  está sendo usada.
+- **Versão:** `luna-lite 1.6.1` (`--version`, README, esta seção).
+  Não publicado no GitHub — código pronto só localmente, como pedido.
+
+### 18.4 O que ainda não se sabe (honesto)
+
+- **Se o prefill em lote no Mali ficou mais rápido que a CPU.**
+  O tiling ataca a causa medida (tráfego de pesos 8x), mas o número
+  que importa é o `bench` no celular. Se o prefill em lote
+  continuar abaixo dos 12,81 tok/s da CPU, o próximo passo é o
+  despacho em lote por camada (submeter os matmuls da camada e
+  esperar uma vez só) — e, se nem isso ajudar, desligar o offload
+  por padrão e deixar a GPU só para experimento.
+- **O decode continua na CPU por decisão** — não é falta de tentativa:
+  é o resultado medido (1,78 vs 8,04 tok/s na 1.6.0).
+
+**Para testar no Termux do Sergio (depois de `git pull` + rebuild):**
+
+```bash
+pkg install vulkan-headers vulkan-loader-android shaderc
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DLUNA_VULKAN=ON
+cmake --build build -j$(nproc)
+./build/luna --version   # tem que mostrar 1.6.1
+./build/luna gpu         # Mali-G52, Vulkan 1.1, disponivel: sim
+./build/luna gpu bench   # F32 e Q4_K na GPU + linha "GEMV (lote 1): CPU por politica"
+./build/luna bench Qwen2.5-0.5B        # com GPU (prefill em lote)
+LUNA_GPU=0 ./build/luna bench Qwen2.5-0.5B   # so CPU, para comparar
+# Para experimentar o decode na GPU (deve continuar mais lento):
+LUNA_GPU_GEMV=1 ./build/luna bench Qwen2.5-0.5B
+# Para mexer no limiar sem rebuildar (em MACs; padrao 8M):
+LUNA_GPU_MIN_MACS=2000000 ./build/luna bench Qwen2.5-0.5B
+```

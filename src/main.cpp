@@ -85,7 +85,9 @@ static void usage(const char* p) {
         "      LUNA_SYS_PROMPT=full | \"texto\" troca o prompt de sistema.\n"
         "      LUNA_GPU=auto | 0 | 1 liga/desliga/exige a GPU Vulkan (padrao: auto;\n"
         "      sem GPU, cai para a CPU em silencio). LUNA_GPU_CACHE=0 desliga o\n"
-        "      cache de pesos da GPU (sobe o peso a cada matmul — mais lento).\n",
+        "      cache de pesos da GPU (sobe o peso a cada matmul — mais lento).\n"
+        "      LUNA_GPU_MIN_MACS=N muda o limiar de offload (padrao 8M MACs);\n"
+        "      LUNA_GPU_GEMV=1 reativa o offload do decode (lote 1).\n",
         p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p);
 }
 
@@ -776,7 +778,7 @@ static int cmd_chat(int argc, char** argv) {
     return chat_loop(S);
 }
 
-// ---------- gpu: sonda Vulkan + comparativo GPU vs CPU (1.6.0) ----------
+// ---------- gpu: sonda Vulkan + comparativo GPU vs CPU (1.6.1) ----------
 static int cmd_gpu(int argc, char** argv) {
     if (argc >= 3 && std::string(argv[2]) == "bench") {
         std::printf("%s", gpu_report().c_str());
@@ -844,6 +846,23 @@ static int cmd_gpu(int argc, char** argv) {
         };
         roda("F32 ", GgmlType::F32, wf.data(), true);
         roda("Q4_K", GgmlType::Q4_K, wq.data(), true);
+        // GEMV (lote 1 = decode) fica na CPU por política na 1.6.1:
+        // mostra o que a decisão faz neste aparelho.
+        {
+            TensorInfo t1;
+            t1.name = "gemv";
+            t1.type = GgmlType::Q4_K;
+            t1.n_dims = 2;
+            t1.dims[0] = (uint64_t)NI;
+            t1.dims[1] = (uint64_t)NO;
+            t1.data = wq.data();
+            t1.n_bytes = (size_t)NO * bpr;
+            std::vector<float> o1((size_t)NO, -12345.f);
+            bool fez1 = gpu_matmul(o1.data(), x.data(), t1, NI, NO, 1);
+            std::printf("GEMV (lote 1): %s\n",
+                        fez1 ? "GPU fez o matmul (LUNA_GPU_GEMV=1)"
+                             : "CPU por politica (GEMV na GPU perdeu para a CPU no Mali-G52; LUNA_GPU_GEMV=1 reativa)");
+        }
         return 0;
     }
     if (argc >= 3) { usage(argv[0]); return 1; }
@@ -1413,7 +1432,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { usage(argv[0]); return 1; }
     std::string cmd = argv[1];
     if (cmd == "--help" || cmd == "-h" || cmd == "help") { usage(argv[0]); return 0; }
-    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.6.0 (C++20, sem dependencias de ML)\n"); return 0; }
+    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.6.1 (C++20, sem dependencias de ML)\n"); return 0; }
     if (cmd == "gpu")                   return cmd_gpu(argc, argv);
     if (cmd == "families")              return cmd_families();
     if (cmd == "mmproj" && argc >= 3)   return cmd_mmproj(argc, argv);

@@ -41,8 +41,19 @@ namespace luna {
 namespace {
 
 // Matmul mínimo para valer o despacho para a GPU (em MACs = n_in*n_out*lote).
-// Abaixo disso o custo de despachar supera o ganho.
-constexpr int64_t kMinGpuMacs = 1024 * 1024;
+// Padrão da 1.6.1: 8M (na 1.6.0 era 1M — baixo demais: o Mali-G52
+// perdia para a CPU até em GEMM de lote 14 no bench do Qwen2.5-0.5B).
+// Ajustável em tempo de execução por LUNA_GPU_MIN_MACS (em MACs).
+constexpr int64_t kMinGpuMacsDefault = 8 * 1024 * 1024;
+
+// LUNA_GPU_GEMV=1 reativa o offload de GEMV (lote 1). Padrão: desligado.
+bool gemv_offload_ligado() {
+    const char* e = std::getenv("LUNA_GPU_GEMV");
+    if (!e || !*e) return false;
+    std::string v(e);
+    for (char& c : v) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    return v == "1" || v == "on" || v == "sim" || v == "true";
+}
 
 // ---------------------------------------------------------------------------
 // LUNA_GPU
@@ -171,9 +182,91 @@ bool gpu_reference_gemm(float* o, const float* x, const void* wdata,
     return false;
 }
 
-// ---------------------------------------------------------------------------
-// Sonda / modo (com cache)
-// ---------------------------------------------------------------------------
+// Limiar atual de offload em MACs (padrão 8M; LUNA_GPU_MIN_MACS muda
+// em tempo de execução — lido a cada chamada para poder testar no
+// Termux sem rebuildar).
+int64_t gpu_min_macs() {
+    const char* e = std::getenv("LUNA_GPU_MIN_MACS");
+    if (e && *e) {
+        char* fim = nullptr;
+        long long v = std::strtoll(e, &fim, 10);
+        if (fim != e && v > 0) return (int64_t)v;
+    }
+    return kMinGpuMacsDefault;
+}
+
+bool gpu_would_offload(GgmlType type, int n_in, int n_out, int batch) {
+    if (type != GgmlType::F32 && type != GgmlType::Q4_K) return false;
+    if (n_in <= 0 || n_out <= 0 || batch <= 0) return false;
+    // GEMV (lote 1 = decode, um token por vez) fica na CPU: no Mali-G52
+    // o shader perdeu de 8,04 tok/s (CPU) para 1,78 tok/s (GPU) no bench
+    // da 1.6.0. Salvo LUNA_GPU_GEMV=1, para experimentar.
+    if (batch < 2 && !gemv_offload_ligado()) return false;
+    int64_t macs = (int64_t)n_in * n_out * batch;
+    return macs >= gpu_min_macs();
+}
+
+// Referência em CPU com o MESMO tiling do shader (bloco 32 linhas x 8
+// lote, fatia K de 32). Espelha shaders/gemm.comp passo a passo para
+// validar a matemática do tiling sem precisar de GPU.
+bool gpu_reference_gemm_tiled(float* o, const float* x, const void* wdata,
+                              GgmlType type, int n_in, int n_out, int batch) {
+    if (!o || !x || !wdata || n_in <= 0 || n_out <= 0 || batch <= 0) return false;
+    if (type != GgmlType::F32 && type != GgmlType::Q4_K) return false;
+    constexpr int TI = 32, TB = 8, KC = 32;
+    auto peso = [&](int gr, int gk) -> float {
+        if (type == GgmlType::F32) {
+            const float* w = (const float*)wdata;
+            return w[(size_t)gr * n_in + gk];
+        }
+        const size_t bpr = ggml_row_bytes(type, n_in);
+        const uint8_t* base = (const uint8_t*)wdata;
+        int kb = gk >> 8, oo = gk & 255;
+        int g = oo >> 6, half = (oo >> 5) & 1, l = oo & 31;
+        const uint8_t* blk = base + (size_t)gr * bpr + (size_t)kb * 144;
+        uint16_t dh, dmh;
+        std::memcpy(&dh, blk, 2);
+        std::memcpy(&dmh, blk + 2, 2);
+        float d = h2f(dh), dmin = h2f(dmh);
+        uint8_t s = 0, m = 0;
+        gsm_ref(2 * g + half, blk + 4, &s, &m);
+        uint8_t qb = blk[16 + g * 32 + l];
+        uint8_t q = half ? (uint8_t)(qb >> 4) : (uint8_t)(qb & 0xF);
+        return d * (float)s * (float)q - dmin * (float)m;
+    };
+    int ntiles_i = (n_out + TI - 1) / TI;
+    int ntiles_b = (batch + TB - 1) / TB;
+    int nchunks = (n_in + KC - 1) / KC;
+    for (int bt = 0; bt < ntiles_b; ++bt) {
+        for (int it = 0; it < ntiles_i; ++it) {
+            float wsh[TI][KC];
+            float xsh[TB][KC];
+            for (int bi = 0; bi < TB; ++bi) {
+                for (int ii = 0; ii < TI; ++ii) {
+                    float acc = 0.0f;
+                    for (int c = 0; c < nchunks; ++c) {
+                        int k0 = c * KC;
+                        for (int r = 0; r < TI; ++r)
+                            for (int k = 0; k < KC; ++k) {
+                                int gr = it * TI + r, gk = k0 + k;
+                                wsh[r][k] = (gr < n_out && gk < n_in) ? peso(gr, gk) : 0.0f;
+                            }
+                        for (int k = 0; k < KC; ++k) {
+                            int gb = bt * TB + bi, gk = k0 + k;
+                            xsh[bi][k] = (gb < batch && gk < n_in)
+                                             ? x[(size_t)gb * n_in + gk]
+                                             : 0.0f;
+                        }
+                        for (int k = 0; k < KC; ++k) acc += wsh[ii][k] * xsh[bi][k];
+                    }
+                    int gb = bt * TB + bi, gi = it * TI + ii;
+                    if (gb < batch && gi < n_out) o[(size_t)gb * n_out + gi] = acc;
+                }
+            }
+        }
+    }
+    return true;
+}
 bool gpu_built_with_vulkan() {
 #ifdef LUNA_VULKAN
     return true;
@@ -373,7 +466,13 @@ struct VkCtx {
     }
 
     // Cria um buffer mapeável na CPU e devolve o ponteiro mapeado.
-    bool make_buffer(size_t bytes, VkBuffer& buf, VkDeviceMemory& mem, void*& mapped, bool& coh) {
+    // prefer_device_local (pesos): tenta primeiro um tipo de memória
+    // DEVICE_LOCAL (na memória unificada do Mali é a mesma RAM, mas o
+    // tipo device-local é o caminho rápido da GPU; o tipo só
+    // HOST_VISIBLE|HOST_COHERENT da 1.6.0 pode ser lido sem cache pela
+    // GPU). O scratch de entrada/saída continua host-coerente.
+    bool make_buffer(size_t bytes, VkBuffer& buf, VkDeviceMemory& mem, void*& mapped, bool& coh,
+                     bool prefer_device_local = false) {
         buf = VK_NULL_HANDLE;
         mem = VK_NULL_HANDLE;
         mapped = nullptr;
@@ -387,10 +486,27 @@ struct VkCtx {
         VkMemoryRequirements req{};
         vkGetBufferMemoryRequirements(dev, buf, &req);
         uint32_t type = 0;
-        VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        if (find_mem_type(req.memoryTypeBits, want, type)) coh = true;
-        else if (find_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, type)) coh = false;
-        else {
+        static const VkMemoryPropertyFlags kPrefsPeso[] = {
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+        };
+        static const VkMemoryPropertyFlags kPrefsScratch[] = {
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+        };
+        const VkMemoryPropertyFlags* prefs = prefer_device_local ? kPrefsPeso : kPrefsScratch;
+        const size_t nprefs = prefer_device_local ? 4 : 2;
+        bool ok = false;
+        for (size_t i = 0; i < nprefs && !ok; ++i) {
+            if (find_mem_type(req.memoryTypeBits, prefs[i], type)) {
+                coh = (prefs[i] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+                ok = true;
+            }
+        }
+        if (!ok) {
             vkDestroyBuffer(dev, buf, nullptr);
             buf = VK_NULL_HANDLE;
             return fail("dispositivo Vulkan sem memoria mapeavel na CPU");
@@ -474,9 +590,9 @@ struct VkCtx {
         VkApplicationInfo ai{};
         ai.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         ai.pApplicationName = "luna-lite";
-        ai.applicationVersion = VK_MAKE_VERSION(1, 6, 0);
+        ai.applicationVersion = VK_MAKE_VERSION(1, 6, 1);
         ai.pEngineName = "luna-lite";
-        ai.engineVersion = VK_MAKE_VERSION(1, 6, 0);
+        ai.engineVersion = VK_MAKE_VERSION(1, 6, 1);
         ai.apiVersion = VK_API_VERSION_1_0;
         VkInstanceCreateInfo ici{};
         ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -692,7 +808,9 @@ struct VkCtx {
             wmap = it->second.mapped;
             cached = true;
         } else {
-            if (!make_buffer(wbytes, wbuf, wmem, wmap, wcoh)) return false;
+            // Pesos: memória device-local quando o aparelho oferece
+            // (caminho rápido da GPU; na memória unificada é a mesma RAM).
+            if (!make_buffer(wbytes, wbuf, wmem, wmap, wcoh, true)) return false;
             std::memcpy(wmap, wdata, wbytes);
             if (!wcoh) flush(wmem, wbytes);
             if (use_cache) {
@@ -737,8 +855,9 @@ struct VkCtx {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &set, 0, nullptr);
         uint32_t pc[5] = {modo, n_in, n_out, lote, row_bytes};
         vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
-        uint32_t total = lote * n_out;
-        vkCmdDispatch(cmd, (total + 255) / 256, 1, 1);
+        // Shader com tiling (1.6.1): um workgroup por bloco 32 linhas x 8 lote.
+        uint32_t groups = ((n_out + 31) / 32) * ((lote + 7) / 8);
+        vkCmdDispatch(cmd, groups, 1, 1);
         if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
             if (!cached) free_buffer(wbuf, wmem);
             return fail("vkEndCommandBuffer falhou");
@@ -878,9 +997,9 @@ bool gpu_matmul(float* o, const float* x, const TensorInfo& t,
     if (!o || !x || !t.data || n_in <= 0 || n_out <= 0 || batch <= 0) return false;
     if (gpu_mode() == GpuMode::Off) return false;
     if (!gpu_built_with_vulkan()) return false;
-    // Matmul pequeno não paga o despacho: fica na CPU.
-    int64_t macs = (int64_t)n_in * n_out * batch;
-    if (macs < kMinGpuMacs) return false;
+    // Política de offload da 1.6.1 (gpu_would_offload): GEMV e matmul
+    // pequeno ficam na CPU antes mesmo de inicializar a GPU.
+    if (!gpu_would_offload(t.type, n_in, n_out, batch)) return false;
     uint32_t modo;
     size_t row_bytes;
     if (t.type == GgmlType::F32) {
@@ -943,7 +1062,9 @@ std::string gpu_report() {
         o += "disponivel       : nao\n";
         o += "motivo           : " + d.reason + "\n";
     }
-    o += "offload          : matmul F32 e Q4_K (>= 1M MACs; pesos em cache na GPU)\n";
+    o += "offload          : matmul F32 e Q4_K (lote>=2, >= " +
+         std::to_string(gpu_min_macs() / (1024 * 1024)) +
+         "M MACs; GEMV/lote 1 na CPU, salvo LUNA_GPU_GEMV=1; pesos em cache na GPU)\n";
     o += "cache de pesos   : " + std::to_string(gpu_cache_entries()) + " tensor(es), " +
          std::to_string(gpu_cache_bytes() / (1024 * 1024)) + " MB\n";
     o += "fallback         : automatico para CPU quando a GPU nao esta disponivel\n";

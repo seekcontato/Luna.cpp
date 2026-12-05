@@ -62,11 +62,21 @@ bool gpu_maybe_available();
 // matmul pequeno demais, erro de Vulkan...) — o chamador SEMPRE cai
 // para o caminho de CPU quando recebe false. Nunca escreve lixo em o
 // quando devolve false (só escreve quando devolve true).
-// Tipos com offload na 1.6.0: F32 e Q4_K. O resto volta para a CPU.
-// Só tenta quando n_in*n_out*lote >= limiar (matmul pequeno não paga
-// o custo de despachar para a GPU).
+// Tipos com offload na 1.6.1: F32 e Q4_K. O resto volta para a CPU.
+// Política de offload (1.6.1 — ver gpu_would_offload): só GEMM com
+// lote >= 2 e >= 8M MACs (ajustável por LUNA_GPU_MIN_MACS). GEMV
+// (lote 1, o decode) fica na CPU, salvo LUNA_GPU_GEMV=1 — no Mali-G52
+// o shader de GEMV perdeu feio para a CPU com NEON (bench 1.6.0:
+// decode 1,78 tok/s na GPU contra 8,04 tok/s na CPU).
 bool gpu_matmul(float* o, const float* x, const TensorInfo& t,
                 int n_in, int n_out, int batch);
+
+// Decisão pura de offload (sem tocar na GPU): true quando este matmul
+// vale a pena mandar para a GPU. Testável sem dispositivo.
+bool gpu_would_offload(GgmlType type, int n_in, int n_out, int batch);
+
+// Limiar atual de offload em MACs (padrão 8M; LUNA_GPU_MIN_MACS muda).
+int64_t gpu_min_macs();
 
 // Referência em CPU da MESMA matemática do shader (F32 e Q4_K,
 // escrita direto do layout do bloco, sem chamar dequant_q4_K).
@@ -74,6 +84,14 @@ bool gpu_matmul(float* o, const float* x, const TensorInfo& t,
 // GPU vs CPU. Devolve false para tipo sem suporte.
 bool gpu_reference_gemm(float* o, const float* x, const void* wdata,
                         GgmlType type, int n_in, int n_out, int batch);
+
+// Mesma matemática, com o MESMO tiling do shader (bloco 32 linhas x
+// 8 lote, fatia K de 32, acumulação em float na mesma ordem). Serve
+// para validar a matemática do tiling sem precisar de GPU: tem que
+// bater com gpu_reference_gemm (que soma em double) dentro da
+// tolerância de arredondamento float.
+bool gpu_reference_gemm_tiled(float* o, const float* x, const void* wdata,
+                              GgmlType type, int n_in, int n_out, int batch);
 
 // Limpa o cache de pesos da GPU (chamado ao carregar outro modelo).
 void gpu_cache_clear();

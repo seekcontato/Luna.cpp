@@ -1662,6 +1662,97 @@ static void teste_gpu() {
         CHECA(!gpu_reference_gemm(nullptr, x, w, GgmlType::F32, 4, 2, 1));
         CHECA(!gpu_reference_gemm(o, x, w, GgmlType::F32, 0, 2, 1));
     }
+    // Política de offload da 1.6.1 (gpu_would_offload — pura, sem GPU).
+    {
+        unsetenv("LUNA_GPU_MIN_MACS");
+        unsetenv("LUNA_GPU_GEMV");
+        // GEMV (lote 1) fica na CPU por padrão, mesmo gigante.
+        CHECA(!gpu_would_offload(GgmlType::Q4_K, 896, 4864, 1));
+        CHECA(!gpu_would_offload(GgmlType::F32, 1024, 1024, 1));
+        // Matmul pequeno (lote>=2 mas abaixo do limiar) fica na CPU.
+        CHECA(!gpu_would_offload(GgmlType::Q4_K, 896, 896, 2));
+        CHECA(!gpu_would_offload(GgmlType::F32, 37, 53, 3));
+        // GEMM grande com lote>=2 pode ir para a GPU.
+        CHECA(gpu_would_offload(GgmlType::Q4_K, 1024, 1024, 8));
+        CHECA(gpu_would_offload(GgmlType::F32, 896, 4864, 14));
+        // Tipo sem shader na GPU nunca vai.
+        CHECA(!gpu_would_offload(GgmlType::Q8_K, 1024, 1024, 8));
+        CHECA(!gpu_would_offload(GgmlType::Q4_K, 0, 1024, 8));
+        // Limiar ajustável por ambiente.
+        setenv("LUNA_GPU_MIN_MACS", "100000000", 1);
+        CHECA(gpu_min_macs() == 100000000);
+        CHECA(!gpu_would_offload(GgmlType::Q4_K, 1024, 1024, 8));
+        setenv("LUNA_GPU_MIN_MACS", "1000000", 1);
+        CHECA(gpu_would_offload(GgmlType::Q4_K, 1024, 1024, 8));
+        unsetenv("LUNA_GPU_MIN_MACS");
+        CHECA(gpu_min_macs() == 8 * 1024 * 1024);
+        // LUNA_GPU_GEMV=1 reativa o GEMV (só a decisão — sem GPU aqui).
+        // (O limiar de MACs continua valendo: um GEMV de 4,3M MACs segue
+        // na CPU com o padrão de 8M; por isso o teste baixa o limiar.)
+        setenv("LUNA_GPU_MIN_MACS", "1000000", 1);
+        setenv("LUNA_GPU_GEMV", "1", 1);
+        CHECA(gpu_would_offload(GgmlType::Q4_K, 896, 4864, 1));
+        unsetenv("LUNA_GPU_GEMV");
+        unsetenv("LUNA_GPU_MIN_MACS");
+        CHECA(!gpu_would_offload(GgmlType::Q4_K, 896, 4864, 1));
+    }
+    // Referência com tiling == referência direta (F32 e Q4_K, vários
+    // formatos fora do múltiplo do bloco: 37, 300, 896; lotes 1..14).
+    {
+        auto confere = [&](GgmlType ty, int NI, int NO, int B) {
+            size_t wb = (ty == GgmlType::F32) ? (size_t)NO * NI * sizeof(float)
+                                              : (size_t)NO * ggml_row_bytes(ty, NI);
+            std::vector<uint8_t> w(wb, 0);
+            uint32_t s = 777;
+            auto rnd = [&]() {
+                s = s * 1664525u + 1013904223u;
+                return (float)((s >> 8) & 0xFFFF) / 65535.0f - 0.5f;
+            };
+            if (ty == GgmlType::F32) {
+                float* wf = (float*)w.data();
+                for (size_t i = 0; i < (size_t)NO * NI; ++i) wf[i] = rnd();
+            } else {
+                size_t bpr = ggml_row_bytes(ty, NI);
+                for (int i = 0; i < NO; ++i) {
+                    uint8_t* row = w.data() + (size_t)i * bpr;
+                    for (int k = 0; k < (NI + 255) / 256; ++k) {
+                        uint8_t* blk = row + (size_t)k * 144;
+                        blk[0] = 0x00; blk[1] = 0x3C;  // d = 1.0
+                        blk[2] = 0x00; blk[3] = 0x00;  // dmin = 0.0
+                        for (int j = 0; j < 12; ++j) blk[4 + j] = (uint8_t)(1 + ((i + j) % 7));
+                        for (int j = 0; j < 128; ++j)
+                            blk[16 + j] = (uint8_t)(((i + j) & 0xF) | (((i * 3 + j) & 0xF) << 4));
+                    }
+                }
+            }
+            std::vector<float> x((size_t)B * NI), ref((size_t)B * NO), til((size_t)B * NO);
+            for (auto& v : x) v = rnd();
+            CHECA(gpu_reference_gemm(ref.data(), x.data(), w.data(), ty, NI, NO, B));
+            CHECA(gpu_reference_gemm_tiled(til.data(), x.data(), w.data(), ty, NI, NO, B));
+            double maxd = 0, maxa = 0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                maxd = std::max(maxd, (double)std::fabs((double)ref[i] - (double)til[i]));
+                maxa = std::max(maxa, (double)std::fabs((double)ref[i]));
+            }
+            CHECA(maxd < 1e-3 * (1.0 + maxa));
+        };
+        confere(GgmlType::F32, 37, 53, 3);
+        confere(GgmlType::F32, 256, 17, 8);
+        confere(GgmlType::F32, 300, 33, 9);
+        confere(GgmlType::F32, 896, 96, 14);
+        confere(GgmlType::Q4_K, 256, 17, 2);
+        confere(GgmlType::Q4_K, 300, 33, 3);
+        confere(GgmlType::Q4_K, 512, 53, 8);
+        confere(GgmlType::Q4_K, 896, 96, 14);
+        confere(GgmlType::Q4_K, 37, 17, 1);
+        // Argumentos inválidos e tipo sem suporte na referência tiled.
+        {
+            float xx[4] = {1, 2, 3, 4}, ww[8] = {0}, oo[2] = {0};
+            CHECA(!gpu_reference_gemm_tiled(oo, xx, ww, GgmlType::Q8_K, 4, 2, 1));
+            CHECA(!gpu_reference_gemm_tiled(nullptr, xx, ww, GgmlType::F32, 4, 2, 1));
+            CHECA(!gpu_reference_gemm_tiled(oo, xx, ww, GgmlType::F32, 0, 2, 1));
+        }
+    }
     // Cache: limpar não derruba nada e zera as estatísticas.
     gpu_cache_clear();
     CHECA(gpu_cache_entries() == 0);
