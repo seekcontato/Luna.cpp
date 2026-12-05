@@ -32,9 +32,11 @@ bool resolve_model_path(const std::string& query,
 
 // ---- busca de modelos (scan) ----
 // Pastas onde o luna procura .gguf por padrão, na ordem:
-//   $LUNA_MODELS_DIR (se definida), ./models, pasta atual, ~/models,
-//   ~/.luna/models, ~/Download, ~/storage/downloads (Termux),
-//   /sdcard/Download e /storage/emulated/0/Download (Android).
+//   $LUNA_MODELS_DIR (se definida), ./models, ./Modelos, pasta atual,
+//   ~/models, ~/Modelos, ~/.luna/models, ~/Download,
+//   ~/storage/downloads (Termux), ~/storage/shared/Modelos (Termux),
+//   /sdcard/Download, /storage/emulated/0/Download e
+//   /storage/emulated/0/Modelos (pasta "Modelos" do Android).
 // Pastas que não existem são ignoradas na busca (mas aparecem na
 // mensagem de "onde colocar os modelos" do CLI).
 std::vector<std::string> default_model_dirs();

@@ -9,6 +9,7 @@
 // o que falhou e sai com código 1. Nada aqui depende de um .gguf real:
 // o teste de GGUF corrompido escreve arquivos temporários em /tmp.
 #include "luna/gguf.h"
+#include "luna/mmproj.h"
 #include "luna/backend.h"
 #include "luna/models.h"
 #include "luna/quant.h"
@@ -17,6 +18,7 @@
 #include "luna/brain.h"
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -563,11 +565,34 @@ static void teste_scan_selecao() {
     CHECA(scan_models({base + "/nao-existe"}, 3).empty());
     CHECA(scan_models({}, 3).empty());
 
-    // Pastas padrão: incluem ./models e a pasta atual.
+    // Pasta "Modelos" (Android, /storage/emulated/0/Modelos): o scan
+    // a encontra como qualquer outra pasta de modelos.
+    fs::create_directories(base + "/Modelos");
+    escreve_gguf_minimo(base + "/Modelos/delta-qwen.gguf", "qwen2");
+    auto em_modelos = scan_models({base + "/Modelos"}, 3);
+    CHECA(em_modelos.size() == 1);
+    CHECA(em_modelos[0].filename == "delta-qwen.gguf");
+    CHECA(em_modelos[0].arch == "qwen2" && em_modelos[0].load_ok);
+
+    // Pastas padrão: incluem ./models e a pasta atual, e as variantes
+    // da pasta "Modelos" do Android.
     auto padrao = default_model_dirs();
     bool tem_models = false, tem_atual = false;
-    for (auto& d : padrao) { if (d == "models") tem_models = true; if (d == ".") tem_atual = true; }
+    bool tem_modelos_rel = false, tem_modelos_abs = false;
+    bool tem_modelos_home = false, tem_modelos_shared = false;
+    const char* home_env = std::getenv("HOME");
+    std::string home = home_env ? home_env : "";
+    for (auto& d : padrao) {
+        if (d == "models") tem_models = true;
+        if (d == ".") tem_atual = true;
+        if (d == "Modelos") tem_modelos_rel = true;
+        if (d == "/storage/emulated/0/Modelos") tem_modelos_abs = true;
+        if (!home.empty() && d == home + "/Modelos") tem_modelos_home = true;
+        if (!home.empty() && d == home + "/storage/shared/Modelos") tem_modelos_shared = true;
+    }
     CHECA(tem_models && tem_atual);
+    CHECA(tem_modelos_rel && tem_modelos_abs);
+    if (!home.empty()) CHECA(tem_modelos_home && tem_modelos_shared);
     // scan_models_default não pode derrubar nada (mesmo sem modelos).
     (void)scan_models_default();
 
@@ -611,6 +636,211 @@ static void teste_scan_selecao() {
     fs::remove_all(base, ec);
 }
 
+// ---- mmproj (base 1.4.2): validador + compatibilidade + imagem ----
+// Escreve um mmproj GGUF mínimo (torre ViT 2 camadas, hidden 64,
+// patch 4, imagem 16, projetor LFM2), com pesos F32 zerados.
+// `ruim` = tipo de projetor desconhecido + camada 1 do encoder faltando.
+static void escreve_mmproj_minimo(const std::string& caminho, const std::string& projetor, bool ruim) {
+    std::ofstream f(caminho, std::ios::binary);
+    auto u32 = [&](uint32_t v) { f.write((const char*)&v, 4); };
+    auto u64 = [&](uint64_t v) { f.write((const char*)&v, 8); };
+    auto f32 = [&](float v) { f.write((const char*)&v, 4); };
+    auto str = [&](const std::string& s) { u64(s.size()); f.write(s.data(), (std::streamsize)s.size()); };
+    auto meta_str = [&](const std::string& k, const std::string& v) { str(k); u32(8); str(v); };
+    auto meta_u32 = [&](const std::string& k, uint32_t v) { str(k); u32(4); u32(v); };
+    auto meta_f32 = [&](const std::string& k, float v) { str(k); u32(6); f32(v); };
+    auto meta_bool = [&](const std::string& k, bool v) { str(k); u32(7); uint8_t b = v ? 1 : 0; f.write((const char*)&b, 1); };
+    auto meta_arr_f32 = [&](const std::string& k, std::vector<float> vs) {
+        str(k); u32(9); u32(6); u64(vs.size());
+        for (float v : vs) f32(v);
+    };
+
+    struct MT { std::string nome; std::vector<uint64_t> dims; };
+    std::vector<MT> tens;
+    tens.push_back({"v.patch_embd.weight", {64, 3, 4, 4}});
+    tens.push_back({"v.patch_embd.bias", {64}});
+    tens.push_back({"v.position_embd.weight", {16, 64}});
+    int camadas = ruim ? 1 : 2;
+    for (int i = 0; i < camadas; ++i) {
+        std::string p = "v.blk." + std::to_string(i) + ".";
+        tens.push_back({p + "attn_q.weight", {64, 64}});
+        tens.push_back({p + "attn_k.weight", {64, 64}});
+        tens.push_back({p + "attn_v.weight", {64, 64}});
+        tens.push_back({p + "attn_out.weight", {64, 64}});
+        tens.push_back({p + "ln1.weight", {64}});
+        tens.push_back({p + "ln2.weight", {64}});
+        tens.push_back({p + "ffn_up.weight", {128, 64}});
+        tens.push_back({p + "ffn_down.weight", {64, 128}});
+    }
+    tens.push_back({"v.post_ln.weight", {64}});
+    tens.push_back({"mm.input_norm.weight", {256}});
+    tens.push_back({"mm.1.weight", {128, 256}});
+    tens.push_back({"mm.1.bias", {128}});
+    tens.push_back({"mm.2.weight", {64, 128}});
+    tens.push_back({"mm.2.bias", {64}});
+
+    // Metadados (17 chaves).
+    std::vector<std::pair<std::string, std::string>> dummy;  // (só para contar)
+    (void)dummy;
+    f.write("GGUF", 4);
+    u32(3);
+    u64(tens.size());
+    u64(17);
+    meta_str("general.architecture", "clip");
+    meta_str("general.name", "mmproj-teste");
+    meta_str("clip.projector_type", ruim ? "tipo-xyz" : projetor);
+    meta_bool("clip.has_vision_encoder", true);
+    meta_bool("clip.has_text_encoder", false);
+    meta_bool("clip.use_gelu", true);
+    meta_u32("clip.vision.block_count", 2);
+    meta_u32("clip.vision.embedding_length", 64);
+    meta_u32("clip.vision.feed_forward_length", 128);
+    meta_u32("clip.vision.attention.head_count", 2);
+    meta_u32("clip.vision.patch_size", 4);
+    meta_u32("clip.vision.image_size", 16);
+    meta_u32("clip.vision.projection_dim", 64);
+    meta_u32("clip.vision.projector.scale_factor", 2);
+    meta_f32("clip.vision.attention.layer_norm_epsilon", 1e-5f);
+    meta_arr_f32("clip.vision.image_mean", {0.5f, 0.5f, 0.5f});
+    meta_arr_f32("clip.vision.image_std", {0.5f, 0.5f, 0.5f});
+
+    // Infos dos tensores, com offsets alinhados em 32.
+    std::vector<uint64_t> offs;
+    uint64_t off = 0;
+    std::vector<uint64_t> tamanhos;
+    for (auto& t : tens) {
+        uint64_t n = 1;
+        for (auto d : t.dims) n *= d;
+        tamanhos.push_back(4 * n);
+        if (off % 32) off += 32 - (off % 32);
+        offs.push_back(off);
+        off += 4 * n;
+    }
+    for (size_t i = 0; i < tens.size(); ++i) {
+        str(tens[i].nome);
+        u32((uint32_t)tens[i].dims.size());
+        for (auto d : tens[i].dims) u64(d);
+        u32(0);  // F32
+        u64(offs[i]);
+    }
+    // Alinha a seção de dados em 32 e escreve os pesos zerados.
+    std::streampos pos = f.tellp();
+    size_t corpo = (size_t)pos;
+    if (corpo % 32) {
+        std::vector<char> pad(32 - (corpo % 32), 0);
+        f.write(pad.data(), (std::streamsize)pad.size());
+        corpo += pad.size();
+    }
+    for (size_t i = 0; i < tens.size(); ++i) {
+        size_t alvo = corpo + (size_t)offs[i];
+        size_t agora = (size_t)f.tellp();
+        if (alvo > agora) {
+            std::vector<char> pad(alvo - agora, 0);
+            f.write(pad.data(), (std::streamsize)pad.size());
+        }
+        std::vector<char> zeros(tamanhos[i], 0);
+        f.write(zeros.data(), (std::streamsize)zeros.size());
+    }
+}
+
+static void teste_mmproj() {
+    const std::string base = "/tmp/luna_testes_mmproj";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base);
+
+    // mmproj válido (lfm2): o validador aceita.
+    escreve_mmproj_minimo(base + "/bom.gguf", "lfm2", false);
+    GgufFile g;
+    CHECA(g.load(base + "/bom.gguf"));
+    CHECA(is_mmproj_file(g));
+    MmprojInfo info;
+    std::string err;
+    CHECA(load_mmproj(g, base + "/bom.gguf", info, err));
+    CHECA(info.valid);
+    CHECA(info.problems.empty());
+    CHECA(info.projector_type == "lfm2");
+    CHECA(info.llm_family == "lfm2");
+    CHECA(info.encoder.find("SigLIP") != std::string::npos);
+    CHECA(info.has_vision_encoder && !info.has_text_encoder);
+    CHECA(info.vision.block_count == 2 && info.vision.embedding_length == 64);
+    CHECA(info.vision.patch_size == 4 && info.vision.image_size == 16);
+    CHECA(info.vision.projection_dim == 64 && info.vision.scale_factor == 2);
+    CHECA(info.vision.image_mean.size() == 3 && info.vision.image_std.size() == 3);
+    // Tokens: imagem 16x16, patch 4 -> 16 patches, unshuffle x2 -> 4.
+    CHECA(info.image_tokens_default() == 4);
+    CHECA(info.image_tokens(32, 16) == 8);
+    CHECA(info.image_tokens(3, 3) == -1);  // menor que um patch
+    CHECA(info.file_bytes > 0);
+
+    // Compatibilidade do par: lfm2 + hidden 64 ok; hidden errado e
+    // família errada são recusados com o motivo em pt-BR.
+    CHECA(mmproj_compat(info, "lfm2", 64).empty());
+    CHECA(mmproj_compat(info, "lfm2.5", 64).empty());
+    std::string c1 = mmproj_compat(info, "lfm2", 1024);
+    CHECA(!c1.empty() && c1.find("nao bate") != std::string::npos);
+    std::string c2 = mmproj_compat(info, "qwen2", 64);
+    CHECA(!c2.empty() && c2.find("incompativel") != std::string::npos);
+    // Sem hidden para conferir: só a família é checada.
+    CHECA(mmproj_compat(info, "lfm2", 0).empty());
+
+    // Outro tipo conhecido: qwen2vl_merger espera qwen2.
+    escreve_mmproj_minimo(base + "/qwen.gguf", "qwen2vl_merger", false);
+    MmprojInfo iq;
+    CHECA(load_mmproj(base + "/qwen.gguf", iq, err));
+    CHECA(iq.valid && iq.llm_family == "qwen2");
+    CHECA(mmproj_compat(iq, "qwen2", 64).empty());
+    CHECA(!mmproj_compat(iq, "lfm2", 64).empty());
+
+    // mmproj inválido: tipo desconhecido + camada faltando -> recusado.
+    escreve_mmproj_minimo(base + "/ruim.gguf", "lfm2", true);
+    MmprojInfo ir;
+    CHECA(load_mmproj(base + "/ruim.gguf", ir, err));
+    CHECA(!ir.valid);
+    CHECA(!ir.problems.empty());
+    bool achou = false;
+    for (auto& p : ir.problems) if (p.find("desconhecido") != std::string::npos || p.find("incompleta") != std::string::npos) achou = true;
+    CHECA(achou);
+    CHECA(!mmproj_compat(ir, "lfm2", 64).empty());
+
+    // Arquivo que não é mmproj: arch gpt2 -> load_mmproj devolve false.
+    escreve_gguf_minimo(base + "/nao-mmproj.gguf", "gpt2");
+    MmprojInfo in;
+    CHECA(!load_mmproj(base + "/nao-mmproj.gguf", in, err));
+    CHECA(!err.empty());
+    // Arquivo inexistente.
+    MmprojInfo ix;
+    CHECA(!load_mmproj(base + "/nao-existe.gguf", ix, err));
+
+    // Cabeçalho de imagem: PPM e PNG (só dimensões, sem pixels).
+    {
+        std::ofstream f(base + "/foto.ppm", std::ios::binary);
+        f << "P6\n4 3\n255\n";
+        std::vector<char> px(4 * 3 * 3, 0);
+        f.write(px.data(), (std::streamsize)px.size());
+    }
+    int w = 0, h = 0;
+    std::string fmt;
+    CHECA(read_image_size(base + "/foto.ppm", w, h, fmt, err));
+    CHECA(w == 4 && h == 3 && fmt == "PPM");
+    {
+        std::ofstream f(base + "/foto.png", std::ios::binary);
+        unsigned char png[29] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A,
+                                 0, 0, 0, 13, 'I', 'H', 'D', 'R',
+                                 0, 0, 0, 10,  // largura 10
+                                 0, 0, 0, 20,  // altura 20
+                                 8, 2, 0, 0, 0};
+        f.write((const char*)png, 29);
+    }
+    CHECA(read_image_size(base + "/foto.png", w, h, fmt, err));
+    CHECA(w == 10 && h == 20 && fmt == "PNG");
+    CHECA(!read_image_size(base + "/nao-existe.png", w, h, fmt, err));
+    { std::ofstream f(base + "/lixo.bin", std::ios::binary); f << "nada aqui"; }
+    CHECA(!read_image_size(base + "/lixo.bin", w, h, fmt, err));
+
+    fs::remove_all(base, ec);
+}
+
 static void teste_gguf_corrompido() {
     // Arquivo truncado / lixo: load() devolve false, não derruba nada.
     {
@@ -650,6 +880,7 @@ int main() {
     teste_brain();
     teste_familias();
     teste_scan_selecao();
+    teste_mmproj();
     teste_gguf_corrompido();
     if (falhas) {
         std::printf("\n%d teste(s) FALHARAM\n", falhas);

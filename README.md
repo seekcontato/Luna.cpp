@@ -1,8 +1,13 @@
 # luna-lite
 
-> Versão 1.4.0 — execução automática por seleção de modelo e busca
-> de modelos (`luna scan` / `luna procurar`, `luna auto`, `run`/`chat`
-> sem modelo) (2026-12-05). Ver [MELHORIAS.md](MELHORIAS.md) §9.
+> Versão 1.4.2 — base do projetor de visão (mmproj): validador,
+> `luna mmproj` e pipeline do `luna describe` — a visão em si ainda
+> NÃO funciona (2026-12-05). Ver [MELHORIAS.md](MELHORIAS.md) §11.
+> A 1.4.1 continua documentada lá (§10): pasta "Modelos" do Android
+> na busca padrão do scan (2026-12-05).
+> A 1.4.0 continua documentada lá (§9): execução automática por seleção
+> de modelo e busca de modelos (`luna scan` / `luna procurar`, `luna auto`, `run`/`chat`
+> sem modelo) (2026-12-05).
 > A 1.3.0 continua documentada lá (§8): todas as quantizações.
 > A 1.2.0 continua documentada lá (§7): `luna families`, sub-versões
 > 1.x/2.x/3.x por família, e famílias reconhecidas mas sem backend
@@ -130,9 +135,11 @@ vez de escolher errado por você).
 ### Procurar modelos (`scan`) e escolher pelo número (`auto`)
 
 O `scan` procura **somente arquivos `.gguf`**, nas pastas de modelo
-(`./models/`, pasta atual, `~/models`, `~/.luna/models`, `~/Download`,
-`~/storage/downloads`, `/sdcard/Download`,
-`/storage/emulated/0/Download` e `$LUNA_MODELS_DIR`, se definida),
+(`./models/`, `./Modelos`, pasta atual, `~/models`, `~/Modelos`,
+`~/.luna/models`, `~/Download`, `~/storage/downloads`,
+`~/storage/shared/Modelos`, `/sdcard/Download`,
+`/storage/emulated/0/Download`, `/storage/emulated/0/Modelos` — a pasta
+"Modelos" do Android — e `$LUNA_MODELS_DIR`, se definida),
 até 3 níveis pra dentro, lendo só o cabeçalho do GGUF (nome, tamanho,
 arquitetura, suporte). Ele **não** lê outros tipos de arquivo, **não**
 varre o sistema de arquivos inteiro e **não** acessa diretórios do
@@ -180,7 +187,10 @@ cmake --build build -j$(nproc)
 Os modelos podem ficar em qualquer uma destas pastas (o `scan` acha
 em todas): `models/` dentro da pasta do luna, `~/models`,
 `~/.luna/models`, `~/Download`, `~/storage/downloads` (o Downloads do
-Android, visível no Termux depois de `termux-setup-storage`) ou numa
+Android, visível no Termux depois de `termux-setup-storage`), a pasta
+**"Modelos" do Android** (`/storage/emulated/0/Modelos`, visível no
+Termux como `~/storage/shared/Modelos`, também depois de
+`termux-setup-storage`) ou numa
 pasta sua, apontada por `LUNA_MODELS_DIR` (ex:
 `export LUNA_MODELS_DIR=~/meus-modelos`).```
 
@@ -190,7 +200,43 @@ O jeito mais simples — um comando só, uma pergunta, uma resposta:
 ./build/luna run qwen2.5 "explica o que é recursão em uma frase"
 ```
 
-Isso mostra, em `stderr`, **uma linha por token conforme ele é gerado**
+## Visão (mmproj) — base na 1.4.2, a visão em si ainda NÃO funciona
+
+Um modelo VL (ex: LFM2.5-VL-1.6B) precisa de **dois** arquivos: o
+modelo de linguagem e o projetor de visão (`mmproj-*.gguf`, arch
+`clip`), que guarda o encoder de visão + o projetor que mapeia a
+imagem para o espaço do LLM. Sem o mmproj certo, o modelo VL roda
+só texto no luna — foi o que aconteceu com o LFM2.5-VL-1.6B no
+Termux ("Olá! Como posso ajudar?").
+
+O que o luna 1.4.2 **faz**: valida o mmproj e o par modelo+mmproj,
+com diagnóstico em português. O que ele **não faz**: rodar o encoder
+de visão nem decodificar a foto — então **não descreve imagem
+nenhuma ainda**. Detalhes e o que falta: MELHORIAS.md §11.
+
+```bash
+# Validar um mmproj (e o par com um LLM, se passar --modelo):
+./build/luna mmproj /storage/emulated/0/Modelos/mmproj-LFM2.5-VL-1.6b-Q8_0.gguf
+./build/luna mmproj /storage/emulated/0/Modelos/mmproj-LFM2.5-VL-1.6b-Q8_0.gguf \
+  --modelo /storage/emulated/0/Modelos/LFM2.5-VL-1.6B-Q4_K_M.gguf
+
+# Pipeline de visão (valida tudo e PARA no encoder, com o motivo):
+./build/luna describe -m LFM2.5-VL-1.6B \
+  --mmproj /storage/emulated/0/Modelos/mmproj-LFM2.5-VL-1.6b-Q8_0.gguf \
+  --image foto.png "descreva a imagem em português"
+```
+
+No `scan`, um mmproj aparece como `mmproj (projetor de visao)` —
+não é modelo de linguagem, então o `run`/`chat` não o escolhe.
+Pares do Sergio (ver §11): LFM2.5-VL-1.6B/450M + mmproj LFM2.5
+são o par certo no papel; LFM3-VL-2B + mmproj LFM3 também; o
+mmproj do Qwen3.5 não roda (sem backend qwen35) e o Gemma-3n
+também não (sem backend Gemma). Atenção à RAM: modelo + mmproj
+juntos passam de 1 GB nos VL maiores — no celular, prefira o
+LFM2.5-VL-450M (218 MB + mmproj 98 MB).
+
+
+O `run` mostra, em `stderr`, **uma linha por token conforme ele é gerado**
 (não um resumo médio no final, e não redesenhando a mesma linha por cima
 — cada token vira uma linha nova, então nunca embaralha com o texto que
 tá saindo em `stdout`):
@@ -578,6 +624,11 @@ src/
   sampler.cpp       top-k/top-p/temperatura/repeat-penalty
   pool.cpp          thread pool simples
   sysinfo.cpp       RAM disponível (Linux/Android/macOS/Windows)
+  mmproj.cpp        validador de projetor de visão (.gguf arch "clip"):
+                      metadados clip.*, tipo do projetor, tensores da
+                      torre ViT + projetor, compatibilidade modelo+mmproj,
+                      cabeçalho de imagem (PNG/JPEG/BMP/PPM) — o encoder
+                      de visão NÃO roda (ver MELHORIAS.md §11)
   models.cpp        descoberta de .gguf + resolução de nome parcial,
                       scan de modelos (só .gguf, pastas de modelo, até
                       3 níveis) + seleção por número/nome parcial
@@ -585,10 +636,11 @@ src/
   brain.cpp         cérebro (memória em disco + busca BM25) e sessões
   httpserver.cpp     servidor HTTP embutido (sockets puros) + página de chat
   factory.cpp       registro de arquiteturas, roteamento por família
-  main.cpp          CLI: run, chat, auto, scan/procurar, serve, about, brain, sessions, models, inspect, dump, tokenize, validate
+  main.cpp          CLI: run, chat, auto, scan/procurar, serve, about, brain, sessions, models, inspect, dump, tokenize, validate, mmproj, describe
   backends/<nome>/  um backend por arquitetura (forward pass escalar)
 tools/
   gerar_gguf_teste.py              GGUF GPT-2 mínimo do MiniGPT (pesos aleatórios, sem torch)
+  gerar_mmproj_teste.py            mmproj GGUF sintético pequeno (pesos zerados, só p/ validar)
   exportar_minigpt_para_gguf.py   exporta o .pt treinado para GGUF, com validação do tokenizer
 tests/
   teste_unidade.cpp   testes unitários (ver "Testes" acima)

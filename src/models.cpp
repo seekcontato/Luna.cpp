@@ -124,16 +124,20 @@ std::vector<std::string> default_model_dirs() {
         }
     }
     add_unique(dirs, "models");
+    add_unique(dirs, "Modelos");  // pasta "Modelos" do Android (ex: /storage/emulated/0/Modelos)
     add_unique(dirs, ".");
     std::string home = home_dir();
     if (!home.empty()) {
         add_unique(dirs, home + "/models");
+        add_unique(dirs, home + "/Modelos");
         add_unique(dirs, home + "/.luna/models");
         add_unique(dirs, home + "/Download");
         add_unique(dirs, home + "/storage/downloads");  // Termux: storage compartilhado
+        add_unique(dirs, home + "/storage/shared/Modelos");  // Termux: /storage/emulated/0/Modelos
     }
     add_unique(dirs, "/sdcard/Download");
     add_unique(dirs, "/storage/emulated/0/Download");
+    add_unique(dirs, "/storage/emulated/0/Modelos");  // pasta "Modelos" do Android
     return dirs;
 }
 

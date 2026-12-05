@@ -1,4 +1,5 @@
 #include "luna/gguf.h"
+#include "luna/mmproj.h"
 #include "luna/quant.h"
 #include "luna/backend.h"
 #include "luna/engine.h"
@@ -48,11 +49,16 @@ static void usage(const char* p) {
         "  %s dump    <modelo> [filtro]\n"
         "  %s tokenize <modelo> \"texto\"\n"
         "  %s validate <modelo>           (diagnostico: GGUF, backend, tokenizer em portugues)\n"
+        "  %s mmproj <arquivo> [--modelo <llm>]  (valida um projetor de visao .gguf)\n"
+        "  %s describe -m <modelo-vl> --mmproj <arquivo> --image <foto> \"pergunta\"\n"
+        "             (pipeline de visao: valida o par e a foto; o encoder de visao\n"
+        "              ainda NAO roda neste build — ver MELHORIAS.md §11)\n"
         "  %s families                    (quais familias de modelos locais sao suportadas)\n"
         "\n"
         "O scan procura SOMENTE arquivos .gguf, nas pastas de modelo:\n"
-        "  ./models/, pasta atual, ~/models, ~/.luna/models, ~/Download,\n"
-        "  ~/storage/downloads, /sdcard/Download, /storage/emulated/0/Download\n"
+        "  ./models/, ./Modelos, pasta atual, ~/models, ~/Modelos, ~/.luna/models, ~/Download,\n"
+        "  ~/storage/downloads, ~/storage/shared/Modelos, /sdcard/Download,\n"
+        "  /storage/emulated/0/Download, /storage/emulated/0/Modelos\n"
         "  e $LUNA_MODELS_DIR (se definida) — ate 3 niveis de pasta pra dentro.\n"
         "Ele le so o cabecalho do GGUF (nome, tamanho, arquitetura, suporte);\n"
         "nao le outros tipos de arquivo nem varre o sistema inteiro.\n"
@@ -70,7 +76,7 @@ static void usage(const char* p) {
         "      LUNA_BATCH=N tokens por lote no prefill (padrao 32; 1 = modo antigo).\n"
         "      LUNA_KV_F16=0 guarda o KV cache em f32 em vez de f16.\n"
         "      LUNA_SYS_PROMPT=full | \"texto\" troca o prompt de sistema.\n",
-        p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p);
+        p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p);
 }
 
 static bool resolve_or_report(const std::string& query, std::string& out_path) {
@@ -115,6 +121,8 @@ static bool stdin_read_line(std::string& out) {
 
 static std::string model_status(const ModelEntry& m) {
     if (!m.load_ok) return "invalido (nao e GGUF valido)";
+    if (m.arch == "clip")
+        return "mmproj (projetor de visao — use 'luna mmproj <arquivo>')";
     if (is_arch_supported(m.arch)) return "sim";
     if (arch_support(m.arch) == ArchSupport::RecognizedNoBackend)
         return "nao (fam. " + arch_family(m.arch) + ", sem backend)";
@@ -855,6 +863,144 @@ static int cmd_verify(int argc, char** argv) {
     return ok ? 0 : 2;
 }
 
+// ---------- mmproj / describe: base do projetor de visão (1.4.2) ----------
+// resolve_or_report só procura em ./models/ e na pasta atual; um mmproj
+// mora em geral na pasta "Modelos" do Android, então aqui a busca usa
+// todas as pastas de modelo (default_model_dirs).
+static bool resolve_any(const std::string& query, std::string& out_path) {
+    std::error_code ec;
+    if (std::filesystem::exists(query, ec) && std::filesystem::is_regular_file(query, ec)) {
+        out_path = query;
+        return true;
+    }
+    std::vector<ModelEntry> cands;
+    if (resolve_model_path(query, default_model_dirs(), out_path, cands)) return true;
+    if (cands.empty())
+        std::fprintf(stderr, "nao achei '%s' em nenhuma pasta de modelo.\n", query.c_str());
+    else {
+        std::fprintf(stderr, "'%s' bate com %zu arquivos — seja mais especifico:\n", query.c_str(), cands.size());
+        for (auto& c : cands) std::fprintf(stderr, "  - %s\n", c.path.c_str());
+    }
+    std::fprintf(stderr, "dica: passe o caminho completo do .gguf.\n");
+    return false;
+}
+
+static int cmd_mmproj(int argc, char** argv) {
+    if (argc < 3) { usage(argv[0]); return 1; }
+    std::string path, modelo;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--modelo" && i + 1 < argc) modelo = argv[++i];
+        else if (a.rfind("--modelo=", 0) == 0) modelo = a.substr(10);
+        else if (a == "--help" || a == "-h") { usage(argv[0]); return 0; }
+        else if (path.empty()) path = a;
+    }
+    if (path.empty()) { usage(argv[0]); return 1; }
+    std::string real;
+    if (!resolve_any(path, real)) return 1;
+
+    MmprojInfo info;
+    std::string err;
+    if (!load_mmproj(real, info, err)) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return 1;
+    }
+    std::printf("%s", mmproj_report(info).c_str());
+    if (!modelo.empty()) {
+        std::string mpath;
+        if (!resolve_any(modelo, mpath)) return 1;
+        GgufFile g;
+        if (!g.load(mpath)) { std::fprintf(stderr, "nao consegui carregar o LLM '%s'\n", mpath.c_str()); return 1; }
+        int hidden = 0;
+        if (const TensorInfo* te = g.tensor("token_embd.weight")) hidden = (int)te->dims[0];
+        std::string comp = mmproj_compat(info, g.arch(), hidden);
+        std::printf("par com '%s' (%s, hidden %d): %s\n",
+                    mpath.c_str(), g.arch().c_str(), hidden,
+                    comp.empty() ? "COMPATIVEL (no papel — a visao ainda nao roda, ver §11)" : comp.c_str());
+        return (info.valid && comp.empty()) ? 0 : 2;
+    }
+    return info.valid ? 0 : 2;
+}
+
+// Pipeline de visão: valida o modelo VL (texto), o mmproj, o par e a
+// foto — e PARA aí, com erro claro, porque o encoder de visão ainda
+// não está implementado (ver MELHORIAS.md §11). Não finge que viu
+// a imagem: sem encoder, não há embeddings de imagem para injetar.
+static int cmd_describe(int argc, char** argv) {
+    std::string modelo, mmproj, imagem, pergunta;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        auto val = [&](const char* nome) -> std::string {
+            if (a == nome && i + 1 < argc) return argv[++i];
+            if (a.rfind(std::string(nome) + "=", 0) == 0) return a.substr(std::strlen(nome) + 1);
+            return "";
+        };
+        if (a == "-m" || a == "--modelo") { if (i + 1 < argc) modelo = argv[++i]; continue; }
+        std::string v;
+        if (!(v = val("--mmproj")).empty()) { mmproj = v; continue; }
+        if (!(v = val("--image")).empty()) { imagem = v; continue; }
+        if (a == "--help" || a == "-h") { usage(argv[0]); return 0; }
+        if (pergunta.empty() && a[0] != '-') pergunta = a;
+    }
+    if (modelo.empty() || mmproj.empty() || imagem.empty()) {
+        std::fprintf(stderr, "uso: luna describe -m <modelo-vl> --mmproj <arquivo> --image <foto> \"pergunta\"\n");
+        return 1;
+    }
+    if (pergunta.empty()) pergunta = "descreva a imagem em portugues";
+
+    // 1) LLM (só texto, como hoje).
+    std::string mpath;
+    if (!resolve_any(modelo, mpath)) return 1;
+    ChatState S;
+    Opts o;
+    attach_brain(S, o);
+    S.brain = nullptr;  // describe não grava lembranças
+    if (!load_model_smart(S, mpath, false)) return 1;
+    int hidden = 0;
+    if (const TensorInfo* te = S.gguf.tensor("token_embd.weight")) hidden = (int)te->dims[0];
+
+    // 2) mmproj + par.
+    std::string ppath;
+    if (!resolve_any(mmproj, ppath)) return 1;
+    MmprojInfo info;
+    std::string err;
+    if (!load_mmproj(ppath, info, err)) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return 1;
+    }
+    std::printf("%s", mmproj_report(info).c_str());
+    if (!info.valid) return 2;
+    std::string comp = mmproj_compat(info, S.gguf.arch(), hidden);
+    if (!comp.empty()) {
+        std::fprintf(stderr, "par modelo+mmproj: %s\n", comp.c_str());
+        return 2;
+    }
+
+    // 3) Foto: só o cabeçalho (dimensões). Pixels não são decodificados.
+    int w = 0, h = 0;
+    std::string fmt;
+    if (!read_image_size(imagem, w, h, fmt, err)) {
+        std::fprintf(stderr, "imagem: %s\n", err.c_str());
+        return 1;
+    }
+    int toks = info.image_tokens(w, h);
+    std::printf("imagem: %s (%s), %dx%d -> ~%d tokens de imagem (estimado)\n",
+                imagem.c_str(), fmt.c_str(), w, h, toks);
+    std::printf("pergunta: %s\n", pergunta.c_str());
+    std::printf("janela do LLM: %d tokens (imagem usaria ~%d)\n",
+                S.backend->max_seq_len(), toks > 0 ? toks : 0);
+
+    // 4) Fronteira do pipeline: o encoder ainda não existe.
+    std::fprintf(stderr,
+        "[visao] PARADO AQUI: o encoder de visao ainda nao esta implementado neste build (1.4.2).\n"
+        "O mmproj e o par modelo+mmproj sao validos, e a foto foi lida (%dx%d, ~%d tokens),\n"
+        "mas nao ha como transformar os pixels em embeddings de imagem sem o encoder ViT\n"
+        "(SigLIP2 NaFlex no LFM2-VL) nem decodificador de PNG/JPEG, e o backend nao tem\n"
+        "injecao de embeddings. Sem isso, responder seria inventar. Ver MELHORIAS.md §11.\n",
+        w, h, toks > 0 ? toks : 0);
+    return 2;
+}
+
 // ---------- validate: diagnóstico completo de um .gguf ----------
 // Não gera texto: só verifica se o arquivo carrega, se a arquitetura é
 // suportada, se os tensores essenciais existem, se o tokenizer codifica
@@ -872,6 +1018,17 @@ static int cmd_validate(const char* model_arg) {
 
     GgufFile g;
     if (!g.load(path)) { std::printf("GGUF: FALHOU ao carregar (corrompido ou nao e GGUF)\n"); return 1; }
+    // mmproj: não é modelo de linguagem — o diagnóstico é o do projetor.
+    if (is_mmproj_file(g)) {
+        MmprojInfo info;
+        std::string err;
+        if (!load_mmproj(g, path, info, err)) {
+            std::printf("%s\n", err.c_str());
+            return 1;
+        }
+        std::printf("%s", mmproj_report(info).c_str());
+        return info.valid ? 0 : 2;
+    }
     std::printf("GGUF: ok (%s, %.1f MB, %zu tensores, %zu metadados)\n",
                 g.arch().c_str(), g.file_size()/(1024.0*1024.0), g.tensors().size(), g.metadata().size());
     if (g.arch().empty()) { problema("sem general.architecture no metadata"); }
@@ -1007,8 +1164,10 @@ int main(int argc, char** argv) {
     if (argc < 2) { usage(argv[0]); return 1; }
     std::string cmd = argv[1];
     if (cmd == "--help" || cmd == "-h" || cmd == "help") { usage(argv[0]); return 0; }
-    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.4.0 (C++20, sem dependencias de ML)\n"); return 0; }
+    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.4.2 (C++20, sem dependencias de ML)\n"); return 0; }
     if (cmd == "families")              return cmd_families();
+    if (cmd == "mmproj" && argc >= 3)   return cmd_mmproj(argc, argv);
+    if (cmd == "describe")              return cmd_describe(argc, argv);
     if (cmd == "scan" || cmd == "procurar") return cmd_scan(argc, argv);
     if (cmd == "auto")                  return cmd_auto(argc, argv);
     if (cmd == "validate" && argc >= 3) return cmd_validate(argv[2]);

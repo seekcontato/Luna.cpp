@@ -863,3 +863,227 @@ documentos, mensagens nem nenhuma pasta fora da lista acima.
   (Qwen2.5-0.5B Q4_K_M e mini-gpt-teste.gguf); `run` com nome parcial
   continua funcionando como antes.
 - **Versão:** `luna-lite 1.4.0` (`--version`, README, esta seção).
+
+## 10. Pasta "Modelos" do Android na busca padrão — versão 1.4.1 (2026-12-05)
+
+Pedido do Sergio, com prints do celular dele: os modelos dele estão
+em `/storage/emulated/0/Modelos` (12 arquivos) e o `luna scan` não
+achava porque essa pasta não estava na lista padrão de pastas do
+scan. Arquivos lá (pelos prints): `gemma-3n-E2B-it-Q4_K_M.gguf`
+(2,59 GB), `LFM2.5-VL-1.6B-Q4_K_M.gguf` (697 MB),
+`LFM2.5-VL-450M-Q4_K_M.gguf` (218 MB), `LFM3-1.7B-Q4_K_M.gguf`
+(1,02 GB), `LFM3-VL-2B-Q4_K_M.gguf` (1,02 GB), 4 arquivos
+`mmproj-*.gguf` (projetores de visão), `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`
+(379 MB), `Qwen2.5-1.5B-Instruct-Q4_K_M.gguf` (940 MB) e
+`Qwen_Qwen3.5-0.8B-IQ4_XS.gguf` (498 MB).
+
+### 10.1 O que mudou
+
+- **`default_model_dirs()`** (`src/models.cpp`, comentário atualizado
+  em `include/luna/models.h`): entram agora, sem remover nenhuma
+  pasta que já existia:
+  - `./Modelos` (pasta "Modelos" ao lado do luna);
+  - `~/Modelos` (`$HOME/Modelos`);
+  - `~/storage/shared/Modelos` (Termux: o mesmo
+    `/storage/emulated/0/Modelos`, depois de `termux-setup-storage`);
+  - `/storage/emulated/0/Modelos` (pasta "Modelos" do Android).
+- **Lista final de pastas procuradas** (na ordem do
+  `default_model_dirs()`): `$LUNA_MODELS_DIR` (se definida),
+  `./models/`, `./Modelos`, pasta atual, `~/models`, `~/Modelos`,
+  `~/.luna/models`, `~/Download`, `~/storage/downloads`,
+  `~/storage/shared/Modelos`, `/sdcard/Download`,
+  `/storage/emulated/0/Download` e `/storage/emulated/0/Modelos`.
+  A mesma lista aparece no `--help` e na mensagem de "onde colocar
+  os modelos" (que já era montada a partir de `default_model_dirs()`),
+  e no README (seção do `scan` e "Os modelos podem ficar...").
+- **Limite de escopo mantido:** o scan continua SOMENTE para procurar
+  e encontrar modelos — só arquivos `.gguf`, até 3 níveis, lendo só
+  o cabeçalho GGUF, no máximo 1000 arquivos; pasta inexistente ou
+  sem permissão continua sendo pulada sem travar. Nada no escopo
+  mudou: a pasta nova é só mais uma raiz de busca, e as variantes
+  que apontam para o mesmo lugar (`/storage/emulated/0/Modelos` e
+  `~/storage/shared/Modelos`) não duplicam resultados — o
+  `scan_models()` já desduplica por caminho canônico.
+- **O scan só lista — não faz rodar o que não tem backend:** os
+  modelos VL (`LFM2.5-VL`, `LFM3-VL`, `Qwen3.5`) e o Gemma
+  (`gemma-3n`) aparecem na lista do scan com a arquitetura e o
+  suporte de cada um, e os `mmproj-*.gguf` são arquivos de projetor
+  de visão (não são modelos de linguagem) — o luna não tem backend
+  de visão nem backend Gemma, então eles continuam sendo recusados
+  no `run`/`chat` com o diagnóstico em pt-BR, como antes. Ver §7
+  (famílias reconhecidas sem backend).
+
+### 10.2 Testes e validação (resultados observados)
+
+- **Build do zero** (Release, `-Wall -Wextra`, `LUNA_BUILD_TESTS=ON`,
+  log completo em `/tmp/luna141-build.log`): **0 erros, 0 warnings**.
+- **Testes unitários** (`./build/luna_testes`): **272 verificações,
+  0 falhas** (eram 267 na 1.4.0; +5 novas em `teste_scan_selecao()`):
+  scan numa pasta temporária chamada `Modelos` acha o GGUF sintético
+  lá dentro, e `default_model_dirs()` contém `Modelos`,
+  `/storage/emulated/0/Modelos`, `$HOME/Modelos` e
+  `$HOME/storage/shared/Modelos`.
+- **Teste de ponta a ponta da pasta nova:** GGUF sintético gerado com
+  `tools/gerar_gguf_teste.py --tipo Q4_0` em
+  `/tmp/teste-modelos-home/Modelos/teste-qwen.gguf` e
+  `HOME=/tmp/teste-modelos-home ./build/luna scan` — o scan lista
+  `/tmp/teste-modelos-home/Modelos` entre as raízes padrão e encontra
+  o arquivo (3 modelos no total, junto com os 2 de `models/`).
+  Arquivos de teste ficaram em `/tmp`, fora do repositório.
+- **Sem regressão:** `./build/luna scan` acha os 2 modelos locais
+  (Qwen2.5-0.5B Q4_K_M, 379 MB, qwen2; mini-gpt-teste.gguf, 41 MB,
+  gpt2); `validate` OK nos dois (Qwen2.5: 290 tensores, backend ok;
+  mini-gpt: 77 tensores, tokenizer por caractere, 0 descartados).
+- **Versão:** `luna-lite 1.4.1` (`--version`, README, esta seção).
+  Não publicado no GitHub — código pronto só localmente, como pedido.
+
+## 11. Projetor de visão (mmproj) — base, sem visão real — versão 1.4.2 (2026-12-05)
+
+> **Em uma frase:** o luna agora VALIDA um mmproj e o par
+> modelo+mmproj, e o `luna describe` percorre o pipeline até a
+> fronteira do encoder — mas **não descreve imagem nenhuma**: o
+> encoder de visão não está implementado. Não é 1.5.0, é 1.4.2,
+> e esta seção diz exatamente o que falta.
+
+### 11.1 O que foi investigado antes de escrever qualquer código
+
+Fontes consultadas em 2026-12-05: llama.cpp `tools/mtmd/clip.cpp`
+/ `clip-impl.h` (metadados `clip.*`, `PROJECTOR_TYPE_*`, tensores
+`v.*`/`mm.*`), `convert_hf_to_gguf.py` (`VisionProjectorType`),
+documentação do `libmtmd`, e a página do LFM2.5-VL-450M
+(SigLIP2, 12 camadas, hidden 768, patch 16).
+
+Um mmproj é um GGUF à parte, `general.architecture = "clip"`, com:
+
+- **metadados:** `clip.projector_type` (diz a família do projetor),
+  `clip.has_vision_encoder`, `clip.vision.block_count`,
+  `clip.vision.embedding_length`, `clip.vision.feed_forward_length`,
+  `clip.vision.attention.head_count`, `clip.vision.patch_size`,
+  `clip.vision.image_size`, `clip.vision.projection_dim`,
+  `clip.vision.projector.scale_factor`, `clip.vision.image_mean/std`,
+  `clip.use_gelu`;
+- **tensores da torre ViT:** `v.patch_embd.weight` (conv de patch),
+  `v.position_embd.weight`, `v.blk.N.attn_q/k/v/out.weight`,
+  `v.blk.N.ln1/ln2.weight`, `v.blk.N.ffn_up/down.weight`,
+  `v.post_ln.weight`;
+- **tensores do projetor:** `mm.*` — os nomes variam por tipo
+  (LLaVA: `mm.0/mm.1`; LFM2: `mm.input_norm` + `mm.1/mm.2`;
+  Gemma3: `mm.0/mm.1`).
+
+O pipeline completo é: foto → decodificar pixels → normalizar
+(mean/std) → dividir em patches → encoder ViT (atenção + MLP)
+→ pixel-unshuffle / merge → projetor MLP → embeddings no espaço
+do LLM → injetar no lugar do token `<image>` → gerar texto.
+Cada família tem o seu: LFM2-VL usa SigLIP2 NaFlex (resolução
+variável, tiling 512, posição bicúbica por imagem), Qwen2-VL usa
+ViT próprio com merge 2x2, Gemma3 usa SigLIP 400M.
+
+**Pares do Sergio** (só nomes/tamanhos — os arquivos estão no
+celular dele, `/storage/emulated/0/Modelos`, não nesta máquina):
+
+| Modelo VL | mmproj | Projetor esperado | Situação no luna |
+|---|---|---|---|
+| LFM2.5-VL-1.6B-Q4_K_M (697 MB, lfm2) | mmproj-LFM2.5-VL-1.6b-Q8_0 (556 MB) | `lfm2` (SigLIP2 NaFlex) | par certo no papel; visão não roda |
+| LFM2.5-VL-450M-Q4_K_M (218 MB, lfm2) | mmproj-LFM2.5-VL-450m-Q8_0 (98 MB) | `lfm2` | par certo no papel; o mais leve — o melhor para testar visão no futuro |
+| LFM3-VL-2B-Q4_K_M (1048 MB, lfm3) | mmproj-LFM3-VL-2B-BF16 (361 MB) | `lfm2`? — **a confirmar no arquivo real** | o tipo do projetor do LFM3-VL só se confirma lendo o mmproj dele; o backend lfm3 de texto existe, mas os tensores do encoder são os do SigLIP |
+| Qwen_Qwen3.5-0.8B-IQ4_XS (498 MB, qwen35) | mmproj-Qwen_Qwen3.5-0.8B-f16 (195 MB) | ? — a confirmar no arquivo real | **não roda**: sem backend qwen35 (ver §7) |
+| gemma-3n-E2B (2658 MB, gemma3n) | — (nenhum mmproj Gemma na pasta) | `gemma3n` | **não roda**: sem backend Gemma |
+
+### 11.2 Por que a visão real NÃO foi implementada nesta entrega
+
+1. **Encoder ViT completo é grande e não validável aqui:** o
+   SigLIP2 NaFlex tem patch conv, 12 camadas de atenção+MLP GELU,
+   posição bicúbica redimensionada por imagem, resolução variável
+   com tiling 512 e pixel-unshuffle — e o mapeamento exato de
+   tensores só se confirma contra um mmproj real, que não está
+   nesta máquina. Um encoder escrito "no escuro" geraria
+   embeddings errados em silêncio e o modelo responderia lixo
+   sobre a foto parecendo que viu.
+2. **Não há decodificador de imagem no luna:** PNG precisa de
+   zlib/inflate, JPEG de um decodificador DCT — centenas de
+   linhas, sem dependência externa permitida. Só o cabeçalho
+   (dimensões) foi implementado.
+3. **Os backends não injetam embeddings:** só existe
+   `forward(token, pos)`. Injetar imagem exigiria
+   `forward_embd()` em cada backend + o template de chat VL de
+   cada família (tokens `<image>` próprios) + validar contra um
+   modelo VL real.
+4. **RAM no celular:** LFM2.5-VL-1.6B (697 MB) + mmproj (556 MB)
+   + KV cache já passam de 1,2 GB; o LFM3-VL-2B (1048 MB) +
+   mmproj (361 MB) passa de 1,4 GB — num aparelho com 1,2 GB
+   livres, a visão real provavelmente nem caberia nesses dois.
+
+### 11.3 O que foi implementado (base)
+
+- **`include/luna/mmproj.h` / `src/mmproj.cpp`** (novo):
+  `load_mmproj()` valida arch `clip`, `clip.projector_type`
+  (conhecidos: lfm2, qwen2vl_merger, qwen3vl_merger, gemma3,
+  gemma3n, llava, minicpmv, internvl, pixtral), metadados da
+  torre, inventário de tensores (`v.patch_embd`,
+  `v.position_embd`, `v.blk.N.*` completas, ao menos um `mm.*`
+  com saída = `projection_dim`), quantizações (reusa os
+  dequantizadores existentes) e consistência de dims — tudo com
+  diagnóstico em pt-BR. `mmproj_compat()` confere família do
+  LLM + hidden do LLM contra a saída do projetor.
+  `image_tokens()` estima os tokens de imagem de uma foto
+  (patches ÷ unshuffle²). `read_image_size()` lê o cabeçalho de
+  PNG/JPEG/BMP/PPM (só dimensões, sem pixels).
+  Detalhe: `get_int()` do parser devolve o padrão para metadados
+  booleanos, então os `clip.has_*`/`clip.use_*` são lidos direto
+  do variant (foi o bug que os testes pegaram).
+- **CLI (`src/main.cpp`):** `luna mmproj <arquivo> [--modelo <llm>]`
+  (relatório + compatibilidade; exit 0 válido, 2 inválido/
+  incompatível); `luna describe -m <modelo-vl> --mmproj <arquivo>
+  --image <foto> "pergunta"` — valida LLM (texto), mmproj, par e
+  foto, e PARA no encoder com o motivo em stderr (exit 2), sem
+  inventar descrição. `luna validate <mmproj>` delega para o
+  relatório do mmproj. `luna scan` mostra mmproj como
+  "mmproj (projetor de visao — use 'luna mmproj <arquivo>')" em
+  vez de "arch desconhecida".
+- **`tools/gerar_mmproj_teste.py`** (novo): gera um mmproj GGUF
+  sintético pequeno (ViT 2 camadas, hidden 64, patch 4, imagem
+  16, projetor LFM2, pesos F32 zerados) e, com `--ruim`, um
+  inválido de propósito (tipo desconhecido + camada faltando).
+  `--projetor` e `--llm-hidden` permitem gerar pares compatíveis
+  com um LLM de teste.
+- **Versão:** `luna-lite 1.4.2` (`--version`, README, esta seção).
+  Não publicado no GitHub — código pronto só localmente.
+
+### 11.4 Testes e validação (resultados observados)
+
+- **Build do zero** (Release, `-Wall -Wextra`,
+  `LUNA_BUILD_TESTS=ON`, log em `/tmp/luna142-build.log`):
+  **0 erros, 0 warnings**.
+- **Testes unitários** (`./build/luna_testes`): **312 verificações,
+  0 falhas** (eram 272 na 1.4.1; +40 novas em `teste_mmproj()`):
+  mmproj sintético válido aceito (lfm2 e qwen2vl_merger),
+  tokens de imagem (16x16/patch 4/unshuffle x2 = 4),
+  compatibilidade (família e hidden certos aceitos, errados
+  recusados com o motivo), mmproj inválido recusado, arquivo
+  não-mmproj recusado, e `read_image_size` em PPM (4x3) e PNG
+  (10x20) e rejeição de arquivo lixo.
+- **Ponta a ponta (sintético):** `luna mmproj /tmp/mmproj-teste.gguf`
+  → OK, exit 0; `--ruim` → INVÁLIDO com os 2 problemas, exit 2;
+  `--modelo Qwen2.5` com mmproj lfm2 → incompatível (família e
+  hidden), exit 2; `luna describe` com par compatível
+  (Qwen2.5 + mmproj qwen2vl_merger sintético, hidden 896) lê a
+  foto PPM 32x16 (~8 tokens) e para no encoder, exit 2; com par
+  incompatível (mini-gpt + mmproj lfm2) para antes, exit 2.
+- **Sem regressão:** `./build/luna scan` acha os 2 modelos locais;
+  `validate` OK em Qwen2.5-0.5B e mini-gpt-teste; `run` em texto
+  no Qwen2.5 respondeu "Olá! Como posso ajudar você hoje"
+  (10 tokens, 6,26 tok/s).
+
+### 11.5 O que falta para a visão funcionar de verdade
+
+1. Decodificador de imagem (PNG/JPEG) sem dependência externa,
+   ou aceitar só PPM/BMP como entrada.
+2. Encoder ViT SigLIP2 NaFlex (LFM2-VL) — e, separadamente, o
+   ViT do Qwen2/3-VL — validado contra um mmproj REAL do Sergio
+   (tensores e metadados lidos do arquivo dele, não da memória).
+3. `forward_embd()` nos backends lfm2/lfm3/qwen2 + template de
+   chat VL (tokens `<image>`) de cada família.
+4. Teste de ponta a ponta no Termux com o par real
+   LFM2.5-VL-450M + mmproj (o mais leve) e uma foto real,
+   conferindo se a descrição bate com a imagem — só aí a versão
+   vira 1.5.0.
