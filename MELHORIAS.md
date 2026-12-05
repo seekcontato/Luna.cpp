@@ -1,0 +1,865 @@
+# MELHORIAS — luna-lite 1.1.0 (2026-12-05)
+
+Revisão completa de correção e robustez do projeto enviado pelo Sergio
+(`luna.cpp-base_1_5ype.zip`, luna-lite). Origem intacta — o zip original
+não foi alterado. Esta pasta é a versão corrigida/melhorada.
+
+A proposta não mudou: runtime leve de inferência LLM em C++20, sem
+dependências externas de ML, rodando `.gguf` no PC e no Android
+(Termux). Nada aqui adiciona dependência nova, nem muda o formato dos
+arquivos, do cérebro ou da API do servidor.
+
+## Resumo em uma frase
+
+Antes, vários erros só apareciam como texto errado, silêncio ou crash
+(arquivo GGUF corrompido, tokenizer que apagava acentos, modelo com
+configuração inválida, prompt maior que a janela). Agora, cada um deles
+é validado na carga, com mensagem clara em português, e o caminho do
+MiniGPT (GPT-2 pequeno, por caractere, contexto 128) foi testado de
+ponta a ponta com um GGUF gerado para isso.
+
+---
+
+## 1. Correções de bugs
+
+### 1.1 `ggml_row_bytes` truncava linhas quantizadas — `src/quant.cpp`
+**O bug.** A função fazia `(n / bloco) * tamanho_do_bloco` (divisão
+inteira). Com `n = 384` e Q4_K (bloco 256), devolvia 144 bytes em vez
+de 288 — o matmul lia só metade da linha do peso e o resultado saía
+errado, sem nenhum aviso. Atinge qualquer modelo cuja dimensão não
+seja múltiplo do bloco de quantização (o MiniGPT tem hidden 384).
+**A correção.** Arredondamento para cima: `ceil(n/bloco) * tamanho`.
+Para modelos normais (dimensão múltipla do bloco) o resultado é
+idêntico ao anterior.
+**Teste.** `tests/teste_unidade.cpp`: Q4_K/384 = 288, Q4_K/257 = 288,
+Q4_0/100 = 72.
+
+### 1.2 Dequantização escrevia além do fim com `n` fora do múltiplo — `src/quant.cpp`
+**O bug.** `dequant_q4_0/q5_0/q8_0/q4_K/q5_K/q6_K` escreviam `n`
+elementos assumindo `n` múltiplo do bloco. Com `n` quebrado, escreviam
+além do buffer de destino (estouro de heap).
+**A correção.** Todas passam a escrever só até `n` (a cauda usa um
+bloco temporário ou guarda por índice). Testado com `n = 40` em Q4_0
+e Q8_0.
+
+### 1.3 Parser GGUF aceitava arquivo corrompido e lia fora do mmap — `src/gguf.cpp`
+**O que faltava.**
+- O cabeçalho (magic/versão/contagens) era lido sem checar se havia
+  bytes suficientes.
+- Array aninhado (`Array` de `Array`) recursava sem limite — um
+  arquivo malicioso estourava a pilha.
+- `reserve(n)` de um array usava a contagem do arquivo sem teto —
+  um arquivo pequeno podia pedir gigabytes de alocação.
+- Tensores não eram validados: dimensão zero, produto de dimensões
+  com overflow, tipo desconhecido e dados além do fim do arquivo
+  passavam batido; o backend lia fora do mmap na primeira inferência
+  (SIGBUS / lixo).
+- `get_int`/`get_float` liam metadado booleano como número (`true` = 1).
+- O campo `TensorInfo::n_bytes` nunca era preenchido.
+**A correção.** Cabeçalho com `need()`; array aninhado rejeitado;
+contagem de array limitada aos bytes restantes; validação de tensor
+(dimensão > 0, sem overflow, tipo conhecido, `offset + n_bytes` dentro
+do arquivo); `n_bytes` calculado e usado; booleano não é mais lido
+como número.
+**Um bug meu, encontrado nos testes:** a primeira versão do cálculo
+de `n_bytes` usava `n_elements` como número de linhas para tensores
+1-D (biases) e recusava GGUFs legítimos. Corrigido (linhas = 1 para
+1-D) e validado com o GGUF de teste, que tem 77 tensores incluindo
+biases 1-D.
+
+### 1.4 Tokenizer apagava acentos em português — `src/tokenizer.cpp`
+**O bug (o mais importante para o projeto).** Dois problemas:
+1. `pre_tokenize()` usava `std::isalpha()/isdigit()` sobre bytes crus
+   de UTF-8. "ção" era quebrada em pedaços e o BPE não remontava o
+   caractere.
+2. Não havia modo por caractere. O MiniGPT tem vocab por caractere
+   (113 caracteres, sem merges), mas o `bpe()` convertia cada byte
+   para o "byte unicode" do GPT-2 (`ç` virava `Ã` + `§`), que não
+   existia no vocab — e o `encode()` descartava esses pedaços **em
+   silêncio**. É o mesmo mecanismo do erro do Colab
+   ("Token 'Â' out of vocabulary"), do lado de quem lê o modelo.
+**A correção.**
+- Modo por caractere: se o GGUF não traz merges, o tokenizer codifica
+  um id por codepoint UTF-8 e decodifica o token como o próprio
+  caractere. "ação" vira a-ç-ã-o, sem perda.
+- `pre_tokenize()`: bytes >= 0x80 nunca quebram a palavra; a
+  fronteira letra/dígito só usa ASCII.
+- Validação de merges na carga: merges que produzem token fora do
+  vocab são avisados no stderr com exemplos; o `bpe()` desfaz o merge
+  em bytes individuais em vez de descartar o texto.
+- Contador de descartes: `dropped_tokens()` (e `reset_dropped()`)
+  mostra quantos pedaços foram perdidos na codificação — antes era
+  zero visibilidade. O comando `validate` usa isso.
+- `init_maps()` agora usa `std::call_once` (antes, um `bool` global
+  sem sincronização).
+- Tokens duplicados no vocab são avisados (ficava o último, agora
+  fica o primeiro, com aviso).
+
+### 1.5 Sampler usava ids especiais de outros modelos — `src/sampler.cpp`, `include/luna/sampler.h`
+**O bug.** `is_special()` isentava da penalidade de repetição os ids
+0–2 (SmolLM2), 151643/151645 (Qwen) e 128000–128009 (Llama) para
+**todo** modelo. Num vocab pequeno como o do MiniGPT (101–113
+tokens), os ids 0–2 são caracteres comuns (`\n`, espaço, …) e a
+isenção mudava o comportamento da geração à toa.
+**A correção.** Em vocabs ≤ 1000, só `bos`/`eos` do próprio GGUF são
+especiais (passados pelo motor via `set_special_ids()`). Nos vocabs
+grandes, os ids fixos continuam valendo.
+**Outros guardas no sampler:** `n <= 0` ou logits curtos devolvem 0
+em vez de ler `logits[0]` fora do vetor; `top_p`/`min_p`/`top_k`/
+`repeat_penalty`/`repeat_last_n` fora da faixa são travados em valores
+seguros; temperatura minúscula positiva é travada em 0,05 (abaixo
+disso o softmax ia para `inf`/`NaN`); soma do softmax inválida cai
+para argmax.
+
+### 1.6 Backend GPT-2 aceitava qualquer configuração e lia fora do KV cache — `src/backends/gpt2/`
+**O que faltava.**
+- `n_heads = 0` dividia por zero em `head_dim`; `hidden <= 0`,
+  `vocab <= 0`, `ctx <= 0` alocavam buffers vazios e o modelo
+  "rodava" gerando lixo.
+- Camada sem `attn_qkv`/`ffn_up`/`ffn_down` passava batido: o forward
+  somava zeros e gerava texto aleatório sem erro.
+- `forward(token, pos)` sem guarda: `pos >= ctx` escrevia fora do
+  KV cache e `tid >= vocab` lia fora do embedding (estouro de heap).
+- `reset()` varria o KV cache inteiro a cada `/clear`.
+- `forward()` alocava vários `std::vector` por camada e por token.
+- Não havia `forward_batch()`: o prefill calculava a cabeça de
+  projeção (`vocab × hidden`) em **todos** os tokens do prompt.
+**A correção.** Validação de configuração na carga (camadas 1–128,
+heads ≥ 1, hidden múltiplo de heads, vocab 2–1M, FF 1–65536, ctx
+1–32768, `position_embd` com hidden compatível); tensores essenciais
+obrigatórios por camada, com a lista dos que faltam e a dica de
+exportar com `attn_qkv` fundido; KV cache com checagem de overflow e
+teto de 512M de floats; guarda de `tid`/`pos` (aviso uma vez só, não
+a cada token); `reset()` sem varredura (a atenção só lê `t <= pos`,
+como o Qwen2 já fazia); buffers reutilizados (`pos_emb_`, `ln1_*`,
+`ln2_*`, `on_*`); `forward_batch()` que só calcula logits no último
+token do lote.
+**Guardas equivalentes** (token/posição e `dequant` nulo) foram
+adicionados aos forwards de Qwen2, Qwen3, LFM2 e LFM3.
+
+### 1.7 Motor: prompt maior que a janela estourava o contexto — `src/engine.cpp`
+**O bug, encontrado rodando o GGUF de teste.** Com contexto 128, o
+prompt de sistema completo (~180 caracteres) já era maior que a
+janela inteira num tokenizer por caractere. O `rebuild_context`
+montava 225 tokens, o prefill tentava processá-los num KV de 128 e
+a geração saía com 0 tokens (logits velhos), depois de cortar a
+pergunta do usuário quatro vezes.
+**A correção.**
+- `context_budget()`: antes era `max(64, min(pedido, max))` — com um
+  modelo de ctx 32, o orçamento voltava **maior** que o limite do
+  modelo. Agora respeita o limite.
+- `prefill()`: nunca processa além de `max_seq_len` do backend.
+- `rebuild_context()`: prompt de sistema maior que a janela é cortado
+  (com aviso) em vez de estourar o KV.
+- `reserve_for()`: de `budget/3 + 16` para `budget/4 + 8` — com
+  budget 128, a reserva era mais da metade da janela.
+- `cap` da mensagem do usuário: era `2/3` do espaço livre (a reserva
+  já conta a geração); agora é o espaço livre inteiro.
+- GPT-2 com ctx ≤ 128: prompt de sistema vazio; com ctx ≤ 256:
+  prompt curto ("Voce e <nome>. Responda em portugues…").
+- GPT-2: formato de texto cru — `user_chunk` devolve só a mensagem
+  (antes, "Usuario:/Assistente:" custava 21 tokens de 128 e saía da
+  distribuição do treino, que é texto corrido) e o histórico vira
+  `pergunta\nresposta\n`.
+- Guarda no loop do `<|im_end|>`: não avança além do limite da janela.
+- `load_model_smart()`: recusa backend com vocab/ctx inválido ou
+  logits nulo depois da carga.
+- O sampler agora recebe `bos`/`eos` do modelo carregado.
+
+### 1.8 SIMD: `layernorm`/`rmsnorm`/`softmax` sem guardas — `src/simd.cpp`
+- `softmax_simd(n <= 0)` lia `x[0]` fora do vetor.
+- `layernorm_simd` (NEON) lia `b[i]` sem checar se `b` era nulo quando
+  `w` existia; `rmsnorm_simd` (NEON e escalar) lia `w[i]` sem checar
+  se `w` era nulo (peso ausente = 1, bias ausente = 0, agora).
+- `n <= 0` em `rmsnorm`/`layernorm` dividia por zero (`ss / n`).
+
+### 1.9 Servidor HTTP — `src/httpserver.cpp`
+- `send_raw()` assumia que `send()` enviava tudo de uma vez: respostas
+  grandes (stream de tokens) podiam sair cortadas no meio, sem erro.
+  Agora envia em loop até completar ou falhar.
+- `Content-Length` sem teto: um corpo gigante era lido sem limite.
+  Teto de 4 MB.
+- `save_as`/`filename`: só as barras eram removidas — `".."` passava
+  e `"outputs/.."` era tentado (falhava por acidente). Agora há
+  `sanitize_filename()`: só letras, dígitos, `-`, `_`, `.`, sem
+  ponto inicial, teto de 128 caracteres. Testado com
+  `"../../etc/passwd"` → salvo como `outputs/etcpasswd`.
+- `handle_generate()`: `max_tokens`/`temp` fora da faixa iam direto
+  para o motor (travados em 1–4096 e 0–2); a leitura de strings JSON
+  passou a usar `luna::json::get_string` (que trata `\uXXXX` — a
+  versão local não tratava); o campo `"tokens"` do evento `done`
+  era uma estimativa (`tamanho/3`) — agora é a contagem real vinda
+  do callback, token a token.
+- Removida a função local duplicada `json_get_string` (a versão de
+  `jsonlite.h` já fazia o trabalho).
+
+### 1.10 CLI — `src/main.cpp`
+- Opção sem valor (`--temp` no fim da linha) virava 0 em silêncio
+  (`--temp 0` = guloso, `--max 0` = sem limite prático). Agora avisa
+  e mantém o padrão. `--temp` travado em 0–2, `--max` em 1–4096,
+  `--port` em 1–65535, `--ctx` em 0–32768.
+- Novo comando `luna validate <modelo>` (ver §2.1) e `--help`/`-h`/
+  `--version` (antes, `--help` caía no uso com código de erro 1).
+
+### 1.11 Cérebro — `src/brain.cpp`
+- `Brain::add()` com importância `NaN`, negativa ou gigante distorcia
+  o ranking do BM25 para sempre. Travada em [0, 5].
+
+### 1.12 Limpeza de warnings — `src/backends/*`
+- Removida a função morta `tensor_bytes_of()` (Qwen2).
+- Parâmetros não usados em `forward_conv`/`forward_attn` (LFM2/LFM3)
+  marcados com `(void)`. A compilação com `-Wall -Wextra` agora sai
+  com **zero warnings**.
+- Observação: `Lfm2Backend::forward_conv()` não usa `pos` nem `l`
+  no corpo — o estado do shortconv parece não depender da posição
+  passada. Não alterado (ver §5, riscos), só silenciado o warning.
+
+---
+
+## 2. Melhorias
+
+### 2.1 Novo comando `validate`
+`./build/luna validate <modelo>` — diagnóstico completo sem gerar
+texto: carrega o GGUF, verifica arquitetura suportada, backend,
+tensores essenciais e quantização, e faz round-trip do tokenizer com
+um texto em português com acentos. Resultado `OK` (código 0) ou
+`COM PROBLEMAS` (código 2), listando cada problema.
+
+### 2.2 Suporte a GPT-2 pequeno / MiniGPT (a prioridade do projeto)
+- Tokenizer por caractere (merges vazio) com round-trip garantido.
+- Backend GPT-2 validado e com `forward_batch()`.
+- Motor adaptado para contexto curto (prompt de sistema e formato de
+  chat em texto cru).
+- `tools/gerar_gguf_teste.py`: gera `models/mini-gpt-teste.gguf`
+  (41 MB, 6 camadas, hidden 384, ctx 128, vocab 101 tokens, 77
+  tensores F32, pesos aleatórios com semente fixa, sem dependências —
+  não precisa de torch). É o GGUF usado nos testes abaixo.
+- `tools/exportar_minigpt_para_gguf.py`: exporta o `.pt` treinado
+  para GGUF. Valida o tokenizer **antes** de escrever o arquivo e
+  falha listando os tokens que faltam (o erro 'Â' do Colab), em vez
+  de gerar um GGUF que trava na carga. Infere a configuração dos
+  pesos, aceita mapa de nomes (`--mapa`) e aceita o vocab por
+  caractere. **Não testado com o checkpoint real** — ele foi perdido
+  na desconexão do Colab (ver §5).
+- Documentado no README ("GPT-2 pequeno / MiniGPT") o que o backend
+  exige e o que não aceita: prefira F32/F16 para o MiniGPT — Q4_K
+  com hidden 384 não é múltiplo de 256, então o caminho rápido é
+  desativado (o genérico funciona, mais lento).
+
+### 2.3 Testes unitários — `tests/teste_unidade.cpp`
+40 verificações, sem modelo e sem rede (ver §4). Ativados por
+`cmake -B build -DLUNA_BUILD_TESTS=ON`. Cobrem: `ggml_row_bytes`,
+dequantização com cauda, fp16, tokenizer por caractere e BPE com
+merge inválido, sampler (guloso, penalidade em vocab pequeno,
+logits vazios), cérebro/BM25 (`brain_fold` com acentos, dedup,
+busca, esquecer, sanitização de sessão) e GGUF corrompido
+(lixo, vazio, truncado, inexistente).
+
+### 2.4 README e organização
+- README atualizado (versão 1.1.0, `validate`, GPT-2 pequeno,
+  GGUF de teste, testes, estrutura com `tools/` e `tests/`).
+- `.gitignore`: acrescentados `outputs/` e `tools/__pycache__/`
+  (o `build/` e os `*.gguf` já eram ignorados — o GGUF de teste
+  fica na pasta local, mas não entra no git).
+
+---
+
+## 3. O que NÃO foi mudado (e por quê)
+
+- **Arquiteturas suportadas.** Continua Qwen2/2.5, Qwen3, LFM2, LFM3
+  e GPT-2. Gemma e Llama continuam fora — seria portar backends
+  inteiros, fora do escopo de uma revisão de correção.
+- **LFM3 sem GGUF real.** Os nomes de tensor e as chaves de metadata
+  do LFM3 continuam como estavam (não confirmados contra um GGUF
+  real). Não inventei nomes novos — só adicionei guardas genéricos.
+  Ver §5.
+- **Cérebro/BM25.** A busca continua lexical (não semântica), como o
+  README já diz. Não troquei por embeddings — mudaria a proposta
+  (sem dependências) e o formato da memória em disco.
+- **Modelo de difusão.** Continua sem "modo difusão", pelo motivo
+  que o README já explica: é outra família de modelo, não uma
+  configuração.
+- **Servidor escutando em `0.0.0.0`.** Continua acessível na rede
+  local (é o comportamento documentado do projeto). Quem não quiser
+  isso precisa rodar atrás de firewall — não mudei o padrão sem o
+  usuário pedir.
+- **Thread pool.** Não mexi na lógica de `parallel_for` (o ponteiro
+  para o `body` do chamador é um desenho deliberado, documentado no
+  código; trocar por cópia mudaria performance e semântica).
+- **Nomes de API e formato do GGUF.** Nada foi renomeado; GGUFs
+  antigos que já rodavam continuam rodando (as mudanças de
+  `ggml_row_bytes` e de validação só alteram casos que antes davam
+  resultado errado ou crash).
+- **Linguagem dos comentários.** Código e comentários em pt-BR onde
+  faz sentido, sem quebrar nomes de API — como pedido.
+
+---
+
+## 4. Como compilar e testar (resultados observados)
+
+Ambiente do teste: Linux x86_64, GCC, `cmake -B build
+-DCMAKE_BUILD_TYPE=Release` (com `-DLUNA_BUILD_TESTS=ON` para os
+testes). A compilação com `-Wall -Wextra` sai com **zero warnings e
+zero erros**.
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DLUNA_BUILD_TESTS=ON
+cmake --build build -j
+./build/luna_testes
+./build/luna validate models/mini-gpt-teste.gguf
+./build/luna run models/mini-gpt-teste.gguf "Era uma vez" --max 20 --temp 0.8 --no-brain
+./build/luna verify models/mini-gpt-teste.gguf
+./build/luna bench models/mini-gpt-teste.gguf
+```
+
+### 4.1 Testes unitários — passaram (40 verificações, 0 falhas)
+```
+todos os testes passaram
+```
+Inclui o aviso esperado do tokenizer no caso de merge inválido
+(`1 merge(s) produzem token fora do vocab (ex: 'AB')`) e os erros
+esperados do parser GGUF nos arquivos corrompidos.
+
+### 4.2 `validate` — OK
+```
+GGUF: ok (gpt2, 41.1 MB, 77 tensores, 14 metadados)
+arquitetura suportada: sim
+backend: ok (mini-gpt-teste, vocab=101, ctx max=128)
+tokenizer: modo por caractere, vocab=101, texto de teste -> 82 tokens, 0 descartado(s)
+tokenizer: decode == original? SIM
+quantizacao: ok (0 tensor(es) sem suporte)
+resultado: OK
+```
+
+### 4.3 `tokenize` e `about` — OK
+`tokenize "Era uma vez um robozinho chamado Elber"`: 38 tokens,
+decode idêntico ao original. `about`: 11M parâmetros (10.735.488
+valores — bate com os ~10,7M do MiniGPT), F32, vocab 101, contexto
+128 (janela ativa 128, treinado p/ 128).
+
+### 4.4 `run` — funciona (texto sem sentido, como esperado)
+```
+./build/luna run models/mini-gpt-teste.gguf "Era uma vez" --max 15 --temp 0.8 --no-brain
+# saída: "âô.;Àl33xG?B;5G" (15 tokens)
+[inf] prefill 38 tok em 0.14s (272.9 tok/s) | janela 38/128
+```
+Os pesos do GGUF de teste são aleatórios e não treinados, então a
+geração é gibberish — o teste é do caminho, não da qualidade. Antes
+das correções do §1.7, esse mesmo comando gerava **0 tokens** e
+cortava a pergunta quatro vezes. Uma execução com `--max 20` gerou
+só 2 tokens e parou (o modelo aleatório amostrou EOS cedo) — também
+esperado para pesos não treinados.
+
+### 4.5 `verify` — OK (lote == 1 token/vez)
+```
+tokens       : 24
+tempo 1x1    : 0.09s (262.10 tok/s)
+tempo lote   : 0.06s (405.70 tok/s)
+max |dlogit| : 0   (media 0)
+top-1 igual  : SIM
+resultado    : OK
+```
+
+### 4.6 `bench` — OK
+```
+threads=4  prefill(1x1) 219.75 tok/s  prefill(lote) 270.40 tok/s  decode 488.14 tok/s
+prefill: 0.25s (1x1) -> 0.20s (lote) = 1.2x mais rapido
+```
+(O ganho do lote é pequeno no MiniGPT porque o vocab é 101 — a
+cabeça de projeção é barata. Numa medição anterior, com o mesmo
+comando, o lote marcou 0,8x: prompt de 24 tokens é curto demais para
+medir com precisão; trate os números como ordem de grandeza, não
+como benchmark.)
+
+### 4.7 Servidor web — OK
+`serve -m models/mini-gpt-teste.gguf --port 18099`: `/api/identity`
+e `/api/models` responderam; `/api/generate` fez streaming ndjson
+com 10 tokens e `done` com `"tokens":10` (contagem real, não mais a
+estimativa); `/api/save` com `filename="../../etc/passwd"` salvou
+em `outputs/etcpasswd` (sanitizado).
+
+### 4.8 Cérebro via CLI — OK
+`brain add "meu nome é Sergio"`, `brain search "nome Sergio"`
+(encontrou `[1] fato 0.72`), `brain stats` (1 lembrança), `brain
+list`, `sessions` — todos com `--brain /tmp/luna_teste_brain`.
+
+### 4.9 Comandos sem modelo / arquivo inválido — OK (código 1, mensagem clara)
+`luna models` lista o GGUF de teste; `luna inspect` e `luna
+validate` com arquivo inexistente devolvem 1 com "não achei nenhum
+modelo…"; `luna inspect` de um arquivo que não é GGUF devolve 1 com
+"falha ao carregar GGUF".
+
+---
+
+## 5. O que ainda falta / riscos conhecidos
+
+- **Checkpoint real perdido.** O `mini_gpt_pt_teste.pt` (43,1 MB) só
+  existia na sessão do Colab e foi perdido na desconexão de
+  2026-12-05, junto com o `mini_gpt_hf` exportado e o clone do
+  llama.cpp. O GGUF de teste desta pasta tem pesos aleatórios. Para
+  ter o modelo de verdade, é preciso retreinar/rodar o notebook e
+  exportar com `tools/exportar_minigpt_para_gguf.py` — o script de
+  exportação **não foi testado com um checkpoint real** e o
+  mapeamento de nomes dos tensores (`blk.<l>.attn_qkv.weight` etc.)
+  assume os nomes do notebook; se o checkpoint usar outros nomes,
+  use `--mapa`.
+- **Vocab do GGUF de teste é 101, não 113.** O vocab exato de 113
+  caracteres do treino original não foi preservado no notebook
+  (só existia na sessão). O gerador usa 100 caracteres + EOS e
+  valida que o texto de teste cabe nele — o caminho é o mesmo, mas
+  os ids não são os do treino original.
+- **LFM3 sem validação real.** Nomes de tensor (`attn_head_gate.weight`),
+  chaves de metadata e a heurística de alternância SWA/GLOBAL continuam
+  sem confirmação contra um GGUF real de LFM3. Rode `luna dump` no
+  arquivo real e compare — o README original já avisava isso.
+- **LFM2 `forward_conv` não usa `pos`/`l`.** Observado na revisão;
+  não alterado porque mexer no shortconv sem um modelo LFM2 para
+  testar poderia quebrar o que hoje funciona. Se um LFM2 gerar texto
+  estranho em conversas longas, esse é o primeiro lugar a olhar.
+- **Quantização Q4_K_M no MiniGPT.** Hidden 384 não é múltiplo de
+  256: o caminho rápido desliga e o genérico assume (mais lento).
+  Prefira F32/F16 no GGUF do MiniGPT, ou faça padding do hidden
+  para 512 na exportação (não implementado — mudaria a arquitetura).
+- **RAM livre na VM de teste variou entre ~200 e ~500 MB**
+  (o `luna models` chegou a avisar que o modelo de 41 MB estava
+  "maior que a RAM livre" por causa da margem de 300 MB). No PC ou
+  no celular do usuário isso não deve aparecer; o aviso em si está
+  correto para o ambiente em que rodou.
+- **Servidor sem autenticação.** `serve` escuta em `0.0.0.0` sem
+  senha, como no projeto original — qualquer aparelho na mesma rede
+  pode gerar texto e gravar lembranças no cérebro. Não use em rede
+  pública.
+- **Sem testes com modelos reais grandes.** Qwen2/Qwen3/LFM2/LFM3
+  não foram testados aqui porque não há `.gguf` deles nesta pasta
+  (`models/` estava vazia). As mudanças neles foram guardas e
+  validação — o comportamento com modelos válidos não muda — mas
+  rode `luna validate` + `luna verify` em cada modelo real antes de
+  confiar.
+
+---
+
+## 6. Modelo real baixado e testado — Qwen2.5-0.5B-Instruct Q4_K_M (2026-12-05)
+
+Baixado a pedido do Sergio para provar que o luna roda um modelo de
+verdade, não só o GGUF de teste com pesos aleatórios.
+
+- **Fonte:** Hugging Face, `bartowski/Qwen2.5-0.5B-Instruct-GGUF`
+- **Arquivo:** `models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`
+- **Tamanho:** 397.808.192 bytes (379,4 MB); SHA-256
+  `6eb923e7d26e9cea28811e1a8e852009b21242fb157b26149d3b188f3a8c8653`
+  (igual ao `X-Linked-ETag` do Hugging Face); magic `GGUF` conferido.
+- **Validate: OK** — qwen2, 290 tensores, 38 metadados, backend ok
+  (vocab 151936, ctx max 2048), tokenizer BPE com 0 tokens
+  descartados e decode == original: SIM, quantização ok.
+- **About: OK** — Qwen2.5 0.5B Instruct, 24 camadas, 896 dim, 14/2
+  heads, FF 4864, KV cache 48,0 MB. (O `about` informa a
+  quantização dominante como Q5_0, mesmo o arquivo sendo Q4_K_M —
+  detalhe de rotulagem, não afeta a inferência.)
+- **Run 1** — "Explique o que é recursão em uma frase, em
+  português", `--max 60 --temp 0.7`: 60 tokens em 9,88 s
+  (6,08 tok/s). Resposta em português e correta:
+  "Recursão envolve repetição ou sucessão de um mesmo bloco de
+  instruções dentro da mesma função (ou classe) do Python. Em termos
+  mais simples: ela permite executar a programação semelhante ao que
+  é feito manualmente, aumentando o tempo e" — cortada no limite de
+  60 tokens, no meio da frase.
+- **Run 2** — "Era uma vez um robozinho chamado Elber",
+  `--max 40 --temp 0.7`: só 6 tokens em 1,38 s, parou no EOS:
+  "O que você quer saber?" O modelo instruct interpretou a frase
+  como pedido incompleto e pediu esclarecimento — comportamento do
+  modelo, não erro do luna. Para continuar a história, o prompt
+  precisa pedir isso explicitamente (ex: "continue a história").
+- **Limitação do ambiente de teste:** a VM avisou RAM livre entre
+  ~335 e ~657 MB contra os 379 MB do modelo — rodou mesmo assim
+  (prefill ~7,5 tok/s, decode ~4–6 tok/s), mas num PC/celular com
+  mais RAM livre deve rodar mais rápido. O aviso de RAM apertada
+  continua correto para este ambiente.
+- Com isso, o item "Sem testes com modelos reais grandes" da seção
+  5 fica parcialmente superado para o **Qwen2** (testado de ponta a
+  ponta com um 0.5B real). Qwen3, LFM2 e LFM3 continuam sem modelo
+  real testado aqui.
+
+---
+
+## 7. Suporte por família de modelos locais — versão 1.2.0 (2026-12-05)
+
+Pedido do Sergio: "se o modelo é lfm1 ele tem suporte a todos modelos
+da linha 1.x adiante, assim para outros modelos de outras famílias".
+
+### 7.1 O que foi investigado antes de mapear qualquer coisa
+
+Antes de ligar qualquer família nova a um backend existente, foi
+verificado se o layout de tensores é o mesmo — mapear errado geraria
+lixo ou crash silencioso, que é exatamente o tipo de erro que a 1.1.0
+passou a barrar.
+
+- **LFM1 vs LFM2: NÃO é o mesmo layout.** O LFM2 é descrito pela
+  própria Liquid AI como uma arquitetura NOVA (híbrido: shortconv com
+  gates multiplicativos + GQA); o LFM1-7B foi usado só como teacher na
+  destilação do LFM2. Não existe arch `lfm1` no llama.cpp (só `lfm2`,
+  `lfm2moe` e `lfm3`). Por isso `lfm1` NÃO foi mapeado para o backend
+  `lfm2`.
+- **Qwen1 vs Qwen2: NÃO é o mesmo layout.** Qwen1/1.5 usa MHA (não
+  GQA), bias nas projeções, LogN + dynamic NTK (não YaRN) e não tem
+  sliding window. O backend `qwen2` espera GQA/YaRN. Por isso `qwen`
+  (arch do Qwen 1.x) NÃO foi mapeado para o backend `qwen2`.
+- **Qwen3.5 (`qwen35`)**: camadas híbridas, outra arquitetura — não é
+  "qwen3 versão 5". MoE (`qwen2moe`, `qwen3moe`, `lfm2moe`) e
+  vision-language (`qwen2vl`, `qwen3vl`) também têm tensores próprios.
+
+### 7.2 O que foi implementado
+
+- **Tabela central de famílias** em `include/luna/backend.h`
+  (`FamilyDef`, `find_family_def()`, `arch_family()`,
+  `arch_support()`, `arch_support_message()`,
+  `supported_family_names()`, `recognized_family_names()`). Ela é a
+  única fonte de verdade sobre "qual arch roda com qual backend".
+  Para dar suporte de verdade a uma família reconhecida, basta portar
+  o backend e trocar o `backend` dela de `nullptr` para o nome do
+  backend nesta tabela — factory, validate, inspect, models e run
+  passam a aceitá-la automaticamente.
+- **Regra de sub-versão, igual para todas as famílias:** família =
+  prefixo + número principal (`lfm1`, `lfm2`, `qwen2`, `qwen3`,
+  `gpt2`); qualquer sub-versão com separador (`.`, `_`, `-`) seguido
+  só de dígitos cai na mesma família (`lfm1.2`, `lfm2.5`, `qwen2.5`,
+  `qwen3.1`, `lfm3.1`, `gpt2.0`...). O luna lê
+  `general.architecture` do `.gguf` local e resolve a família — não
+  precisa do nome exato do arquivo.
+- **Proteções mantidas:** sufixo com letras não casa (`qwen2moe`,
+  `qwen2vl`, `lfm2-bidir`) e dígitos colados não casam (`qwen35` não
+  é `qwen3`).
+- **Famílias reconhecidas mas SEM backend**, com motivo em pt-BR:
+  `lfm1`, `qwen` (1.x/1.5), `qwen35`, `qwen2moe`, `qwen3moe`,
+  `lfm2moe`, `qwen2vl`, `qwen3vl`, `lfm2-bidir`, `llama`, `llama4`,
+  `gemma`, `gemma2`, `gemma3`, `gemma3n`, `phi2`, `phi3`, `gptj`,
+  `gptneox`, `mistral3`, `deepseek`, `deepseek2`, `mamba`, `mamba2`.
+  `create_backend()` e `is_arch_supported()` nunca devolvem um
+  backend de outra família para elas (mudança em `src/factory.cpp`).
+- **Novo comando `luna families`**: lista as famílias com backend e
+  as reconhecidas sem backend, com o motivo de cada uma.
+- **Diagnóstico claro em pt-BR** em `validate`, `inspect`, `models`,
+  `tokenize` e `run` (via `load_model_smart` em `src/engine.cpp`):
+  ex. `familia 'lfm1' reconhecida (arch 'lfm1'), mas sem backend
+  implementado neste build: LFM 1.x: geracao anterior da Liquid AI,
+  arquitetura diferente do LFM2...` — em vez do antigo
+  "arquitetura 'lfm1' nao suportada" seco, ou de rodar errado.
+- **Versão:** 1.1.0 → 1.2.0 (`--version`, README).
+
+### 7.3 Famílias e sub-versões — lista final
+
+| Família | Backend | Sub-versões aceitas (exemplos) |
+|---|---|---|
+| `qwen2` | sim | `qwen2`, `qwen2.5`, `qwen2.5.1`, `qwen2_5` |
+| `qwen3` | sim | `qwen3`, `qwen3.1`, `qwen3.2` |
+| `lfm2` | sim | `lfm2`, `lfm2.1`, `lfm2.5` |
+| `lfm3` | sim | `lfm3`, `lfm3.1` |
+| `gpt2` | sim | `gpt2`, `gpt2.0` (inclui o MiniGPT, por caractere) |
+| `lfm1` | não — reconhecida | `lfm1`, `lfm1.0`, `lfm1.2`, `lfm1_0` |
+| `qwen` | não — reconhecida | `qwen`, `qwen1`, `qwen1.5` |
+| `qwen35`, `qwen2moe`, `qwen3moe`, `lfm2moe`, `qwen2vl`, `qwen3vl`, `lfm2-bidir`, `llama`, `llama4`, `gemma`, `gemma2`, `gemma3`, `gemma3n`, `phi2`, `phi3`, `gptj`, `gptneox`, `mistral3`, `deepseek`, `deepseek2`, `mamba`, `mamba2` | não — reconhecidas | só o nome exato (e sub-versões com separador + dígitos, onde fizer sentido) |
+
+### 7.4 Testes (observados, não inventados)
+
+- **Build do zero** (`rm -rf build`, Release, `-Wall -Wextra`,
+  `LUNA_BUILD_TESTS=ON`): 0 erros, 0 warnings.
+- **Testes unitários: 122 verificações `ok:`, 0 falhas**
+  (`./build/luna_testes`) — a função nova `teste_familias()` cobre
+  sub-versões positivas (`qwen2.5`, `lfm1.2`, `qwen1.5`...),
+  negativas (`qwen35` ≠ `qwen3`, `qwen2moe` ≠ `qwen2`), status
+  (suportada / reconhecida-sem-backend / desconhecida),
+  `is_arch_supported()` / `create_backend()` (lfm1 e qwen devolvem
+  `nullptr`) e a mensagem em pt-BR.
+- **GGUFs sintéticos** (só `general.architecture`, 0 tensores, em
+  `/tmp/familias/`, não no repo): `luna inspect` e `luna validate`
+  para `lfm1`, `lfm1.2`, `qwen`, `qwen1.5`, `qwen35`, `llama`,
+  `gemma3` — todos resolvem a família certa e rejeitam com a mensagem
+  clara, exit 1, sem crash. `lfm2.5` e `qwen2.5` sintéticos resolvem
+  como suportados (`sim` no inspect/models); o validate deles falha
+  depois, no backend, porque o arquivo sintético não tem pesos — é o
+  comportamento esperado, não uma regressão.
+- **`luna models /tmp/familias`**: lista as 9 archs sintéticas com
+  `sim` / `nao (fam. X, sem backend)` corretos.
+- **`luna run` com `lfm1` sintético**: exit 1, com a mensagem de
+  "sem backend" — sem crash.
+- **Sem regressão nos modelos locais reais:**
+  - `validate models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`: OK
+    (família `qwen2`, 290 tensores, tokenizer BPE, 0 descartados).
+  - `validate models/mini-gpt-teste.gguf`: OK (família `gpt2`).
+  - `run` Qwen2.5 em português ("Explique recursao em uma frase"):
+    20 tokens, 6,45 tok/s, resposta correta em português.
+  - `luna families` e `luna models` funcionam como acima.
+
+### 7.5 O que NÃO foi feito e por quê
+
+- **Nenhum backend novo foi implementado** (`lfm1`, `qwen`, `llama`,
+  `gemma`, etc.): portar um backend exige o layout de tensores real
+  e um GGUF real para validar — sem isso, seria fingir suporte. O
+  caminho está documentado: portar o backend e trocar uma linha na
+  tabela de famílias.
+- **Nenhum modelo grande novo foi baixado**; os GGUFs de teste de
+  família são sintéticos e ficaram em `/tmp`, fora do repo.
+- **LFM3 continua sem GGUF real para validar** (item antigo, §5);
+  Qwen3, LFM2 e LFM3 continuam sem modelo real testado aqui — só o
+  Qwen2 foi testado de ponta a ponta com um 0.5B real (§6).
+
+## 8. Todas as quantizações GGML/GGUF — versão 1.3.0 (2026-12-05)
+
+Pedido do Sergio: "Colocar todas quantizacães possíveis". Antes desta
+versão o luna só dequantizava 8 tipos (F32, F16, Q4_0, Q5_0, Q8_0,
+Q4_K, Q5_K, Q6_K); qualquer modelo com outro tipo — Q4_1, Q2_K, BF16,
+IQ4_NL... — era recusado como "sem suporte" sem nem dizer o que
+faltava. Agora a lista completa do llama.cpp atual está no projeto:
+o que é viável no motor escalar foi implementado; o resto foi
+registrado como reconhecido-mas-não-suportado, com o motivo em pt-BR.
+
+### 8.1 Lista completa (llama.cpp master, `ggml.h`, consultado em 2026-12-05)
+
+| Tipo | id | Bloco (bytes/valores) | Bits/peso | Status |
+|---|---|---|---|---|
+| F32 | 0 | 4 / 1 | 32 | suportado |
+| F16 | 1 | 2 / 1 | 16 | suportado |
+| Q4_0 | 2 | 18 / 32 | 4,5 | suportado |
+| Q4_1 | 3 | 20 / 32 | 5 | suportado |
+| Q4_2 | 4 | — | — | removido do ggml |
+| Q4_3 | 5 | — | — | removido do ggml |
+| Q5_0 | 6 | 22 / 32 | 5,5 | suportado |
+| Q5_1 | 7 | 24 / 32 | 6 | suportado |
+| Q8_0 | 8 | 34 / 32 | 8,5 | suportado |
+| Q8_1 | 9 | 36 / 32 | 9 | suportado |
+| Q2_K | 10 | 84 / 256 | 2,625 | suportado |
+| Q3_K | 11 | 110 / 256 | 3,4375 | suportado |
+| Q4_K | 12 | 144 / 256 | 4,5 | suportado |
+| Q5_K | 13 | 176 / 256 | 5,5 | suportado |
+| Q6_K | 14 | 210 / 256 | 6,5625 | suportado |
+| Q8_K | 15 | 292 / 256 | 9,125 | suportado |
+| IQ2_XXS | 16 | 66 / 256 | 2,0625 | sem suporte (grade) |
+| IQ2_XS | 17 | 74 / 256 | 2,3125 | sem suporte (grade) |
+| IQ3_XXS | 18 | 98 / 256 | 3,0625 | sem suporte (grade) |
+| IQ1_S | 19 | 50 / 256 | 1,5625 | sem suporte (grade) |
+| IQ4_NL | 20 | 18 / 32 | 4,5 | suportado |
+| IQ3_S | 21 | 110 / 256 | 3,4375 | sem suporte (grade) |
+| IQ2_S | 22 | 82 / 256 | 2,5625 | sem suporte (grade) |
+| IQ4_XS | 23 | 136 / 256 | 4,25 | suportado |
+| I8 | 24 | 1 / 1 | 8 | suportado |
+| I16 | 25 | 2 / 1 | 16 | suportado |
+| I32 | 26 | 4 / 1 | 32 | suportado |
+| I64 | 27 | 8 / 1 | 64 | suportado |
+| F64 | 28 | 8 / 1 | 64 | suportado |
+| IQ1_M | 29 | 56 / 256 | 1,75 | sem suporte (grade) |
+| BF16 | 30 | 2 / 1 | 16 | suportado |
+| Q4_0_4_4 | 31 | 18 / 32 | 4,5 | sem suporte (GPU) |
+| Q4_0_4_8 | 32 | 18 / 32 | 4,5 | sem suporte (GPU) |
+| Q4_0_8_8 | 33 | 18 / 32 | 4,5 | sem suporte (GPU) |
+| TQ1_0 | 34 | 54 / 256 | 1,6875 | suportado |
+| TQ2_0 | 35 | 66 / 256 | 2,0625 | suportado |
+| MXFP4 | 39 | 17 / 32 | 4,25 | suportado |
+| NVFP4 | 40 | 36 / 64 | 4,5 | suportado |
+| Q1_0 | 41 | 18 / 128 | 1,125 | suportado |
+| Q2_0 | 42 | 18 / 64 | 2,25 | suportado |
+| F8_E4M3 | 43 | 1 / 1 | 8 | suportado |
+
+Os ids 36, 37 e 38 não são atribuídos no ggml atual; os sufixos
+`_S`/`_M`/`_L` de nomes como `Q4_K_M` são variantes do mesmo tipo
+`Q4_K`, não tipos novos.
+
+### 8.2 O que foi implementado — `src/quant.cpp`, `include/luna/quant.h`
+
+- **Novos dequantizadores (19):** Q4_1, Q5_1, Q8_1, Q2_K, Q3_K, Q8_K,
+  BF16, I8, I16, I32, I64, F64, Q1_0, Q2_0, IQ4_NL, IQ4_XS, TQ1_0,
+  TQ2_0, MXFP4, NVFP4, F8_E4M3. (Q4_1 e Q5_1 são os `_0` com o mínimo
+  `m`; Q8_1 é `qs*d` — o campo `s` é só a soma do bloco, guardada para
+  o produto escalar, e não entra no valor; Q8_K usa escala `d` em
+  float32, não fp16.)
+- **Fontes:** `ggml/src/ggml-quants.c` (as funções
+  `dequantize_row_*`) e `ggml/src/ggml-common.h` (layouts de bloco,
+  `kvalues_iq4nl`, `kvalues_fp4`). Q8_1, MXFP4 e NVFP4 não têm
+  `dequantize_row_*` próprio no ggml — foram conferidos contra os
+  quantizadores de referência (`quantize_row_q8_1_ref`,
+  `quantize_row_mxfp4_ref`, `quantize_row_nvfp4_ref`) e contra a
+  especificação OCP de microscaling (E8M0, UE4M3, E4M3). Detalhe que
+  decide o valor: o ggml devolve UE4M3 **vezes 0,5** (para combinar
+  com `kvalues_fp4`, que são 2x os valores E2M1) e o MXFP4 usa
+  E8M0 "metade" (`0.5 * 2^(e-127)`).
+- **Tabela única:** `ggml_type_size`, `ggml_blck_size`,
+  `ggml_row_bytes`, `get_dequant` e `ggml_type_name` passam pela mesma
+  tabela — um tensor com qualquer um desses tipos é dequantizado
+  corretamente ou rejeitado com diagnóstico; nunca lido como outro
+  tipo, nunca com bloco errado. Os backends já usavam `get_dequant` /
+  `ggml_row_bytes` de forma genérica, então os tipos novos fluem pelo
+  `matmul` sem mudar nenhum backend. O caminho rápido (`fastmm`,
+  Q4_K/Q5_0/Q8_0/Q6_K) continua igual; os demais usam o caminho
+  genérico, mais lento mas correto.
+- **Cauda preservada:** todas as funções novas aceitam `n` não
+  múltiplo do bloco, sem escrever além de `n` (o ggml assume
+  `k % bloco == 0`; o luna não — ver §1.2).
+- **Diagnóstico:** nova `ggml_type_unsupported_reason()` (pt-BR).
+  O parser (`src/gguf.cpp`) e o carregador (`src/engine.cpp`)
+  mostram o nome do tipo e o motivo; o backend GPT-2 também inclui
+  o motivo ao recusar o `token_embd`. Exemplo real (modelo sintético
+  IQ2_XXS): `IQ2_XXS em 77 tensor(es) -- precisa das tabelas de
+  grade (codebooks) do ggml...`.
+- **`tools/gerar_gguf_teste.py --tipo <TIPO>`:** gera o MiniGPT de
+  teste com os pesos em qualquer tipo (blocos com escala 1.0 e
+  quantizadores zerados — valores finitos e válidos, modelo continua
+  sem treino). Serve para exercitar parser, validate, backend e run
+  com cada tipo novo.
+
+### 8.3 O que ficou sem suporte e por quê
+
+- **IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M (grade):**
+  a dequantização depende das tabelas de grade do ggml
+  (`iq2xxs_grid`, `iq2xs_grid`, `iq3xxs_grid`, `iq3s_grid`,
+  `iq2s_grid`, `iq1s_grid` e `ksigns_iq2xs`) — milhares de constantes
+  (só a `iq1s_grid` tem 2048 entradas de 64 bits), construídas a
+  partir de outras tabelas de índices (`kgrid_2bit_*`,
+  `kgrid_1bit_2048`). Não há cópia local do ggml neste projeto e
+  transcrever essas tabelas à mão, pela tela, é erro certo: um dígito
+  errado vira dequantização silenciosamente errada. Registrar como
+  "sem suporte, com motivo" é o comportamento honesto. Para suportar
+  no futuro, o caminho é importar as tabelas de `ggml-common.h`
+  direto do código-fonte do llama.cpp (não recriá-las) e rodar os
+  testes de vetor conhecido contra o ggml.
+- **Q4_0_4_4, Q4_0_4_8, Q4_0_8_8 (GPU):** reordenações de bloco
+  específicas de CUDA; o próprio ggml removeu o suporte a elas em
+  arquivos GGUF. Mesmo tamanho de bloco do Q4_0 (18 bytes / 32
+  valores), só o layout interno muda — por isso o tamanho está na
+  tabela e o parser aceita o arquivo, mas o carregador recusa com o
+  motivo.
+- **Q4_2, Q4_3 (removidos):** existiram no ggml antigo e foram
+  removidos; nenhum conversor atual os emite. Ficam no enum só para
+  o parser reconhecer o número e recusar com o motivo em vez de
+  "tipo desconhecido".
+- **Nenhum backend novo, nenhum modelo grande baixado** (mesma regra
+  das versões anteriores).
+
+### 8.4 Testes e validação (resultados observados)
+
+- **Build do zero** (Release, `-Wall -Wextra`, `LUNA_BUILD_TESTS=ON`):
+  0 erros, 0 warnings.
+- **Testes unitários** (`./build/luna_testes`): **228 verificações,
+  0 falhas** (eram 122 na 1.2.0; +106 novas). Para CADA tipo novo:
+  tamanho do bloco, valores por bloco, `row_bytes` e um vetor de
+  dequantização com valores calculados à mão a partir do ggml
+  (ex: Q3_K com as 16 escalas de 6 bits = 33, `dl = 1`; TQ2_0 com
+  `qs[0]=0xE4` dando -1, 0, +1, +2; NVFP4 com escala UE4M3 0x40
+  dando 1.0; F8_E4M3 com 0x38=1.0 e 0x01=2^-9). Tipos sem suporte:
+  tamanho certo, `get_dequant == nullptr` e motivo em pt-BR
+  presente. A fonte de cada valor esperado está comentada no teste.
+- **GGUFs sintéticos** (`gerar_gguf_teste.py --tipo`, arquivos em
+  `/tmp`, apagados depois): `validate` deu **OK nos 19 tipos
+  suportados** (Q4_1, Q5_1, Q8_1, Q2_K, Q3_K, Q8_K, BF16, Q1_0,
+  Q2_0, IQ4_NL, IQ4_XS, TQ1_0, TQ2_0, MXFP4, NVFP4, F8_E4M3, I8,
+  F64, F16) e **recusou com o motivo** IQ2_XXS e Q4_0_4_4.
+- **`run` com GGUF sintético Q8_1:** gera 115 tokens sem crash
+  (texto sem sentido, como esperado — pesos zerados, sem treino);
+  prova que o caminho de inferência funciona com um tipo novo.
+- **Sem regressão nos modelos locais reais:**
+  - `validate models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`: OK
+    (qwen2, 290 tensores, tokenizer BPE, 0 descartados).
+  - `validate models/mini-gpt-teste.gguf`: OK (gpt2, 77 tensores).
+  - `run` Qwen2.5 em português ("Explique o que é recursão em uma
+    frase"): 40 tokens, resposta correta em português.
+- **Versão:** `luna-lite 1.3.0` (`--version`, README, esta seção).
+
+## 9. Execução automática por seleção de modelo e busca de modelos — versão 1.4.0 (2026-12-05)
+
+Pedido do Sergio: "Faça ele tem executarão automática por seleção de
+modelos e procurar os modelos a luna.cpp tem um comando de execução
+que visualizar todos arquivos a procurar por modelos no termux".
+
+### 9.1 Limite de escopo — o scan é SÓ para encontrar modelos
+
+Esclarecimento do Sergio que vale como limite: o scan procura e
+encontra modelos (`.gguf`) — nada mais. Ele **não** acessa todos os
+diretórios do Android, **não** varre o sistema de arquivos inteiro e
+**não** lê outros tipos de arquivo. O que ele faz:
+
+- procura **somente arquivos com extensão `.gguf`**;
+- **somente** nestas pastas: `./models/`, pasta atual, `~/models`,
+  `~/.luna/models`, `~/Download`, `~/storage/downloads`,
+  `/sdcard/Download`, `/storage/emulated/0/Download`, `$LUNA_MODELS_DIR`
+  (se definida) e a pasta passada como argumento;
+- até **3 níveis** de pasta pra dentro de cada raiz;
+- de cada `.gguf` lê **só o cabeçalho** (via mmap, como o `discover_models`
+  já fazia): nome, tamanho, arquitetura e suporte — o suficiente para
+  mostrar na lista;
+- pasta inexistente ou sem permissão é pulada sem travar
+  (`skip_permission_denied`, verificação de existência antes de varrer);
+- no máximo 1000 arquivos; passado disso, devolve o que achou.
+
+Não é acesso geral ao Android: o scan não abre fotos, áudios,
+documentos, mensagens nem nenhuma pasta fora da lista acima.
+
+### 9.2 O que foi implementado
+
+- **Novos comandos** (`src/main.cpp`):
+  - `luna scan [pasta...]` — procura `.gguf` nas pastas de modelo e
+    lista numerado (nome, tamanho, arquitetura, suporte, caminho).
+  - `luna procurar [pasta...]` — alias em pt-BR, mesmo comportamento.
+  - `luna auto [-m <modelo>]` — escolhe o modelo e pergunta o que
+    você quer; com pergunta digitada, responde uma vez (como `run`);
+    com Enter vazio, abre o chat com o modelo escolhido.
+  - `luna models --all` / `luna models --scan` — o `models` de sempre,
+    mas usando o scan completo. Sem flag, mantém o comportamento
+    antigo (só a pasta passada ou `./models/`), para não quebrar
+    scripts.
+- **Seleção automática** (`run`/`chat` sem modelo): `luna run` sem
+  argumentos (ou só com opções) e `luna chat` sem `-m` varrem as
+  pastas de modelo, mostram a lista numerada e executam o modelo
+  escolhido automaticamente. A escolha aceita o **número** da lista
+  ou o **nome parcial** (sem diferenciar maiúsculas/minúsculas).
+  Com **1 modelo só**, ele é escolhido direto (com mensagem dizendo
+  qual). Sem modelo nenhum, avisa em pt-BR onde colocar os `.gguf`.
+- **Núcleo em `src/models.cpp` / `include/luna/models.h`** (reutilizável
+  e testável): `default_model_dirs()`, `scan_models(roots, max_depth)`,
+  `scan_models_default()` e `select_model_by_input()` (número ou nome
+  parcial; ambíguo/nada não resolve, devolve os candidatos). O
+  `discover_models()`/`resolve_model_path()` de antes continua igual
+  (o `run`/`chat` com nome parcial funciona como sempre).
+- **Sem travar em modo não-interativo:** a leitura da escolha usa
+  `poll()` com 1 s de espera quando stdin não é terminal — pipe/script
+  vazio mostra a lista e sai (código 1), sem ficar esperando entrada
+  para sempre. Pipe com dados funciona (ex: `echo "2" | luna run`).
+- **`--help` atualizado** com os comandos novos e o limite do scan.
+- **Termux documentado no README:** onde colocar os `.gguf`, o fluxo
+  `luna scan` → `luna run`/`luna chat` escolhendo pelo número, e as
+  pastas de Download do Android (`~/storage/downloads` depois de
+  `termux-setup-storage`).
+
+### 9.3 Testes e validação (resultados observados)
+
+- **Build do zero** (Release, `-Wall -Wextra`, `LUNA_BUILD_TESTS=ON`):
+  0 erros, 0 warnings.
+- **Testes unitários** (`./build/luna_testes`): **267 verificações,
+  0 falhas** (eram 228 na 1.3.0; +39 novas, `teste_scan_selecao()`).
+  GGUFs mínimos escritos pelo próprio teste (cabeçalho v3, 0 tensores,
+  `general.architecture`): scan em pasta temporária com 4 `.gguf`
+  (qwen2, gpt2, llama, corrompido), arquivo `.txt` ignorado, arquivo
+  no 4º nível fora do limite, pasta vazia/inexistente sem travar,
+  seleção por número (1, 2, 3, fora da lista 0/9/99), por nome parcial
+  ("qwen", "BETA", "llama"), ambíguo (".gguf" bate em 4) e nenhum
+  ("xyz", vazio), e `resolve_model_path` na pasta de teste.
+- **CLI manual (observado):**
+  - `luna scan`: acha os 2 modelos (`Qwen2.5-0.5B Q4_K_M`, 379 MB,
+    qwen2; `mini-gpt-teste.gguf`, 41 MB, gpt2), ambos suportados.
+  - `luna procurar models`: mesmo resultado (alias funciona).
+  - `luna models` (sem flag): mesmo comportamento de antes.
+  - `luna models --all`: mesmo scan do `luna scan`.
+  - `luna scan /tmp/pasta-que-nao-existe`: pasta pulada, sem travar.
+  - `printf '2\nEra uma vez\n' | luna run --max 5 --no-brain`:
+    escolhe o mini-gpt e gera 5 tokens (sem sentido, esperado —
+    pesos aleatórios).
+  - `printf 'mini\nEra uma vez\n' | luna auto --max 5 --no-brain`:
+    escolha por nome parcial, gera 5 tokens.
+  - `printf '2\n/exit\n' | luna chat --no-brain`: abre o chat com o
+    mini-gpt e sai com `/exit`.
+  - `printf '1\nExplique o que e recursao em uma frase, em portugues\n'
+    | luna run --max 20 --no-brain`: escolhe o Qwen2.5 e responde
+    corretamente em português ("Recursão é um conceito usado para
+    repetir partes de uma expressão ou sequência até...").
+  - `printf '' | luna run`: stdin vazio — mostra a lista e sai com
+    código 1 em menos de 10 s, sem travar.
+- **Sem regressão:** `validate` OK nos dois modelos locais
+  (Qwen2.5-0.5B Q4_K_M e mini-gpt-teste.gguf); `run` com nome parcial
+  continua funcionando como antes.
+- **Versão:** `luna-lite 1.4.0` (`--version`, README, esta seção).

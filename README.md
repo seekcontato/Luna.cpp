@@ -1,30 +1,656 @@
-# Luna.cpp
+# luna-lite
 
-Motor experimental de inferência local em C++, desenvolvido para executar modelos GGUF em CPU, inclusive em dispositivos Android com Termux. O objetivo é que o Luna tenha seu próprio motor de inferência, sem depender do llama.cpp como runtime.
+> Versão 1.4.0 — execução automática por seleção de modelo e busca
+> de modelos (`luna scan` / `luna procurar`, `luna auto`, `run`/`chat`
+> sem modelo) (2026-12-05). Ver [MELHORIAS.md](MELHORIAS.md) §9.
+> A 1.3.0 continua documentada lá (§8): todas as quantizações.
+> A 1.2.0 continua documentada lá (§7): `luna families`, sub-versões
+> 1.x/2.x/3.x por família, e famílias reconhecidas mas sem backend
+> (ex: `lfm1`, `qwen` 1.x). Nada da proposta mudou: runtime leve, sem
+> dependências externas de ML.
 
-> **Estado do repositório:** o código-fonte da versão mais recente ainda não foi publicado na branch principal. Esta branch não contém, no momento, uma versão que possa ser compilada ou instalada.
+Runtime de inferência de LLM em C++20 — motor escalar próprio (sem
+dependências externas de ML), roda direto de um arquivo `.gguf`. Pensado
+pra ser fácil de compilar e usar tanto num PC normal quanto num celular
+Android via Termux.
 
-## Estado do desenvolvimento
+Derivado do [luna.cpp](../luna.v5), enxugado: menos arquiteturas (só as
+testadas), sem TUI, com detecção de hardware em tempo de execução em vez
+de flags de build fixas — então o MESMO binário funciona em qualquer
+máquina, sem precisar saber de antemão se o chip suporta alguma extensão
+específica.
 
-- **Inferência textual:** uma cópia de desenvolvimento do Luna executou o modelo TinyStories GPT-2 em GGUF no Termux. Esse teste não comprova compatibilidade com todos os modelos GGUF.
-- **Qwen3.5 texto:** o protótipo separado carregou Qwen3.5 0.8B real no Termux e respondeu corretamente a uma pergunta simples de aritmética, com geração medida em aproximadamente 1 token por segundo. Esse teste inicial não comprova qualidade geral nem compatibilidade com todos os modelos ou quantizações.
-- **Visão:** um encoder experimental foi comparado parcialmente com uma referência numérica usando pesos reais de um modelo visual e dados de imagem sintéticos. Isso não demonstra compreensão de fotos.
-- **Integração multimodal:** existe um protótipo que liga encoder e gerador, mas falta validar o encoder e demonstrar uma descrição de foto com os modelos reais juntos.
+## Arquiteturas suportadas
 
-Esses resultados se referem a cópias de desenvolvimento externas a esta branch; não representam funcionalidades disponíveis para instalação nesta branch.
+| Arquitetura | Família (aceita sub-versões) |
+|---|---|
+| Qwen2 / Qwen2.5 | `qwen2` |
+| Qwen3 | `qwen3` |
+| LFM2 | `lfm2` |
+| LFM3 | `lfm3` ⚠️ nomes de tensor ainda não confirmados contra GGUF real — rode `dump` e confira |
+| GPT-2 | `gpt2` | aceita também modelos GPT-2 pequenos/customizados (ex: MiniGPT, 6 camadas, hidden 384, ctx 128, tokenizer por caractere) — ver "GPT-2 pequeno / MiniGPT" abaixo |
 
-## Próximas etapas
+Cada família aceita todas as sub-versões da mesma linha: `lfm2.1`,
+`lfm2.5`, `qwen2.5`, `qwen3.1`, `lfm3.1`, `gpt2.0`... (separador
+`.`, `_` ou `-` + só dígitos). O luna lê `general.architecture` do
+`.gguf` local e resolve a família — não precisa do nome exato do
+arquivo. Rode `./build/luna families` para ver a lista completa,
+incluindo as famílias que o luna **reconhece mas não roda** (ex:
+`lfm1`, `qwen` 1.x, `llama`, `gemma`): elas aparecem no `validate`,
+no `inspect` e no `models` com o motivo em português, em vez de
+caírem num backend errado. Detalhes em [MELHORIAS.md](MELHORIAS.md) §7.
 
-1. Publicar o código-fonte correspondente à versão mais recente após verificar a integridade do envio.
-2. Ampliar os testes do backend Qwen3.5 real em texto.
-3. Validar o encoder visual e o fluxo completo de imagem até descrição.
-4. Medir uso de memória e desempenho no Termux.
-5. Documentar instalação, modelos compatíveis e limitações com base em testes reproduzíveis.
+(Gemma e Llama ficaram de fora dessa versão enxuta — o Llama tinha um bug
+conhecido de degradação no projeto original e o Gemma nunca foi testado a
+fundo. Dá pra portar de volta se precisar.)
 
-## Documentação anterior
+## Quantizações suportadas
 
-O [relatório técnico](RELATORIO_LUNA_CPP.md) analisa um pacote anterior do Luna.cpp. Ele é histórico e não deve ser interpretado como descrição confirmada da versão mais recente.
+Todos os tipos GGML/GGUF do llama.cpp atual, dequantizados no motor
+escalar (sem dependência externa). Os sufixos `_S`/`_M`/`_L` de nomes
+como `Q4_K_M` são variantes do mesmo tipo `Q4_K` — não são tipos novos.
 
-## Aviso
+| Tipo | Bits/peso | Bloco | Suportado |
+|---|---|---|---|
+| F32 | 32 | 1 | sim |
+| F16, BF16 | 16 | 1 | sim |
+| F64, I64 | 64 | 1 | sim |
+| I8 / I16 / I32 | 8 / 16 / 32 | 1 | sim |
+| F8_E4M3 | 8 | 1 | sim |
+| Q4_0, Q4_1 | 4,5 / 5 | 32 | sim |
+| Q5_0, Q5_1 | 5,5 / 6 | 32 | sim |
+| Q8_0, Q8_1 | 8,5 / 9 | 32 | sim |
+| Q1_0, Q2_0 | 1,125 / 2,25 | 128 / 64 | sim |
+| Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K | 2,625 / 3,4375 / 4,5 / 5,5 / 6,5625 / 9,125 | 256 | sim |
+| IQ4_NL, IQ4_XS | 4,5 / 4,25 | 32 / 256 | sim |
+| TQ1_0, TQ2_0 | 1,6875 / 2,0625 | 256 | sim |
+| MXFP4, NVFP4 | 4,25 / 4,5 | 32 / 64 | sim |
+| IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M | 2,0625–3,4375 | 256 | **não** — precisam das tabelas de grade (codebooks) do ggml, milhares de constantes ainda não importadas; o modelo é recusado com o motivo em vez de rodar errado |
+| Q4_0_4_4, Q4_0_4_8, Q4_0_8_8 | 4,5 | 32 | **não** — reordenação de blocos específica de GPU; o ggml removeu o suporte em arquivos GGUF |
+| Q4_2, Q4_3 | — | — | **não** — tipos removidos do ggml |
 
-O projeto é experimental e não está pronto para produção. Não há garantia de suporte a uma família de modelos apenas porque ela usa GGUF. Modelos e pesos não são distribuídos nesta branch.
+Um modelo com tensor num tipo sem suporte é recusado no `validate`,
+no `run` e no `chat` com o nome do tipo e o motivo em português — nunca
+lido como outro tipo, nunca com tamanho de bloco errado. Detalhes e
+fontes (ggml-quants.c, ggml-common.h) em [MELHORIAS.md](MELHORIAS.md) §8.
+
+## Compilar
+
+Precisa de CMake 3.20+, um compilador C++20 (GCC, Clang ou MSVC) e
+`pthreads` (já vem em qualquer Linux/macOS/Termux; no Windows o CMake
+resolve sozinho).
+
+### PC (Linux, macOS, Windows/WSL)
+
+```bash
+git clone <seu-repo> luna-lite   # ou extrai o zip
+cd luna-lite
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+Binário sai em `build/luna` (ou `build/Release/luna.exe` no Windows com
+Visual Studio generator).
+
+Se quiser espremer um pouco mais de desempenho **na mesma máquina** onde
+vai rodar (não dá pra levar o binário pra outro PC depois):
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DLUNA_NATIVE=ON
+cmake --build build -j
+```
+
+### Android (Termux)
+
+```bash
+pkg install cmake clang make
+cd luna-lite
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
+```
+
+Não precisa de nenhuma flag especial de ARM — o binário detecta sozinho,
+em tempo de execução, se o chip tem a extensão dotprod (acelera matmul
+quantizado) ou não. Em qualquer um dos dois casos funciona; só muda a
+velocidade.
+
+## Usar
+
+Coloque seus `.gguf` em `models/` — a partir daí não precisa mais digitar
+caminho completo, só um pedaço do nome (carregamento inteligente: procura
+em `models/` e na pasta atual, e avisa se tiver mais de um resultado em
+vez de escolher errado por você).
+
+```bash
+./build/luna models
+# n    arquivo                                      tamanho  arch       suportado
+# 1    qwen2.5-0.5b-instruct-q4_k_m.gguf             469 MB  qwen2      sim
+# 2    LFM3-1.7B-Q4_K_M.gguf                        1024 MB  lfm3       sim
+
+### Procurar modelos (`scan`) e escolher pelo número (`auto`)
+
+O `scan` procura **somente arquivos `.gguf`**, nas pastas de modelo
+(`./models/`, pasta atual, `~/models`, `~/.luna/models`, `~/Download`,
+`~/storage/downloads`, `/sdcard/Download`,
+`/storage/emulated/0/Download` e `$LUNA_MODELS_DIR`, se definida),
+até 3 níveis pra dentro, lendo só o cabeçalho do GGUF (nome, tamanho,
+arquitetura, suporte). Ele **não** lê outros tipos de arquivo, **não**
+varre o sistema de arquivos inteiro e **não** acessa diretórios do
+Android fora dessa lista — é só pra encontrar modelos. Pasta
+inexistente ou sem permissão é pulada sem travar.
+
+```bash
+./build/luna scan                 # procura em todas as pastas de modelo
+./build/luna procurar             # mesmo comando, em português
+./build/luna scan ~/Download      # inclui mais uma pasta
+./build/luna models --all         # o `models` de sempre, mas com o scan completo
+```
+
+Sem modelo, o `run` e o `chat` mostram a lista numerada e executam
+automaticamente o que você escolher — pelo número ou pelo nome parcial.
+Com um modelo só, ele é escolhido direto. Sem entrada (pipe/script
+vazio), mostra a lista e sai, sem ficar esperando para sempre.
+
+```bash
+./build/luna run                  # lista os modelos, escolhe o número, pergunta e gera
+./build/luna chat                 # lista os modelos, escolhe o número, abre o chat
+./build/luna auto                 # escolhe o modelo e pergunta o que você quer
+                                  # (Enter vazio na pergunta abre o chat)
+./build/luna auto -m qwen2.5      # pula a escolha, vai direto pra pergunta
+```
+
+### Android (Termux) — fluxo completo
+
+```bash
+pkg install cmake clang make
+cd luna-lite
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
+
+# 1. Baixe um .gguf no celular (navegador ou curl) — ele cai em Download.
+# 2. Procure o modelo:
+./build/luna scan
+# 3. Rode sem digitar caminho nenhum:
+./build/luna run
+#    (digite o número do modelo e a pergunta)
+#    ou, pra conversar:
+./build/luna chat
+```
+
+Os modelos podem ficar em qualquer uma destas pastas (o `scan` acha
+em todas): `models/` dentro da pasta do luna, `~/models`,
+`~/.luna/models`, `~/Download`, `~/storage/downloads` (o Downloads do
+Android, visível no Termux depois de `termux-setup-storage`) ou numa
+pasta sua, apontada por `LUNA_MODELS_DIR` (ex:
+`export LUNA_MODELS_DIR=~/meus-modelos`).```
+
+O jeito mais simples — um comando só, uma pergunta, uma resposta:
+
+```bash
+./build/luna run qwen2.5 "explica o que é recursão em uma frase"
+```
+
+Isso mostra, em `stderr`, **uma linha por token conforme ele é gerado**
+(não um resumo médio no final, e não redesenhando a mesma linha por cima
+— cada token vira uma linha nova, então nunca embaralha com o texto que
+tá saindo em `stdout`):
+
+```
+  [  1] "Rec"              312ms   (media ate aqui: 3.2 tok/s)
+  [  2] "urs"               89ms   (media ate aqui: 5.0 tok/s)
+  [  3] "ão"                 71ms   (media ate aqui: 6.1 tok/s)
+```
+
+Quer o resultado direto num arquivo em vez de no terminal?
+
+```bash
+./build/luna run qwen2.5 "escreve um poema sobre o cerrado" --out poema.txt
+```
+
+Conversa contínua (mantém histórico até você sair ou limpar):
+
+```bash
+./build/luna chat -m qwen2.5
+# comandos dentro do chat: /exit /clear /temp 0.9 /max 100 /save arquivo.txt
+```
+
+### Servidor web — chat pelo navegador, com streaming de verdade
+
+```bash
+./build/luna serve -m qwen2.5 --port 8080
+```
+
+Abre `http://localhost:8080` no navegador — do mesmo PC/celular que está
+rodando, ou de **outro** aparelho na mesma rede Wi-Fi (ex: servidor
+rodando no Termux do celular, acessando do navegador do notebook, ou o
+contrário). Página em HTML/JS puro, sem build step, sem dependência de
+internet.
+
+O texto aparece token a token conforme é gerado (HTTP chunked transfer
+encoding de verdade, não um JSON único no final) — junto com o tempo real
+de cada token e a velocidade média atualizando ao vivo, no estilo do
+DeepSeek/ChatGPT.
+
+API por trás, se quiser integrar com outra coisa — a resposta é um
+stream de linhas JSON (ndjson), uma por token:
+
+```bash
+curl -N -X POST http://localhost:8080/api/generate \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"ola", "max_tokens":30}'
+# {"type":"token","text":"Ol","n":1,"dt_ms":210,"tok_per_s":4.8}
+# {"type":"token","text":"á","n":2,"dt_ms":140,"tok_per_s":5.7}
+# ...
+# {"type":"done","text":"Olá! Como posso ajudar?","tokens":7,"elapsed_s":1.2,"tok_per_s":5.8}
+
+curl http://localhost:8080/api/models
+```
+
+(`-N` desliga o buffer do próprio `curl` — sem ele, dá pra não ver o
+efeito incremental mesmo o servidor mandando certo.)
+
+`save_as` (ou o botão "salvar última resposta" na página) grava a
+resposta em `outputs/<nome>` — nome sanitizado, sem `/` nem `\`, então
+não dá pra escrever fora dessa pasta.
+
+Sem `-m`, o `serve` pega o primeiro `.gguf` que achar em `models/`
+automaticamente.
+
+Conferir se um `.gguf` é compatível antes de tentar rodar:
+
+```bash
+./build/luna inspect qwen2.5
+```
+
+Isso também mostra quanta RAM está livre no aparelho agora, pra você
+comparar com o tamanho do modelo antes de tentar carregar.
+
+Debug fino — lista toda chave de metadata e todo tensor do arquivo (útil
+pra conferir uma arquitetura nova contra o que o backend espera):
+
+```bash
+./build/luna dump modelo.gguf
+./build/luna dump modelo.gguf attention   # filtra só o que contém "attention"
+```
+
+## Validar um modelo antes de rodar
+
+```bash
+./build/luna validate models/mini-gpt-teste.gguf
+# GGUF: ok (gpt2, 41.1 MB, 77 tensores, 14 metadados)
+# backend: ok (mini-gpt-teste, vocab=101, ctx max=128)
+# tokenizer: modo por caractere, vocab=101, texto de teste -> 82 tokens, 0 descartado(s)
+# tokenizer: decode == original? SIM
+# quantizacao: ok (0 tensor(es) sem suporte)
+# resultado: OK
+```
+
+O `validate` carrega o GGUF, verifica a arquitetura, os tensores
+essenciais, a quantização e faz um round-trip do tokenizer com um texto
+em português com acentos ("ação, coração, não, você, lá"). Se algum
+caractere for descartado na codificação, ele avisa — é o tipo de
+problema que, antes, só aparecia como texto errado na geração.
+
+## GPT-2 pequeno / MiniGPT
+
+O MiniGPT (6 camadas, 6 heads, embedding 384, contexto 128, ~10,7M
+parâmetros, treinado em português com Dom Casmurro) usa tokenizer **por
+caractere, sem merges**. O luna detecta isso (merges vazio => modo por
+caractere) e codifica cada caractere UTF-8 como um token — "ação" vira
+a-ç-ã-o, sem perder os acentos. Se o GGUF trouxer merges, o luna valida
+que todo token produzido por um merge existe no vocab e desfaz os
+merges problemáticos em vez de descartar o texto em silêncio.
+
+Regras que o backend GPT-2 impõe na carga (antes, esses casos geravam
+lixo sem erro):
+- `attn_qkv` precisa ser fundido (Q+K+V) e `ffn_up`/`ffn_down` precisam
+  existir em todas as camadas — é o formato do `convert_hf_to_gguf.py`;
+- `embedding_length` precisa ser múltiplo de `attention.head_count`;
+- contexto entre 1 e 32768 tokens; o KV cache é recusado se pedir mais
+  de 512M de floats (metadata mentirosa);
+- pesos quantizados só valem se a dimensão de entrada for múltiplo do
+  bloco de quantização; para o MiniGPT (hidden 384), prefira **F32 ou
+  F16** no GGUF — Q4_K_M com hidden 384 não é múltiplo de 256 e o
+  caminho rápido é desativado (o caminho genérico funciona, mais lento).
+
+Com contexto 128, o luna usa prompt de sistema vazio e formato de
+texto cru (sem "Usuario:/Assistente:"): o prompt de sistema completo
+tem ~180 caracteres, mais que a janela inteira num tokenizer por
+caractere. O modelo foi treinado em texto corrido, então texto cru
+também é o formato mais fiel ao treino.
+
+### GGUF de teste (pesos aleatórios, não treinado)
+
+```bash
+python3 tools/gerar_gguf_teste.py   # gera models/mini-gpt-teste.gguf (41 MB)
+python3 tools/gerar_gguf_teste.py --tipo Q8_1 --saida /tmp/teste-q8_1.gguf
+./build/luna validate /tmp/teste-q8_1.gguf
+./build/luna run models/mini-gpt-teste.gguf "Era uma vez" --max 20 --temp 0.8 --no-brain
+./build/luna verify models/mini-gpt-teste.gguf
+./build/luna bench models/mini-gpt-teste.gguf
+```
+
+A geração sai sem sentido (pesos aleatórios, semente fixa) — o teste é
+do caminho (carregar, tokenizar, rodar, verificar), não da qualidade.
+Para exportar o MiniGPT treinado de verdade, use
+`tools/exportar_minigpt_para_gguf.py` (ele valida o tokenizer antes de
+escrever o GGUF e falha listando os tokens que faltam, em vez de gerar
+um arquivo que trava na carga — foi esse o erro "Token 'Â' out of
+vocabulary" no Colab).
+
+## Ajustando desempenho
+
+### Prefill em lote (Qwen3)
+
+O prefill é o trabalho de processar o prompt antes de gerar a resposta. Na
+versão anterior isso era feito **um token por vez**: cada token do prompt
+causava uma leitura completa do modelo inteiro da RAM. Com 91 tokens de
+prompt, o modelo (216 MB só nas camadas) era lido 91 vezes — por isso o
+`[ctx] contexto pronto em 46.5s` no celular.
+
+Agora os tokens são processados **em lote** (32 por vez, ajustável):
+
+- o peso é lido da RAM **uma vez por lote**, e reaproveitado pelos 32 tokens;
+- a cabeça de projeção (151936 × 1024 = 155 milhões de MACs por token, ~29%
+  do custo do modelo) é calculada **só para o último token do lote** — antes
+  era calculada 91 vezes sem ninguém usar o resultado;
+- o prompt do sistema é reprocessado em lote também.
+
+```bash
+LUNA_BATCH=32 ./build/luna run modelo.gguf "..."   # padrão
+LUNA_BATCH=1  ./build/luna run modelo.gguf "..."   # modo antigo (1 token/vez)
+```
+
+### KV cache sob demanda
+
+O KV cache era um `std::vector<float>` de `n_layers × 2048 × KV × 2`
+— **448 MB** alocados e zerados no start, e outros 448 MB zerados a cada
+`reset()` da janela (todo `rebuild_context`, todo `/clear`, toda troca de
+sessão). Num celular com 1 GB livre isso sozinho já jogava o modelo no swap.
+
+Agora o cache:
+
+- é **f16** por padrão (metade do tamanho, metade do tráfego de memória);
+- **cresce em blocos de 128 posições**, conforme a conversa cresce — 0 MB no
+  start, ~34 MB com 300 tokens de conversa, 235 MB só se a janela encher;
+- o `reset()` **não zera mais nada** (as posições são sobrescritas na
+  próxima janela).
+
+```bash
+LUNA_KV_F16=0 ./build/luna run modelo.gguf "..."   # KV em f32 (igual ao original)
+```
+
+### Conferindo se o lote bate com o caminho antigo
+
+```bash
+./build/luna verify modelo.gguf --text "sua pergunta aqui"
+# max |dlogit| : 0   (media 0)
+# top-1 igual  : SIM
+# resultado    : OK
+```
+
+O `verify` roda os mesmos tokens pelos dois caminhos (um a um e em lote) e
+compara os logits. Também serve de benchmark: mostra o tempo dos dois.
+
+### `bench` mostra os dois caminhos
+
+```bash
+./build/luna bench modelo.gguf
+# threads=4  prefill(1x1) 2.9 tok/s  prefill(lote) 7.4 tok/s  decode 3.1 tok/s
+#   prefill: 14.4s (1x1) -> 5.6s (lote)  = 2.6x mais rapido
+```
+
+### Thread pool e outras opções
+
+Celulares são big.LITTLE (ex: Helio G80 = 2 núcleos rápidos + 6 lentos) e o
+trabalho é dividido igualmente entre as threads, então usar *todos* os
+núcleos pode ficar **mais lento** que usar só alguns. Em ARM o padrão é 4
+threads. Meça no seu aparelho:
+
+```bash
+for t in 2 3 4 6 8; do LUNA_THREADS=$t ./build/luna bench qwen3; done
+# threads=4  prefill 2.9 tok/s  decode 3.1 tok/s  (Qwen_Qwen3 0.6B)
+```
+
+e deixe o melhor fixo (`export LUNA_THREADS=4` no `~/.bashrc`).
+
+**Qwen3 e o `<think>`:** por padrão o pensamento fica desligado (o prompt
+abre com um bloco `<think>` vazio, como o template oficial faz com
+`enable_thinking=false`) — senão ele gasta centenas de tokens "pensando" em
+inglês antes de responder. `--think` (ou `/think on` no chat) liga; o
+raciocínio é mostrado mas não vai pro histórico nem pro cérebro.
+
+**Prompt do sistema:** o prompt inicial é reprocessado a cada início de
+conversa, então cada token dele é latência. O padrão agora é curto; as
+variantes:
+
+```bash
+LUNA_SYS_PROMPT=full ./build/luna chat -m modelo   # versão verbosa (com a identidade do modelo)
+LUNA_SYS_PROMPT="Você é um assistente útil." ./build/luna chat -m modelo   # prompt próprio
+```
+
+
+```bash
+LUNA_THREADS=4 ./build/luna run modelo.gguf "..."
+```
+
+Sem essa variável, usa `min(núcleos_da_CPU, 4)` em ARM e `min(..., 8)` em PC. Num Android que esquenta
+fácil, vale testar com menos threads que o total de núcleos — geração
+constante com throttle térmico costuma ser mais lenta no fim das contas
+do que um número de threads mais conservador.
+
+**Nota sobre compilar fora do Termux:** o kernel `dotprod` (o caminho rápido
+do Q4_K) usa `__attribute__((target("dotprod")))`, que o **Clang** aceita
+mas o **GCC** rejeita ("target specific option mismatch"). No Termux (Clang)
+funciona; se for compilar no PC com GCC, use
+`-march=armv8.2-a+dotprod` ou compile sem o caminho dotprod.
+
+## Sobre "rodar tipo difusão"
+
+Modelos de difusão (Mercury, LLaDA, Dream) não são uma configuração de
+velocidade — são um jeito **diferente de treinar o modelo desde o
+início**, que gera o texto inteiro em paralelo e vai refinando, em vez de
+token por token. Não dá pra pegar um checkpoint autoregressivo (Qwen2,
+LFM2, LFM3, GPT-2 — todos os que esse projeto suporta) e fazer ele rodar
+"como difusão" depois de pronto; são famílias de modelo incompatíveis
+desde o treino. Os modelos de difusão abertos que existem hoje também são
+maiores (7B+) que o que cabe confortavelmente no seu hardware. Por isso
+esse projeto não tem um "modo difusão" — seria cosmético, não real.
+
+O que de fato ajuda velocidade, dentro do que já existe aqui: reuso de
+KV cache entre turnos (não reprocessa a conversa inteira a cada mensagem),
+aceleração via dotprod quando o chip suporta (detectado em runtime, ver
+seção do `sdot.cpp`), e ajustar `LUNA_THREADS`. Quantização mais agressiva
+(Q4_0 em vez de Q4_K_M, por exemplo) também tende a rodar mais rápido —
+com alguma perda de qualidade — se quiser testar.
+
+## Cérebro, sessões e contexto "sem limite"
+
+Dois problemas diferentes, duas soluções diferentes:
+
+**1. O modelo precisa saber quem ele é.** Ao carregar um `.gguf`, o luna lê
+do próprio arquivo o nome, a arquitetura, o número de parâmetros (soma dos
+tensores), a quantização dominante e o contexto de treino, e coloca isso no
+system prompt. Perguntar "quem é você?" passa a ser respondido com dados
+reais, não com o que o modelo acha que é. `luna about qwen2.5` ou `/quem`
+no chat mostram a mesma ficha.
+
+**2. Contexto de 1 milhão de tokens não existe de verdade num celular.**
+O KV cache cresce com cada token (Qwen2.5-0.5B: ~24 KB por token, ou seja
+~24 GB para 1 M) e cada token novo custa mais que o anterior. Em vez de
+fingir uma janela gigante, o luna-lite usa um **cérebro externo**:
+
+- Toda conversa e todo fato vão pra disco (`~/.luna/brain/memories.jsonl`,
+  só-acrescenta, sem limite prático — testado com 200 mil lembranças: busca
+  em <1 ms, reabrir em ~0,7 s).
+- A cada mensagem, as lembranças mais relevantes (BM25 por palavras, com
+  acento e plural normalizados) são buscadas e entregues ao modelo entre
+  `[Lembrancas relevantes]`. A busca é **lexical, não semântica**:
+  "cachorro" acha "cachorro", não "pet".
+- Frases como "lembre que ...", "meu nome é ...", "eu moro ..." viram
+  *fatos* de maior importância automaticamente. `/lembrar texto` grava na mão.
+- Quando a janela enche, os turnos mais antigos **saem da janela, não da
+  memória**: continuam na sessão e no cérebro e voltam por busca quando
+  forem relevantes. Antes o chat zerava tudo em 1024 tokens (e passava do
+  limite do LFM2, que só tem 512).
+- **Custo honesto:** compactar exige reprocessar a janela, e este motor não
+  faz prefill em lote — no celular pode levar dezenas de segundos de vez em
+  quando. `--ctx N` controla o tamanho da janela (padrão 2048, limitada pelo
+  KV cache de cada modelo).
+
+Sessões são conversas com nome, salvas em disco, que continuam de onde
+pararam:
+
+```bash
+./build/luna chat -m qwen2.5 --session trabalho   # retoma a sessão "trabalho"
+./build/luna sessions                             # lista as salvas
+./build/luna brain search "senha wifi"            # consulta o cérebro de fora do chat
+./build/luna brain add "o servidor de testes é o 192.168.0.10"
+./build/luna chat -m qwen2.5 --no-brain           # uma execução sem memória
+```
+
+`/clear` apaga a conversa atual mas **não** o cérebro. A memória é
+compartilhada entre sessões; mude o lugar com `--brain DIR` ou
+`LUNA_BRAIN_DIR`. O servidor web usa a sessão `web` e mostra a identidade,
+o histórico e as lembranças na própria página (`/api/identity`,
+`/api/history`, `/api/brain`).
+
+Limite conhecido: um modelo de 0,5B usa mal as lembranças que recebe — o
+cérebro entrega o contexto certo, mas a qualidade da resposta continua
+limitada pelo modelo.
+
+## Carregamento inteligente
+
+Antes de carregar, `luna` lê a RAM disponível do sistema (`/proc/meminfo`
+em Linux/Android, `sysctl` em macOS, `GlobalMemoryStatusEx` em Windows) e
+avisa se o modelo + uma margem de segurança não cabem confortavelmente —
+sem travar automaticamente (quantização e mmap fazem o tamanho em disco
+não ser 1:1 com RAM residente), só pra você não ficar no escuro quando a
+geração ficar lenta de repente (sinal clássico de swap).
+
+Resolução de nome também é "inteligente" no sentido de não forçar você a
+saber o caminho exato: `run`/`chat`/`serve` aceitam um pedaço do nome do
+arquivo, procuram em `models/` e na pasta atual, e — importante — se
+baterem com mais de um arquivo, mostram as opções em vez de escolher uma
+ao acaso.
+
+## Por que nenhuma flag de `-march` é forçada
+
+A versão anterior deste projeto compilava qualquer build ARM64 assumindo
+que o chip tinha a extensão `dotprod` do ARMv8.2 — o que não é garantido
+(alguns SoCs de entrada não têm). Isso causava `SIGILL` (crash sem
+mensagem nenhuma) em hardware sem essa extensão.
+
+Aqui, o código que usa `dotprod` (`src/sdot.cpp`) é compilado com um
+atributo de `target` por função, não pela flag global de build — então
+compila em qualquer build ARM64 sem exigir nada do `-march`, e decide em
+**tempo de execução**, lendo a capability real do chip
+(`getauxval(AT_HWCAP)`), se usa essa aceleração ou cai no caminho
+genérico (mais lento, sempre correto). Resultado prático: você compila
+uma vez, roda em qualquer aparelho.
+
+## Testes
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DLUNA_BUILD_TESTS=ON
+cmake --build build -j
+./build/luna_testes   # row_bytes, dequantização com cauda, fp16,
+                      # todas as quantizações (tamanho, bloco e vetor
+                      # de dequantização por tipo), tokenizer por
+                      # caractere e BPE, sampler, cérebro/BM25 e GGUF
+                      # corrompido
+```
+
+## Estrutura
+
+```
+include/luna/      headers (um por arquitetura + infra compartilhada)
+src/
+  gguf.cpp          parser do formato .gguf (mmap, sem dependências)
+  quant.cpp         dequantização de todos os tipos GGML (F32/F16/BF16,
+                      Q4_0..Q8_1, Q2_K..Q8_K, Q1_0/Q2_0, IQ4_NL/IQ4_XS,
+                      TQ1_0/TQ2_0, MXFP4/NVFP4, F8_E4M3, I8..I64, F64;
+                      IQ com grade e variantes de GPU reconhecidos, sem
+                      suporte, com motivo em pt-BR)
+  sdot.cpp          matmul quantizado acelerado (dotprod com fallback)
+  simd.cpp          rmsnorm/softmax/dot — NEON em ARM, escalar em x86
+  tokenizer.cpp     BPE
+  sampler.cpp       top-k/top-p/temperatura/repeat-penalty
+  pool.cpp          thread pool simples
+  sysinfo.cpp       RAM disponível (Linux/Android/macOS/Windows)
+  models.cpp        descoberta de .gguf + resolução de nome parcial,
+                      scan de modelos (só .gguf, pastas de modelo, até
+                      3 níveis) + seleção por número/nome parcial
+  engine.cpp        motor de chat compartilhado: identidade, contexto, recall (CLI + web)
+  brain.cpp         cérebro (memória em disco + busca BM25) e sessões
+  httpserver.cpp     servidor HTTP embutido (sockets puros) + página de chat
+  factory.cpp       registro de arquiteturas, roteamento por família
+  main.cpp          CLI: run, chat, auto, scan/procurar, serve, about, brain, sessions, models, inspect, dump, tokenize, validate
+  backends/<nome>/  um backend por arquitetura (forward pass escalar)
+tools/
+  gerar_gguf_teste.py              GGUF GPT-2 mínimo do MiniGPT (pesos aleatórios, sem torch)
+  exportar_minigpt_para_gguf.py   exporta o .pt treinado para GGUF, com validação do tokenizer
+tests/
+  teste_unidade.cpp   testes unitários (ver "Testes" acima)
+```
+
+## Versionamento por família
+
+Cada backend serve uma família de arch, não só um nome exato — `lfm2`
+cobre `lfm2`, `lfm2.1`, `lfm2.2`...; `qwen2` cobre `qwen2`, `qwen2.5`...
+Ver `arch_family()` e a tabela de famílias em
+`include/luna/backend.h` — ela é a única fonte de verdade sobre qual
+arch roda com qual backend. Isso só é seguro enquanto a sub-versão
+mantém o mesmo layout de tensores; um point release que mude a
+arquitetura de verdade precisa de família nova.
+
+O contrário também é regra: uma família só é mapeada para um backend
+quando o layout é comprovadamente o mesmo. `lfm1` não cai no backend
+`lfm2` (geração anterior, arquitetura diferente) e `qwen` (1.x) não cai
+no `qwen2` (MHA+bias+LogN em vez de GQA+YaRN) — as duas são
+reconhecidas, mas sem backend, e o `validate`/`run` dizem isso em
+português em vez de gerar lixo. Ver [MELHORIAS.md](MELHORIAS.md) §7.
+
+## Adicionar uma arquitetura nova
+
+1. `include/luna/<nome>.h` + `src/backends/<nome>/<nome>_backend.cpp`
+   (implementa `IArchBackend` — ver qualquer backend existente como
+   referência, `qwen2` é o mais simples)
+2. Registra em `src/factory.cpp`
+3. `cmake --build build` — o `CMakeLists.txt` já faz glob automático de
+   `src/backends/*/*.cpp`, não precisa editar nada nele
+
+## Correções aplicadas sobre a versão com prefill em lote
+
+- `forward_batch` do Qwen3 agora divide lotes maiores que `MAX_BATCH` (32). Antes,
+  `LUNA_BATCH` entre 33 e 64 (ou `luna verify --text` com texto longo) escrevia fora dos
+  buffers (estouro de heap, achado com AddressSanitizer). O teto de `LUNA_BATCH` é 32.
+- `fp32_to_fp16` trunca → arredonda (IEEE, par mais próximo). A versão antiga errava ~50% dos
+  valores, sempre para baixo (viés de -0,035%); agora 0 divergências contra o numpy em 700 mil
+  valores. Importa porque o KV cache em f16 usa essa função em todo token.
+- O prompt de sistema padrão voltou a incluir arquitetura, tamanho e quantização do modelo.
+- `general.size_label` (ex: "0.6B"), quando existe no GGUF, aparece na ficha e no prompt; a
+  soma dos tensores pode contar embeddings duplicados e mostrar mais que o tamanho real.
+
+## Mudanças desta revisão
+
+- **Famílias de arquitetura:** `arch_family()` agora aceita qualquer versão da família
+  (`qwen2`, `qwen2.5`, `qwen2_5`, `lfm2.5`, ...; digitos colados como `qwen35` NAO casam: e o Qwen3.5, outra arquitetura). Variantes com letras
+  (`qwen2moe`, `qwen2vl`) continuam fora de propósito: são arquiteturas diferentes.
+  Para uma família nova, basta incluí-la em `kFamilies` em `include/luna/backend.h`.
+- **Velocidade:** novo `src/fastmm.cpp` com kernels int8 para Q4_K, Q5_0, Q6_K e Q8_0
+  (antes só Q4_K/Q5_0/Q8_0 e só em ARM com dotprod). No x86 há despacho
+  AVX-512/AVX2 em tempo de execução. O fallback SIMD fora do NEON agora vetoriza.
+  Thread pool sem cópia de `std::function` e com trabalho em blocos.
+  Qwen2: RoPE com tabelas, atenção sem alocação (e paralela em contexto longo),
+  prefill em lote (até 32 tokens por vez, `LUNA_BATCH=1` volta ao modo antigo) calculando o LM head
+  só no último token, `reset()` não zera mais o KV cache.
+- **Robustez:** parser GGUF não derruba mais o programa com arquivo corrompido;
+  `--temp 0` agora é guloso de verdade; `/temp` e `/max` sem argumento não leem fora da string.
+- **Qwen2, prefill em lote:** o prompt é processado em blocos de até 32 tokens, lendo cada
+  linha de peso uma vez por bloco (antes, o modelo inteiro era relido a cada token).
+  `LUNA_BATCH=1` volta ao modo token a token. Resultado idêntico ao modo antigo nos testes.
+- **Chat legível:** a linha de depuração por token (tempo e média) agora só aparece com
+  `LUNA_TRACE=1`; o resumo final (`[inf] N tokens em ...`) fica em linha própria.
+- **Lembranças:** `LUNA_RECALL=0` desliga a injeção de lembranças do cérebro na mensagem
+  (`LUNA_RECALL=1` limita a uma). Padrão: 3.

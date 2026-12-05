@@ -1,0 +1,6 @@
+build/
+*.gguf
+models/*
+!models/.gitkeep
+outputs/
+tools/__pycache__/
