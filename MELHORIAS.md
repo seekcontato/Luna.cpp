@@ -2153,3 +2153,220 @@ LUNA_GPU_GEMV=1 ./build/luna bench Qwen2.5-0.5B
 # Para mexer no limiar sem rebuildar (em MACs; padrao 8M):
 LUNA_GPU_MIN_MACS=2000000 ./build/luna bench Qwen2.5-0.5B
 ```
+
+## 19. GPU corrigida de verdade: 1 submit por forward, GEMV sem shared, Q4_K reempacotado — versão 1.6.2 (2026-12-05)
+
+O teste no celular mostrou que o tiling da 1.6.1 **não** resolveu:
+prefill em lote na GPU 4,73 tok/s contra 13,03 tok/s da CPU, no
+Qwen2.5-0.5B. O Sergio pediu pesquisa para corrigir — relatório
+completo em `../research_notes/mali-g52-vulkan-gemm-slow-20261205-2327/report.md`
+(Arm Mali Best Practices + Chips and Cheese + llama.cpp #9464).
+A 1.6.2 aplica as correções do relatório, nesta ordem, e documenta
+o que foi medido aqui e o que só se confirma no celular.
+
+### 19.1 O diagnóstico antes da correção (medido no código, 1.6.1)
+
+- **~169 submits + waits + fences por token de decode** no
+  Qwen2.5-0.5B (24 camadas × 7 matmuls + LM head), e 168 por chunk
+  de prefill: cada `gpu_matmul` fazia 1 submit + 1 wait + 1 fence
+  + 1 update de descritores + 1 readback da saída. Com 5–10 µs
+  de overhead por submit no driver Mali, só o overhead já passa
+  de 1 ms por token — antes de qualquer conta.
+- **O shader com tiling era o pior possível para a Mali:** a Mali
+  **não tem memória compartilhada dedicada** — `shared` em Vulkan
+  é RAM do sistema; copiar global→shared só polui o cache, e cada
+  shader core só hospeda **1 workgroup com memória local**. O tile
+  32×8 com 256 threads e barreira por fatia destruía a ocupação
+  (~2 workgroups residentes no MC2, contra ~8–16 que caberiam com
+  workgroups pequenos).
+- **A GPU estava a ~5% do teto de banda:** decode 1,8 tok/s =
+  ~0,72 GB/s de 14,4 GB/s. O problema era overhead, ocupação e
+  dequantização — não a memória.
+- **Contexto externo:** o próprio llama.cpp perde feio no
+  Mali/Android (discussão #9464: CPU 1,5 s vs Vulkan 24 s).
+  Teto realista no G52: ~18 tok/s decode, nunca 10x a CPU.
+
+### 19.2 O que mudou
+
+1. **Um único submit por forward pass (correção 1).**
+   `gpu_matmul_multi(x, n_in, batch, items, n_items)` novo em
+   `include/luna/gpu.h` / `src/gpu.cpp`: os matmuls de um grupo
+   que compartilham a mesma entrada (Q/K/V; gate/up) vão num
+   único command buffer, um único `vkQueueSubmit`, um único fence,
+   com push constants para as formas. Nada de submit/wait/fence
+   por matmul ou por camada. Os backends Qwen2 (prefill e decode),
+   Qwen3 (prefill), LFM2 e LFM3 (decode) agrupam Q/K/V e gate/up
+   e caem para a CPU se o grupo falhar. O GPT-2 já tem QKV fundido
+   num tensor só e não precisou de grupo.
+   - Contadores novos (`GpuStats`, `gpu_stats()`,
+     `gpu_stats_reset()`, `gpu_diag()`): matmuls, grupos,
+     dispatches, submits, waits, updates de descritores, bytes de
+     readback, tempo de host em submit+wait e **tempo de GPU por
+     timestamp queries** (2 queries ao redor dos dispatches).
+     `luna gpu` e `luna gpu bench` mostram o diagnóstico.
+   - `luna gpu bench` ganhou a **comparação soltas vs grupo**
+     (3× Q4_K 1024×1024, lote 8, 10 repetições): mesma matemática,
+     submits diferentes.
+2. **GEMV dedicado para o decode (correção 2).** O shader antigo
+   `shaders/gemm.comp` (tiling 32×8, 256 threads, `shared`,
+   `barrier()` por fatia) foi **apagado**. O novo
+   `shaders/gemv.comp`: 1 linha por workgroup, 64 threads, **sem
+   `shared`, sem `barrier()`**, redução por subgroup
+   (`subgroupAdd`), cargas `uvec4` (128 bits), dequantização em
+   registradores. Duas variantes compiladas da mesma fonte: entrada
+   x em F32 (`kGemvSpv`) e x em FP16 empacotado (`kGemvF16Spv`,
+   `-DX_FP16`, `unpackHalf2x16` — núcleo do GLSL, não precisa da
+   feature `shaderFloat16`).
+3. **Repack do Q4_K no carregamento (correção 3).** O loop quente
+   nunca mais toca o super-bloco nativo de 144 B. Na carga, cada
+   peso Q4_K é convertido uma vez (e guardado em cache na GPU) para
+   o layout coalescido: por linha, `[escalas: ngroups FP16]`
+   `[mínimos: ngroups FP16]` `[nibbles: ngroups*16 B]`, um grupo =
+   32 pesos consecutivos, escala = d·sc (FP16), mínimo = dmin·mn
+   (FP16), byte k do grupo = (peso[2k+1] << 4) | peso[2k]. Novas
+   funções `gpu_repack_q4k` / `gpu_repacked_q4k_row_bytes` e a
+   referência de CPU `gpu_reference_gemm_repacked` (usada nos
+   testes). Arredondamento FP16 das escalas: ~5e-4 relativo.
+4. **Caminho de dados FP16 com acumulação FP32 (correção 4).**
+   A variante FP16-x empacota a entrada em FP16 no host (x zerado
+   até múltiplo de 32 para Q4_K / 4 para F32, sem checagem de
+   limite no loop quente) e o shader acumula em FP32. O resultado
+   foi verificado contra a CPU nas duas variantes (ver §19.3).
+   `LUNA_GPU_F16_X=0` força a variante F32 (diagnóstico).
+5. **Workgroups ≤ 64 threads, buffers persistentes (correção 5).**
+   Workgroup 64 (múltiplo do subgroup do dispositivo — 4 no
+   SwiftShader, 8 ou 16 no Mali), cargas de 128 bits, nenhuma
+   barreira (não há hazard: cada linha é de um único workgroup),
+   pesos e saídas em buffers persistentes em memória unificada,
+   sem map/unmap por token. A instância Vulkan agora pede API 1.1
+   (com fallback para 1.0): as structs de subgroup e de features
+   1.2 só são preenchidas quando a versão pedida é >= 1.1 —
+   `luna gpu` mostrava "subgroup: 0" antes disso e agora mostra o
+   valor real (4 no SwiftShader). `timestampValidBits` passou a
+   ser lido da fila de compute (`VkQueueFamilyProperties`), não
+   dos limites do dispositivo (onde não existe).
+6. **Fallback honesto (correção 6 — decisão).** O decode continua
+   na CPU por padrão (`LUNA_GPU_GEMV=1` reativa o GEMV na GPU) e
+   o prefill em lote continua sendo o único offload padrão. Se o
+   teste no celular mostrar que nem o prefill em lote na GPU
+   supera a CPU, o próximo passo é documentado na §19.5 — não
+   perseguir o gap além disso. Nova válvula:
+   `LUNA_GPU_PREFILL=0` força o prefill na CPU (modo
+   GPU-decode/CPU-prefill para experimento).
+
+### 19.3 Validação (medido aqui — SwiftShader, GPU por software)
+
+Build Release `-Wall -Wextra`: **0 erros / 0 warnings nos dois
+builds** (padrão e `-DLUNA_VULKAN=ON`). ASan/UBSan (build
+`-DLUNA_VULKAN=ON`): limpo. **Testes unitários: 682 checks
+(681 com GPU presente — um check só roda sem GPU), 0 falhas** nos
+dois builds; a 1.6.1 tinha 643/644. Testes novos: referência do
+repack (F32 e Q4_K, vários formatos), política de grupo
+(`gpu_would_offload_multi`, `LUNA_GPU_PREFILL`), stats/diagnóstico
+e `gpu_matmul_multi` com `LUNA_GPU=0` (retorna false sem tocar nas
+saídas).
+
+- **Correção numérica do shader novo vs CPU** (`luna gpu bench`):
+  F32 GPU 0,24 GFLOP/s, max |GPU-CPU| = 4,3e-05 (OK); Q4_K GPU
+  0,13 GFLOP/s, max |GPU-CPU| = 0,0406, relativo 2e-04 (OK —
+  tolerância agora é relativa). O 0,04 absoluto **não é bug no
+  repack**: com `LUNA_GPU_F16_X=0` (x em F32) o Q4_K dá max diff
+  **1,07e-04** — o repack e o shader estão exatos; os 0,04 são o
+  arredondamento FP16 das ativações (~5e-4 por elemento, que
+  cresce com a magnitude da saída — os pesos Q4_K do bench vão
+  até 15, então a saída é ~100x maior que no caso F32). Para
+  referência: a 1.6.1 media 0,08 GFLOP/s nos dois — o shader novo
+  é ~3x mais rápido que o com tiling **no SwiftShader** (onde a
+  barreira é cara); isso não prova nada sobre o Mali, só que o
+  shader antigo era ruim até no software.
+- **Diagnóstico antes/depois (o ponto central da 1.6.2):**
+  20 matmuls soltos = **20 submits**; a comparação de grupo
+  (3× Q4_K 1024×1024, lote 8): **30 submits soltos vs 10 submits
+  em grupo** (3x menos submits, mesma matemática, mesmo
+  max |GPU-CPU|). No SwiftShader o tempo por grupo não mudou
+  (190 ms solto vs 180 ms grupo — o renderizador de software é
+  dominado pelo kernel, o submit é desprezível lá); no Mali o
+  submit é o gargalo, e é isso que o celular vai medir. Timestamp
+  queries funcionam: kernel 1030 ms vs submit+wait 1033 ms no
+  bench (no SwiftShader o wait é o kernel).
+- **Fim a fim no Qwen2.5-0.5B (`luna verify`, 17 tokens):**
+  top-1 igual SIM, resultado OK, nos três modos:
+  - prefill na GPU, decode na CPU (padrão): max |dlogit| 0,49
+    (média 0,070) — mesmo patamar da 1.6.1 (0,44); erro de
+    arredondamento FP16, top-1 não muda;
+  - `LUNA_GPU_GEMV=1 LUNA_GPU_MIN_MACS=1000000` (decode na GPU):
+    max |dlogit| **0,00** — o decode na GPU produz logits
+    bit-idênticos ao prefill em lote na GPU, provando que o
+    caminho GEMV roda de ponta a ponta e bate com o lote;
+  - `LUNA_GPU_PREFILL=0`: OK, top-1 igual.
+  - Tempos no SwiftShader (só para referência, não são do Mali):
+    1x1 na CPU 6,60 tok/s; 1x1 na GPU 1,05 tok/s (software!);
+    lote na GPU 1,95 tok/s.
+- **Sem regressão (build padrão):** `validate` OK em Qwen2.5-0.5B
+  e mini-gpt-teste; `scan` acha os 2 modelos; `run` Qwen2.5 em
+  português OK; `bench` Qwen2.5-0.5B (CPU, nesta VM com pouca RAM):
+  prefill 6,13/7,35 tok/s (1x1/lote), decode 6,44 tok/s.
+- **Bugs achados e corrigidos durante a validação:**
+  `prep_peso` zerava o `ItemPrep` e apagava o ponteiro de saída
+  (segfault no bench — achado pelo ASan); `shaderFloat16` não
+  existe em `VkPhysicalDeviceFeatures` (vive na struct
+  `VkPhysicalDeviceShaderFloat16Int8Features`, via Features2) e
+  `timestampValidBits` não existe em `VkPhysicalDeviceLimits`
+  (vive em `VkQueueFamilyProperties`); a instância pedia API 1.0
+  e o driver não preenchia as structs 1.1+ (subgroup 0).
+- **Versão:** `luna-lite 1.6.2` (`--version`, README, esta seção).
+  Não publicado no GitHub — código pronto só localmente, como pedido.
+
+### 19.4 O que ainda não se sabe (honesto)
+
+- **Se o prefill em lote no Mali ficou mais rápido que a CPU.**
+  Tudo que a 1.6.2 prova aqui é correção e 3x menos submits. O
+  número que importa é o `bench` no celular: GPU 4,73 vs CPU
+  13,03 tok/s na 1.6.1. Se na 1.6.2 o prefill em lote passar dos
+  13 tok/s, a GPU vira útil para prompts longos; se ficar abaixo,
+  vale a §19.5.
+- **Se o decode na GPU (GEMV) ficou mais rápido que a CPU.**
+  O shader novo foi feito para isso (sem shared, sem barreira,
+  subgroup), mas no SwiftShader ele é mais lento que a CPU
+  (1,05 vs 6,60 tok/s) porque o SwiftShader não é o Mali. O
+  teto realista no G52 é ~18 tok/s decode — se o celular medir
+  abaixo dos 8,11 tok/s da CPU, o decode fica na CPU e pronto.
+- **A variante FP16-x vs F32-x no Mali.** No SwiftShader a F32-x
+  é mais rápida (0,34 vs 0,24 GFLOP/s F32; 0,20 vs 0,13 Q4_K)
+  porque o custo do `unpackHalf2x16` e da conversão no host pesa
+  no software. No Mali a FP16-x deve ganhar (menos tráfego), mas
+  só o celular confirma — `LUNA_GPU_F16_X=0` existe para comparar.
+- **O `luna gpu` no celular agora mostra** subgroup (8 ou 16
+  esperado no Mali), `shaderFloat16` e a linha "entrada x: FP16
+  empacotado", além do diagnóstico com submits/waits/kernel.
+
+### 19.5 Decisão (fallback, já valendo)
+
+O padrão da 1.6.2 é: **CPU para decode/chat; Vulkan só para
+prefill de prompt longo** (lote >= 2, >= 8M MACs). Se o teste no
+celular mostrar que nem o prefill em lote na GPU supera a CPU
+(13,03 tok/s na 1.6.1), o passo seguinte é **desligar o offload
+por padrão** (`LUNA_GPU=0` como padrão, GPU só com
+`LUNA_GPU=1`) e documentar que, neste aparelho, a CPU vence —
+não perseguir o gap além disso. A GPU continua disponível para
+experimento (`LUNA_GPU_GEMV=1`, `LUNA_GPU_PREFILL=0`,
+`LUNA_GPU_F16_X=0`, `LUNA_GPU_MIN_MACS=N`).
+
+**Para testar no Termux do Sergio (depois de `git pull` + rebuild):**
+
+```bash
+pkg install vulkan-headers vulkan-loader-android shaderc
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DLUNA_VULKAN=ON
+cmake --build build -j$(nproc)
+./build/luna --version   # tem que mostrar 1.6.2
+./build/luna gpu         # Mali-G52, Vulkan 1.1, subgroup 8 ou 16, disponivel: sim
+./build/luna gpu bench   # F32 e Q4_K na GPU + comparacao soltas vs grupo (30 vs 10 submits)
+./build/luna bench Qwen2.5-0.5B              # com GPU (prefill em lote) — o numero que importa
+LUNA_GPU=0 ./build/luna bench Qwen2.5-0.5B   # so CPU, para comparar (era 13,03 / 8,11)
+# Para experimentar o decode na GPU (GEMV novo):
+LUNA_GPU_GEMV=1 LUNA_GPU_MIN_MACS=1000000 ./build/luna bench Qwen2.5-0.5B
+# Para forcar o prefill na CPU e o decode na GPU (hibrido):
+LUNA_GPU_GEMV=1 LUNA_GPU_MIN_MACS=1000000 LUNA_GPU_PREFILL=0 ./build/luna bench Qwen2.5-0.5B
+# Para comparar a variante de entrada F32 com a FP16:
+LUNA_GPU_F16_X=0 ./build/luna gpu bench
+```

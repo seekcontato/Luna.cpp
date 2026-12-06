@@ -35,13 +35,15 @@ option(LUNA_NATIVE "Compilar com -march=native (só pra uso na mesma máquina)" 
 # Com -DLUNA_VULKAN=ON é preciso ter vulkan-headers + glslangValidator
 # (no Termux: pkg install vulkan-headers vulkan-loader-android shaderc;
 #  no Ubuntu/Debian: apt install libvulkan-dev glslang-tools).
-# O shader (shaders/gemm.comp) é compilado para SPIR-V no build e
-# embutido no binário; em tempo de execução o libvulkan.so é aberto
-# com dlopen (nunca linkado), então o binário sobe normalmente mesmo
-# sem Vulkan instalado — só não usa a GPU. Sem GPU, tudo cai para a
-# CPU em silêncio (ver include/luna/gpu.h). CUDA e OpenCL não são
-# usados: CUDA só existe em NVIDIA (não há no celular) e o OpenCL do
-# fornecedor não é exposto de forma estável para apps Termux — o
+# O shader (shaders/gemv.comp) é compilado para SPIR-V no build e
+# embutido no binário, em DUAS variantes: com a entrada x em FP16
+# empacotado (kGemvF16Spv, usada quando o pipeline sobe) e com x em
+# F32 (kGemvSpv, fallback); em tempo de execução o libvulkan.so é
+# aberto com dlopen (nunca linkado), então o binário sobe normalmente
+# mesmo sem Vulkan instalado — só não usa a GPU. Sem GPU, tudo cai
+# para a CPU em silêncio (ver include/luna/gpu.h). CUDA e OpenCL não
+# são usados: CUDA só existe em NVIDIA (não há no celular) e o OpenCL
+# do fornecedor não é exposto de forma estável para apps Termux — o
 # caminho documentado para GPU no Android é o Vulkan (llama.cpp
 # GGML_VULKAN), que funciona no Mali via libvulkan.so, sem root.
 # -----------------------------------------------------------------------------
@@ -56,21 +58,34 @@ if(LUNA_VULKAN)
   if(NOT GLSLANG_VALIDATOR)
     message(FATAL_ERROR "LUNA_VULKAN=ON precisa do glslangValidator (Termux: pkg install shaderc; Ubuntu: apt install glslang-tools)")
   endif()
-  # shader -> SPIR-V -> header C embutido no binário
-  set(GEMM_SPV ${CMAKE_BINARY_DIR}/gemm.spv)
+  # shader -> SPIR-V -> header C embutido no binário (duas variantes)
+  set(GEMV_SPV ${CMAKE_BINARY_DIR}/gemv.spv)
+  set(GEMV_F16_SPV ${CMAKE_BINARY_DIR}/gemv_f16.spv)
   set(GPU_SPIRV_H ${CMAKE_BINARY_DIR}/gpu_spirv.h)
+  set(GEMV_F16_SPIRV_H ${CMAKE_BINARY_DIR}/gemv_f16_spirv.h)
   add_custom_command(
-    OUTPUT ${GEMM_SPV}
-    COMMAND ${GLSLANG_VALIDATOR} -V ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gemm.comp -o ${GEMM_SPV}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gemm.comp
-    COMMENT "Compilando shader Vulkan (shaders/gemm.comp -> SPIR-V)")
+    OUTPUT ${GEMV_SPV}
+    COMMAND ${GLSLANG_VALIDATOR} -V ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gemv.comp -o ${GEMV_SPV}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gemv.comp
+    COMMENT "Compilando shader Vulkan (shaders/gemv.comp -> SPIR-V, x F32)")
+  add_custom_command(
+    OUTPUT ${GEMV_F16_SPV}
+    COMMAND ${GLSLANG_VALIDATOR} -V -DX_FP16 ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gemv.comp -o ${GEMV_F16_SPV}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gemv.comp
+    COMMENT "Compilando shader Vulkan (shaders/gemv.comp -> SPIR-V, x FP16)")
   add_custom_command(
     OUTPUT ${GPU_SPIRV_H}
-    COMMAND ${CMAKE_COMMAND} -DSPV=${GEMM_SPV} -DOUT=${GPU_SPIRV_H} -DVAR=kGemmSpv
+    COMMAND ${CMAKE_COMMAND} -DSPV=${GEMV_SPV} -DOUT=${GPU_SPIRV_H} -DVAR=kGemvSpv
             -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/spv_to_header.cmake
-    DEPENDS ${GEMM_SPV}
+    DEPENDS ${GEMV_SPV}
     COMMENT "Embutindo SPIR-V no binario (gpu_spirv.h)")
-  add_custom_target(luna_spirv DEPENDS ${GPU_SPIRV_H})
+  add_custom_command(
+    OUTPUT ${GEMV_F16_SPIRV_H}
+    COMMAND ${CMAKE_COMMAND} -DSPV=${GEMV_F16_SPV} -DOUT=${GEMV_F16_SPIRV_H} -DVAR=kGemvF16Spv
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/spv_to_header.cmake
+    DEPENDS ${GEMV_F16_SPV}
+    COMMENT "Embutindo SPIR-V no binario (gemv_f16_spirv.h)")
+  add_custom_target(luna_spirv DEPENDS ${GPU_SPIRV_H} ${GEMV_F16_SPIRV_H})
 endif()
 
 if(MSVC)

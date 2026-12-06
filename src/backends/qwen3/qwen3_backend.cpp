@@ -432,9 +432,16 @@ void Qwen3Backend::forward_core(const int32_t* toks, int B, int start_pos) {
         const bool sdot_qkv = L.wq && L.wk && L.wv &&
                               sdot_ok(L.wq->type, H) && sdot_ok(L.wk->type, H) && sdot_ok(L.wv->type, H);
         if (sdot_qkv) quantize_act(xb_.data(), B, H);
-        if (L.wq) matmul_batch(q_.data(), xb_.data(), *L.wq, H, Q, B, sdot_qkv);
-        if (L.wk) matmul_batch(k_.data(), xb_.data(), *L.wk, H, KV, B, sdot_qkv);
-        if (L.wv) matmul_batch(v_.data(), xb_.data(), *L.wv, H, KV, B, sdot_qkv);
+        // GPU (1.6.2): Q/K/V compartilham a entrada — um único submit.
+        {
+            GpuMatmulItem it[3] = {{q_.data(), L.wq, Q}, {k_.data(), L.wk, KV}, {v_.data(), L.wv, KV}};
+            const bool feito = L.wq && L.wk && L.wv && gpu_matmul_multi(xb_.data(), H, B, it, 3);
+            if (!feito) {
+                if (L.wq) matmul_batch(q_.data(), xb_.data(), *L.wq, H, Q, B, sdot_qkv);
+                if (L.wk) matmul_batch(k_.data(), xb_.data(), *L.wk, H, KV, B, sdot_qkv);
+                if (L.wv) matmul_batch(v_.data(), xb_.data(), *L.wv, H, KV, B, sdot_qkv);
+            }
+        }
 
         // QK-norm por head (Qwen3-specific)
         if (L.q_norm) {
@@ -488,8 +495,15 @@ void Qwen3Backend::forward_core(const int32_t* toks, int B, int start_pos) {
         if (L.w_gate && L.w_up && L.w_down) {
             const bool sdot_ff = sdot_ok(L.w_gate->type, H) && sdot_ok(L.w_up->type, H);
             if (sdot_ff) quantize_act(xb_.data(), B, H);
-            matmul_batch(gate_.data(), xb_.data(), *L.w_gate, H, FF, B, sdot_ff);
-            matmul_batch(up_.data(),   xb_.data(), *L.w_up,   H, FF, B, sdot_ff);
+            // GPU (1.6.2): gate/up compartilham a entrada — um submit só.
+            {
+                GpuMatmulItem it[2] = {{gate_.data(), L.w_gate, FF}, {up_.data(), L.w_up, FF}};
+                const bool feito = gpu_matmul_multi(xb_.data(), H, B, it, 2);
+                if (!feito) {
+                    matmul_batch(gate_.data(), xb_.data(), *L.w_gate, H, FF, B, sdot_ff);
+                    matmul_batch(up_.data(),   xb_.data(), *L.w_up,   H, FF, B, sdot_ff);
+                }
+            }
             for (int b = 0; b < B; ++b) {
                 const float* g = gate_.data() + (size_t)b * FF;
                 const float* u = up_.data()   + (size_t)b * FF;

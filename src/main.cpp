@@ -778,7 +778,7 @@ static int cmd_chat(int argc, char** argv) {
     return chat_loop(S);
 }
 
-// ---------- gpu: sonda Vulkan + comparativo GPU vs CPU (1.6.1) ----------
+// ---------- gpu: sonda Vulkan + comparativo GPU vs CPU (1.6.2) ----------
 static int cmd_gpu(int argc, char** argv) {
     if (argc >= 3 && std::string(argv[2]) == "bench") {
         std::printf("%s", gpu_report().c_str());
@@ -836,17 +836,78 @@ static int cmd_gpu(int argc, char** argv) {
                 std::printf("%s: GPU nao fez o matmul (sem GPU, tipo sem suporte ou pequeno) — fallback para CPU\n", nome);
                 return;
             }
-            double maxd = 0.0;
-            for (size_t i = 0; i < ref.size(); ++i)
+            double maxd = 0.0, maxa = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
                 maxd = std::max(maxd, (double)std::fabs((double)ref[i] - (double)got[i]));
-            std::printf("%s: GPU %.2f GFLOP/s | max |GPU-CPU| = %.6g %s\n", nome,
-                        dt > 0 ? macs / dt / 1e9 : 0, maxd,
-                        maxd < 1e-2 ? "(OK)" : "(DIVERGENTE — investigue antes de confiar)");
+                maxa = std::max(maxa, (double)std::fabs((double)ref[i]));
+            }
+            // Tolerância RELATIVA: com x em FP16 o arredondamento é
+            // ~5e-4 por elemento e o erro absoluto cresce com |saída|.
+            const double tol = 5e-3 * (1.0 + maxa);
+            std::printf("%s: GPU %.2f GFLOP/s | max |GPU-CPU| = %.6g (rel %.2g, tol %.2g) %s\n", nome,
+                        dt > 0 ? macs / dt / 1e9 : 0, maxd, maxd / (1.0 + maxa), tol,
+                        maxd < tol ? "(OK)" : "(DIVERGENTE — investigue antes de confiar)");
             (void)na_gpu;
         };
         roda("F32 ", GgmlType::F32, wf.data(), true);
         roda("Q4_K", GgmlType::Q4_K, wq.data(), true);
-        // GEMV (lote 1 = decode) fica na CPU por política na 1.6.1:
+        // Diagnóstico de overhead (1.6.2): submits/waits/kernel vs host.
+        std::printf("%s", gpu_diag().c_str());
+        // Grupo multi (1.6.2): 3 matmuls com a mesma entrada — 3
+        // chamadas soltas (3 submits) vs 1 grupo (1 submit). Mede o
+        // antes/depois do batching de submits no próprio comando.
+        {
+            TensorInfo t1, t2, t3;
+            for (TensorInfo* t : {&t1, &t2, &t3}) {
+                t->name = "bench-multi";
+                t->type = GgmlType::Q4_K;
+                t->n_dims = 2;
+                t->dims[0] = (uint64_t)NI;
+                t->dims[1] = (uint64_t)NO;
+                t->data = wq.data();
+                t->n_bytes = (size_t)NO * bpr;
+            }
+            std::vector<float> g1((size_t)B * NO, -12345.f), g2((size_t)B * NO, -12345.f),
+                g3((size_t)B * NO, -12345.f);
+            std::vector<float> m1((size_t)B * NO, -12345.f), m2((size_t)B * NO, -12345.f),
+                m3((size_t)B * NO, -12345.f);
+            std::vector<float> ref((size_t)B * NO);
+            gpu_reference_gemm(ref.data(), x.data(), wq.data(), GgmlType::Q4_K, NI, NO, B);
+            const int R = 10;
+            gpu_stats_reset();
+            auto t0 = std::chrono::steady_clock::now();
+            bool f1 = false;
+            for (int r = 0; r < R; ++r) {
+                f1 = gpu_matmul(g1.data(), x.data(), t1, NI, NO, B);
+                f1 = gpu_matmul(g2.data(), x.data(), t2, NI, NO, B) && f1;
+                f1 = gpu_matmul(g3.data(), x.data(), t3, NI, NO, B) && f1;
+            }
+            double dt1 = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / R;
+            GpuStats s1 = gpu_stats();
+            gpu_stats_reset();
+            auto tm0 = std::chrono::steady_clock::now();
+            bool f2 = false;
+            GpuMatmulItem it[3] = {{m1.data(), &t1, NO}, {m2.data(), &t2, NO}, {m3.data(), &t3, NO}};
+            for (int r = 0; r < R; ++r) f2 = gpu_matmul_multi(x.data(), NI, B, it, 3);
+            double dt2 = std::chrono::duration<double>(std::chrono::steady_clock::now() - tm0).count() / R;
+            GpuStats s2 = gpu_stats();
+            if (!f1 || !f2) {
+                std::printf("grupo multi: GPU nao fez os matmuls (sem GPU ou politica) — comparacao indisponivel\n");
+            } else {
+                double d1 = 0, d2 = 0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    d1 = std::max(d1, (double)std::fabs((double)ref[i] - (double)g1[i]));
+                    d2 = std::max(d2, (double)std::fabs((double)ref[i] - (double)m1[i]));
+                }
+                std::printf("grupo multi (3x Q4_K 1024x1024 lote 8):\n");
+                std::printf("  soltas: %.2f ms/matmul-grupo, %llu submits, max |GPU-CPU| = %.6g\n",
+                            dt1 * 1000, (unsigned long long)s1.submits, d1);
+                std::printf("  grupo : %.2f ms/matmul-grupo, %llu submits, max |GPU-CPU| = %.6g\n",
+                            dt2 * 1000, (unsigned long long)s2.submits, d2);
+            }
+            std::printf("%s", gpu_diag().c_str());
+        }
+        // GEMV (lote 1 = decode) fica na CPU por política na 1.6.2:
         // mostra o que a decisão faz neste aparelho.
         {
             TensorInfo t1;
@@ -1432,7 +1493,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { usage(argv[0]); return 1; }
     std::string cmd = argv[1];
     if (cmd == "--help" || cmd == "-h" || cmd == "help") { usage(argv[0]); return 0; }
-    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.6.1 (C++20, sem dependencias de ML)\n"); return 0; }
+    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.6.2 (C++20, sem dependencias de ML)\n"); return 0; }
     if (cmd == "gpu")                   return cmd_gpu(argc, argv);
     if (cmd == "families")              return cmd_families();
     if (cmd == "mmproj" && argc >= 3)   return cmd_mmproj(argc, argv);

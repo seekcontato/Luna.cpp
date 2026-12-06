@@ -1,33 +1,47 @@
-// GPU (Vulkan compute) — luna-lite 1.6.0.
+// GPU (Vulkan compute) — luna-lite 1.6.2.
 //
 // Arquitetura em duas camadas:
 //  - Esta parte (sempre compilada): decisão (LUNA_GPU), sonda com cache,
-//    referência em CPU da matemática do shader, cache de pesos e o
-//    despachante gpu_matmul(). Sem GPU, tudo aqui devolve false e o
-//    chamador usa a CPU — o comportamento antigo não muda.
+//    referência em CPU da matemática do shader, reempacotamento Q4_K,
+//    cache de pesos e o despachante gpu_matmul()/gpu_matmul_multi().
+//    Sem GPU, tudo aqui devolve false e o chamador usa a CPU — o
+//    comportamento antigo não muda.
 //  - A parte Vulkan (#ifdef LUNA_VULKAN, no fim do arquivo): abre o
 //    libvulkan.so com dlopen em tempo de execução (nunca linkado, para
 //    o binário continuar subindo sem Vulkan instalado), cria instância
 //    + dispositivo + pipeline de compute e roda o shader
-//    shaders/gemm.comp (SPIR-V embutido, gerado no build).
+//    shaders/gemv.comp (SPIR-V embutido, gerado no build).
+//
+// O que mudou na 1.6.2 (ver MELHORIAS.md §19 — pesquisa sobre o
+// Mali-G52): o shader com tiling da 1.6.1 foi JOGADO FORA. Na Mali não
+// há memória compartilhada dedicada (`shared` é RAM do sistema), então
+// o tile 32x8 com 256 threads destruía a ocupação. O shader novo é
+// uma thread por linha, sem shared, sem barreira, workgroup de 64, com
+// pesos Q4_K reempacotados para cargas uvec4 e ativações em FP16.
+// E o host não faz mais 1 submit+wait POR matmul: matmuls que
+// compartilham a mesma entrada (Q/K/V, gate/up) vão num único command
+// buffer com um único submit (gpu_matmul_multi).
 //
 // Sem LUNA_VULKAN, o arquivo inteiro vira stub: gpu_probe() diz que o
 // build não tem Vulkan e gpu_matmul() sempre devolve false.
 #include "luna/gpu.h"
 #include "luna/quant.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #ifdef LUNA_VULKAN
-#include "gpu_spirv.h"  // gerado no build: kGemmSpv[] (shaders/gemm.comp)
+#include "gpu_spirv.h"       // gerado no build: kGemvSpv[] (shaders/gemv.comp, x F32)
+#include "gemv_f16_spirv.h"  // gerado no build: kGemvF16Spv[] (x FP16)
 #endif
 
 #ifndef _WIN32
@@ -120,6 +134,16 @@ uint64_t fingerprint(const void* data, size_t bytes) {
     return h;
 }
 
+// Contadores de overhead do caminho Vulkan (ver gpu.h: GpuStats).
+// A camada Vulkan atualiza estes contadores; a API pública os lê.
+GpuStats g_stats;
+std::mutex g_stats_mu;
+
+void stats_add(std::function<void(GpuStats&)> f) {
+    std::lock_guard<std::mutex> lk(g_stats_mu);
+    f(g_stats);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -195,6 +219,14 @@ int64_t gpu_min_macs() {
     return kMinGpuMacsDefault;
 }
 
+bool gpu_prefill_offload_ligado() {
+    const char* e = std::getenv("LUNA_GPU_PREFILL");
+    if (!e || !*e) return true;
+    std::string v(e);
+    for (char& c : v) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    return !(v == "0" || v == "off" || v == "nao" || v == "não" || v == "false");
+}
+
 bool gpu_would_offload(GgmlType type, int n_in, int n_out, int batch) {
     if (type != GgmlType::F32 && type != GgmlType::Q4_K) return false;
     if (n_in <= 0 || n_out <= 0 || batch <= 0) return false;
@@ -202,67 +234,122 @@ bool gpu_would_offload(GgmlType type, int n_in, int n_out, int batch) {
     // o shader perdeu de 8,04 tok/s (CPU) para 1,78 tok/s (GPU) no bench
     // da 1.6.0. Salvo LUNA_GPU_GEMV=1, para experimentar.
     if (batch < 2 && !gemv_offload_ligado()) return false;
+    // Prefill na GPU pode ser desligado (LUNA_GPU_PREFILL=0): no
+    // Mali-G52 o prefill em lote na GPU também perdeu para a CPU
+    // (4,73 vs 13,03 tok/s na 1.6.1) — até o teste no celular provar
+    // o contrário, o usuário pode forçar o prefill na CPU.
+    if (batch >= 2 && !gpu_prefill_offload_ligado()) return false;
     int64_t macs = (int64_t)n_in * n_out * batch;
     return macs >= gpu_min_macs();
 }
 
-// Referência em CPU com o MESMO tiling do shader (bloco 32 linhas x 8
-// lote, fatia K de 32). Espelha shaders/gemm.comp passo a passo para
-// validar a matemática do tiling sem precisar de GPU.
-bool gpu_reference_gemm_tiled(float* o, const float* x, const void* wdata,
-                              GgmlType type, int n_in, int n_out, int batch) {
-    if (!o || !x || !wdata || n_in <= 0 || n_out <= 0 || batch <= 0) return false;
-    if (type != GgmlType::F32 && type != GgmlType::Q4_K) return false;
-    constexpr int TI = 32, TB = 8, KC = 32;
-    auto peso = [&](int gr, int gk) -> float {
-        if (type == GgmlType::F32) {
-            const float* w = (const float*)wdata;
-            return w[(size_t)gr * n_in + gk];
-        }
-        const size_t bpr = ggml_row_bytes(type, n_in);
-        const uint8_t* base = (const uint8_t*)wdata;
-        int kb = gk >> 8, oo = gk & 255;
-        int g = oo >> 6, half = (oo >> 5) & 1, l = oo & 31;
-        const uint8_t* blk = base + (size_t)gr * bpr + (size_t)kb * 144;
-        uint16_t dh, dmh;
-        std::memcpy(&dh, blk, 2);
-        std::memcpy(&dmh, blk + 2, 2);
-        float d = h2f(dh), dmin = h2f(dmh);
-        uint8_t s = 0, m = 0;
-        gsm_ref(2 * g + half, blk + 4, &s, &m);
-        uint8_t qb = blk[16 + g * 32 + l];
-        uint8_t q = half ? (uint8_t)(qb >> 4) : (uint8_t)(qb & 0xF);
-        return d * (float)s * (float)q - dmin * (float)m;
-    };
-    int ntiles_i = (n_out + TI - 1) / TI;
-    int ntiles_b = (batch + TB - 1) / TB;
-    int nchunks = (n_in + KC - 1) / KC;
-    for (int bt = 0; bt < ntiles_b; ++bt) {
-        for (int it = 0; it < ntiles_i; ++it) {
-            float wsh[TI][KC];
-            float xsh[TB][KC];
-            for (int bi = 0; bi < TB; ++bi) {
-                for (int ii = 0; ii < TI; ++ii) {
-                    float acc = 0.0f;
-                    for (int c = 0; c < nchunks; ++c) {
-                        int k0 = c * KC;
-                        for (int r = 0; r < TI; ++r)
-                            for (int k = 0; k < KC; ++k) {
-                                int gr = it * TI + r, gk = k0 + k;
-                                wsh[r][k] = (gr < n_out && gk < n_in) ? peso(gr, gk) : 0.0f;
-                            }
-                        for (int k = 0; k < KC; ++k) {
-                            int gb = bt * TB + bi, gk = k0 + k;
-                            xsh[bi][k] = (gb < batch && gk < n_in)
-                                             ? x[(size_t)gb * n_in + gk]
-                                             : 0.0f;
+bool gpu_would_offload_multi(int64_t total_macs, int batch) {
+    if (total_macs <= 0 || batch <= 0) return false;
+    // Mesmos portões do matmul único, mas o limiar vale para o total
+    // do grupo: o custo de um submit é amortizado pelo grupo inteiro,
+    // então o K/V pequeno vai junto com o Q grande no mesmo submit.
+    if (batch < 2 && !gemv_offload_ligado()) return false;
+    if (batch >= 2 && !gpu_prefill_offload_ligado()) return false;
+    return total_macs >= gpu_min_macs();
+}
+
+// ---------------------------------------------------------------------------
+// Reempacotamento Q4_K para GPU (1.6.2).
+//
+// Layout por linha (ngroups = ceil(n_in/32), ngp = ngroups par):
+//   [escalas: ngp FP16][mins: ngp FP16][nibbles: ngroups*16 B]
+//   (preenchido com zeros até o múltiplo de 16 bytes).
+// Um grupo = 32 pesos consecutivos do bloco Q4_K: escala = d*sc e
+// min = dmin*mn (o par sc/mn é o gsm do par j = 2*g+half, como em
+// gsm_k4); os nibbles do grupo são 16 bytes seguidos, byte k =
+// (peso[2k+1] << 4) | peso[2k]. Grupos além de n_in ficam zerados
+// (a entrada x é preenchida com zeros até n_in_pad, então não
+// contribuem). A escala em FP16 arredonda ~5e-4 relativo — a
+// referência reempacotada é testada contra a direta com tolerância.
+// ---------------------------------------------------------------------------
+size_t gpu_repacked_q4k_row_bytes(int n_in) {
+    if (n_in <= 0) return 0;
+    int ngroups = (n_in + 31) / 32;
+    int ngp = (ngroups + 1) & ~1;
+    size_t bytes = (size_t)ngp * 4 + (size_t)ngroups * 16;
+    return (bytes + 15) & ~(size_t)15;
+}
+
+bool gpu_repack_q4k(const void* src, size_t src_row_bytes, int n_in, int n_out,
+                    std::vector<uint8_t>& dst) {
+    if (!src || src_row_bytes == 0 || n_in <= 0 || n_out <= 0) return false;
+    const int ngroups = (n_in + 31) / 32;
+    const int ngp = (ngroups + 1) & ~1;
+    const size_t rbytes = gpu_repacked_q4k_row_bytes(n_in);
+    dst.assign((size_t)n_out * rbytes, 0);
+    const uint8_t* base = (const uint8_t*)src;
+    const int nblocos = (n_in + 255) / 256;
+    for (int i = 0; i < n_out; ++i) {
+        uint8_t* row = dst.data() + (size_t)i * rbytes;
+        uint16_t* scales = (uint16_t*)row;                    // ngp FP16
+        uint16_t* mins = (uint16_t*)(row + (size_t)ngp * 2);  // ngp FP16
+        uint8_t* nib = row + (size_t)ngp * 4;                 // ngroups*16 B
+        const uint8_t* srow = base + (size_t)i * src_row_bytes;
+        for (int kb = 0; kb < nblocos; ++kb) {
+            const uint8_t* blk = srow + (size_t)kb * 144;
+            uint16_t dh, dmh;
+            std::memcpy(&dh, blk, 2);
+            std::memcpy(&dmh, blk + 2, 2);
+            const float d = h2f(dh), dmin = h2f(dmh);
+            const uint8_t* sc = blk + 4;
+            const uint8_t* qs = blk + 16;
+            for (int g = 0; g < 4; ++g) {
+                for (int half = 0; half < 2; ++half) {
+                    const int grp = kb * 8 + g * 2 + half;
+                    if (grp >= ngroups) continue;
+                    uint8_t s = 0, m = 0;
+                    gsm_ref(2 * g + half, sc, &s, &m);
+                    if (grp * 32 < n_in) {
+                        scales[grp] = fp32_to_fp16(d * (float)s);
+                        mins[grp] = fp32_to_fp16(dmin * (float)m);
+                        for (int k = 0; k < 16; ++k) {
+                            const uint8_t b0 = qs[g * 32 + 2 * k];
+                            const uint8_t b1 = qs[g * 32 + 2 * k + 1];
+                            const uint8_t lo = half ? (uint8_t)(b0 >> 4) : (uint8_t)(b0 & 0xF);
+                            const uint8_t hi = half ? (uint8_t)(b1 >> 4) : (uint8_t)(b1 & 0xF);
+                            nib[(size_t)grp * 16 + k] = (uint8_t)((hi << 4) | lo);
                         }
-                        for (int k = 0; k < KC; ++k) acc += wsh[ii][k] * xsh[bi][k];
                     }
-                    int gb = bt * TB + bi, gi = it * TI + ii;
-                    if (gb < batch && gi < n_out) o[(size_t)gb * n_out + gi] = acc;
+                    // Grupo além de n_in: fica zerado (dst já é zero).
                 }
             }
+        }
+    }
+    return true;
+}
+
+// Referência em CPU lida do layout reempacotado (mesma matemática do
+// shader gemv.comp, modo Q4_K). Soma em double como a referência
+// direta; a diferença vem só do arredondamento FP16 das escalas/mins.
+bool gpu_reference_gemm_repacked(float* o, const float* x, const void* repacked,
+                                 int n_in, int n_out, int batch) {
+    if (!o || !x || !repacked || n_in <= 0 || n_out <= 0 || batch <= 0) return false;
+    const int ngroups = (n_in + 31) / 32;
+    const size_t rbytes = gpu_repacked_q4k_row_bytes(n_in);
+    const uint8_t* base = (const uint8_t*)repacked;
+    for (int b = 0; b < batch; ++b) {
+        const float* xb = x + (size_t)b * n_in;
+        for (int i = 0; i < n_out; ++i) {
+            const uint8_t* row = base + (size_t)i * rbytes;
+            const uint16_t* scales = (const uint16_t*)row;
+            const uint16_t* mins = (const uint16_t*)(row + (size_t)((ngroups + 1) & ~1) * 2);
+            const uint8_t* nib = row + (size_t)((ngroups + 1) & ~1) * 4;
+            double acc = 0.0;
+            for (int g = 0; g < ngroups; ++g) {
+                const float sc = h2f(scales[g]), mn = h2f(mins[g]);
+                for (int k = 0; k < 16; ++k) {
+                    const uint8_t byte_ = nib[(size_t)g * 16 + k];
+                    const int j0 = g * 32 + 2 * k, j1 = j0 + 1;
+                    if (j0 < n_in) acc += (double)xb[j0] * (sc * (byte_ & 0xF) - mn);
+                    if (j1 < n_in) acc += (double)xb[j1] * (sc * (byte_ >> 4) - mn);
+                }
+            }
+            o[(size_t)b * n_out + i] = (float)acc;
         }
     }
     return true;
@@ -343,6 +430,11 @@ namespace {
     X(vkCmdBindDescriptorSets); \
     X(vkCmdPushConstants); \
     X(vkCmdDispatch); \
+    X(vkCreateQueryPool); \
+    X(vkDestroyQueryPool); \
+    X(vkGetQueryPoolResults); \
+    X(vkCmdResetQueryPool); \
+    X(vkCmdWriteTimestamp); \
     X(vkQueueSubmit); \
     X(vkCreateFence); \
     X(vkDestroyFence); \
@@ -360,6 +452,11 @@ struct VkCtx {
 
     void* lib = nullptr;
     VkInstance inst = VK_NULL_HANDLE;
+    // Opcionais (podem não existir num loader Vulkan 1.0): carregadas
+    // à parte, sem falhar o init quando ausentes.
+    PFN_vkGetPhysicalDeviceProperties2 vkGetPhysicalDeviceProperties2 = nullptr;
+    PFN_vkGetPhysicalDeviceFeatures vkGetPhysicalDeviceFeatures = nullptr;
+    PFN_vkGetPhysicalDeviceFeatures2 vkGetPhysicalDeviceFeatures2 = nullptr;
     VkPhysicalDevice phys = VK_NULL_HANDLE;
     VkDevice dev = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
@@ -370,9 +467,27 @@ struct VkCtx {
     VkFence fence = VK_NULL_HANDLE;
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
+    // Dois pipelines do MESMO shader (shaders/gemv.comp): um com a
+    // entrada x em FP16 empacotado (unpackHalf2x16, núcleo do GLSL) e
+    // um com x em F32 (fallback, se a criação do FP16 falhar). O
+    // layout de descritores é o mesmo nos dois (3 storage buffers).
     VkPipeline pipeline = VK_NULL_HANDLE;
+    bool use_f16_x = false;
+    bool want_f16_x = true;  // LUNA_GPU_F16_X=0 força x em F32 (diagnóstico)
     VkDescriptorPool dpool = VK_NULL_HANDLE;
-    VkDescriptorSet set = VK_NULL_HANDLE;
+    // Um descriptor set por item do grupo (máx. 8 itens): cada set é
+    // atualizado e ligado para o seu item. NÃO se pode reutilizar um
+    // único set para vários dispatches no mesmo command buffer — as
+    // atualizações no host aconteceriam todas antes do submit e o
+    // primeiro dispatch leria o conteúdo do último item.
+    static constexpr int kMaxItems = 8;
+    VkDescriptorSet sets[kMaxItems]{};
+    // Timestamp queries (2) para medir o tempo de GPU dos dispatches
+    // de um submit (kernel_us no diagnóstico). Sem timestampValidBits,
+    // a medição é desligada e kernel_us fica em 0.
+    VkQueryPool qpool = VK_NULL_HANDLE;
+    bool qpool_ok = false;
+    double ts_period_ns = 0.0;
 
     // Scratch de entrada/saída (cresce conforme a necessidade).
     VkBuffer x_buf = VK_NULL_HANDLE;
@@ -413,6 +528,9 @@ struct VkCtx {
     int device_count = 0;
     std::string dev_name, dev_driver, dev_api, fail_reason;
     std::string last_err;
+    bool dev_shader_float16 = false;
+    uint32_t dev_subgroup_size = 0;
+    uint32_t ts_valid_bits = 0;  // bits válidos de timestamp da fila de compute
 
     bool fail(const std::string& msg) {
         last_err = msg;
@@ -560,22 +678,6 @@ struct VkCtx {
         vkInvalidateMappedMemoryRanges(dev, 1, &r);
     }
 
-    bool ensure_scratch(size_t xb, size_t ob) {
-        if (xb > x_cap) {
-            free_buffer(x_buf, x_mem);
-            x_buf = VK_NULL_HANDLE; x_mem = VK_NULL_HANDLE; x_map = nullptr; x_cap = 0;
-            if (!make_buffer(xb, x_buf, x_mem, x_map, x_coh)) return false;
-            x_cap = xb;
-        }
-        if (ob > o_cap) {
-            free_buffer(o_buf, o_mem);
-            o_buf = VK_NULL_HANDLE; o_mem = VK_NULL_HANDLE; o_map = nullptr; o_cap = 0;
-            if (!make_buffer(ob, o_buf, o_mem, o_map, o_coh)) return false;
-            o_cap = ob;
-        }
-        return true;
-    }
-
     bool init() {
         if (state == 1) return true;
         if (state == -1) return false;
@@ -590,19 +692,32 @@ struct VkCtx {
         VkApplicationInfo ai{};
         ai.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         ai.pApplicationName = "luna-lite";
-        ai.applicationVersion = VK_MAKE_VERSION(1, 6, 1);
+        ai.applicationVersion = VK_MAKE_VERSION(1, 6, 2);
         ai.pEngineName = "luna-lite";
-        ai.engineVersion = VK_MAKE_VERSION(1, 6, 1);
-        ai.apiVersion = VK_API_VERSION_1_0;
+        ai.engineVersion = VK_MAKE_VERSION(1, 6, 2);
+        // API 1.1 (a Mali-G52 é 1.1): as structs de subgroup e de
+        // features 1.2 só são preenchidas quando a versão pedida é
+        // >= 1.1. Se o loader for 1.0, tenta de novo com 1.0.
+        ai.apiVersion = VK_API_VERSION_1_1;
         VkInstanceCreateInfo ici{};
         ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
         ici.pApplicationInfo = &ai;
         if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) {
-            state = -1;
-            return fail("vkCreateInstance falhou (sem driver Vulkan neste aparelho)");
+            ai.apiVersion = VK_API_VERSION_1_0;
+            if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) {
+                state = -1;
+                return fail("vkCreateInstance falhou (sem driver Vulkan neste aparelho)");
+            }
         }
         // O resto das funções de instância só existe depois dela criada.
         if (!load_inst_funcs()) { state = -1; return false; }
+        // Opcionais: subgroup e features (Vulkan 1.1+).
+        vkGetPhysicalDeviceProperties2 =
+            (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceProperties2");
+        vkGetPhysicalDeviceFeatures =
+            (PFN_vkGetPhysicalDeviceFeatures)vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceFeatures");
+        vkGetPhysicalDeviceFeatures2 =
+            (PFN_vkGetPhysicalDeviceFeatures2)vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceFeatures2");
 
         uint32_t ndev = 0;
         if (vkEnumeratePhysicalDevices(inst, &ndev, nullptr) != VK_SUCCESS || ndev == 0) {
@@ -636,7 +751,10 @@ struct VkCtx {
             for (uint32_t f = 0; f < nfam; ++f) {
                 if ((fams[f].queueFlags & VK_QUEUE_COMPUTE_BIT) && fams[f].queueCount > 0) {
                     int s = score(props.deviceType);
-                    if (s > best_score) { best_score = s; best = (int)d; best_qfam = f; }
+                    if (s > best_score) {
+                        best_score = s; best = (int)d; best_qfam = f;
+                        ts_valid_bits = fams[f].timestampValidBits;
+                    }
                     break;
                 }
             }
@@ -651,6 +769,7 @@ struct VkCtx {
             VkPhysicalDeviceProperties props{};
             vkGetPhysicalDeviceProperties(phys, &props);
             dev_name = props.deviceName;
+            ts_period_ns = (double)props.limits.timestampPeriod;
             char b1[32], b2[32];
             std::snprintf(b1, sizeof(b1), "%u.%u.%u",
                           VK_VERSION_MAJOR(props.apiVersion),
@@ -662,6 +781,30 @@ struct VkCtx {
                           VK_VERSION_MINOR(props.driverVersion),
                           VK_VERSION_PATCH(props.driverVersion));
             dev_driver = b2;
+            // Subgroup (para o relatório) e shaderFloat16 (informativo:
+            // o shader novo usa unpackHalf2x16, núcleo do GLSL, e não
+            // precisa da feature — mas o dado ajuda a diagnosticar).
+            // shaderFloat16 vive em VkPhysicalDeviceShaderFloat16Int8-
+            // Features (Vulkan 1.2 / KHR): consulta via Features2 com
+            // pNext; se o driver não conhecer a struct, fica false.
+            if (vkGetPhysicalDeviceProperties2) {
+                VkPhysicalDeviceSubgroupProperties sub{};
+                sub.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+                VkPhysicalDeviceProperties2 props2{};
+                props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                props2.pNext = &sub;
+                vkGetPhysicalDeviceProperties2(phys, &props2);
+                dev_subgroup_size = sub.subgroupSize;
+            }
+            if (vkGetPhysicalDeviceFeatures2) {
+                VkPhysicalDeviceShaderFloat16Int8Features f16{};
+                f16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+                VkPhysicalDeviceFeatures2 feats2{};
+                feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                feats2.pNext = &f16;
+                vkGetPhysicalDeviceFeatures2(phys, &feats2);
+                dev_shader_float16 = f16.shaderFloat16 != 0;
+            }
         }
         vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
 
@@ -729,7 +872,7 @@ struct VkCtx {
         VkPushConstantRange pcr{};
         pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
         pcr.offset = 0;
-        pcr.size = 20;  // modo, n_in, n_out, lote, row_bytes
+        pcr.size = 28;  // modo, n_in, n_out, lote, b0, bcnt, row_bytes
         VkPipelineLayoutCreateInfo plci{};
         plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         plci.setLayoutCount = 1;
@@ -740,144 +883,321 @@ struct VkCtx {
             state = -1;
             return fail("vkCreatePipelineLayout falhou");
         }
-        VkShaderModuleCreateInfo smci{};
-        smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-        smci.codeSize = kGemmSpvSize * sizeof(uint32_t);
-        smci.pCode = kGemmSpv;
-        VkShaderModule mod = VK_NULL_HANDLE;
-        if (vkCreateShaderModule(dev, &smci, nullptr, &mod) != VK_SUCCESS) {
-            state = -1;
-            return fail("vkCreateShaderModule falhou (SPIR-V do shader invalido?)");
-        }
-        VkPipelineShaderStageCreateInfo stage{};
-        stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        stage.module = mod;
-        stage.pName = "main";
-        VkComputePipelineCreateInfo cpci{};
-        cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-        cpci.stage = stage;
-        cpci.layout = pipe_layout;
-        if (vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipeline) != VK_SUCCESS) {
+        // Pipeline da entrada FP16 primeiro (unpackHalf2x16); se a
+        // criação falhar, cai para a variante F32. Sem nenhuma das
+        // duas, a GPU não sobe.
+        auto cria_pipeline = [&](const uint32_t* spv, size_t nwords) -> VkPipeline {
+            VkShaderModuleCreateInfo smci{};
+            smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            smci.codeSize = nwords * sizeof(uint32_t);
+            smci.pCode = spv;
+            VkShaderModule mod = VK_NULL_HANDLE;
+            if (vkCreateShaderModule(dev, &smci, nullptr, &mod) != VK_SUCCESS) return VK_NULL_HANDLE;
+            VkPipelineShaderStageCreateInfo stage{};
+            stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            stage.module = mod;
+            stage.pName = "main";
+            VkComputePipelineCreateInfo cpci{};
+            cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+            cpci.stage = stage;
+            cpci.layout = pipe_layout;
+            VkPipeline pipe = VK_NULL_HANDLE;
+            VkResult r = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe);
             vkDestroyShaderModule(dev, mod, nullptr);
-            state = -1;
-            return fail("vkCreateComputePipelines falhou");
+            return r == VK_SUCCESS ? pipe : VK_NULL_HANDLE;
+        };
+        // Pipeline da entrada FP16 primeiro (unpackHalf2x16); se a
+        // criação falhar (ou LUNA_GPU_F16_X=0), cai para a variante
+        // F32. Sem nenhuma das duas, a GPU não sobe.
+        {
+            const char* e = std::getenv("LUNA_GPU_F16_X");
+            if (e && std::string(e) == "0") want_f16_x = false;
         }
-        vkDestroyShaderModule(dev, mod, nullptr);
+        pipeline = want_f16_x ? cria_pipeline(kGemvF16Spv, kGemvF16SpvSize) : VK_NULL_HANDLE;
+        use_f16_x = pipeline != VK_NULL_HANDLE;
+        if (!use_f16_x) {
+            pipeline = cria_pipeline(kGemvSpv, kGemvSpvSize);
+            if (pipeline == VK_NULL_HANDLE) {
+                state = -1;
+                return fail("vkCreateComputePipelines falhou (nenhuma variante do shader)");
+            }
+        }
 
         VkDescriptorPoolSize dps{};
         dps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        dps.descriptorCount = 3;
+        dps.descriptorCount = 3 * kMaxItems;
         VkDescriptorPoolCreateInfo dpci{};
         dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        dpci.maxSets = 1;
+        dpci.maxSets = kMaxItems;
         dpci.poolSizeCount = 1;
         dpci.pPoolSizes = &dps;
         if (vkCreateDescriptorPool(dev, &dpci, nullptr, &dpool) != VK_SUCCESS) {
             state = -1;
             return fail("vkCreateDescriptorPool falhou");
         }
-        VkDescriptorSetAllocateInfo dsai{};
-        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        dsai.descriptorPool = dpool;
-        dsai.descriptorSetCount = 1;
-        dsai.pSetLayouts = &set_layout;
-        if (vkAllocateDescriptorSets(dev, &dsai, &set) != VK_SUCCESS) {
-            state = -1;
-            return fail("vkAllocateDescriptorSets falhou");
+        {
+            VkDescriptorSetLayout layouts[kMaxItems];
+            for (int i = 0; i < kMaxItems; ++i) layouts[i] = set_layout;
+            VkDescriptorSetAllocateInfo dsai{};
+            dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            dsai.descriptorPool = dpool;
+            dsai.descriptorSetCount = kMaxItems;
+            dsai.pSetLayouts = layouts;
+            if (vkAllocateDescriptorSets(dev, &dsai, sets) != VK_SUCCESS) {
+                state = -1;
+                return fail("vkAllocateDescriptorSets falhou");
+            }
+        }
+        // Query pool de timestamps (2) para medir o tempo de GPU.
+        if (ts_valid_bits > 0) {
+            VkQueryPoolCreateInfo qpci{};
+            qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qpci.queryCount = 2;
+            if (vkCreateQueryPool(dev, &qpci, nullptr, &qpool) == VK_SUCCESS) qpool_ok = true;
         }
 
         state = 1;
         return true;
     }
 
-    bool gemm(uint32_t modo, uint32_t n_in, uint32_t n_out, uint32_t lote,
-              uint32_t row_bytes, const void* wdata, size_t wbytes,
-              const float* x, float* o, bool use_cache, uint64_t fp) {
-        if (state != 1 && !init()) return false;
+    bool ensure_x(size_t xb) {
+        if (xb > x_cap) {
+            free_buffer(x_buf, x_mem);
+            x_buf = VK_NULL_HANDLE; x_mem = VK_NULL_HANDLE; x_map = nullptr; x_cap = 0;
+            if (!make_buffer(xb, x_buf, x_mem, x_map, x_coh)) return false;
+            x_cap = xb;
+        }
+        return true;
+    }
+
+    bool ensure_o(size_t ob) {
+        if (ob > o_cap) {
+            free_buffer(o_buf, o_mem);
+            o_buf = VK_NULL_HANDLE; o_mem = VK_NULL_HANDLE; o_map = nullptr; o_cap = 0;
+            if (!make_buffer(ob, o_buf, o_mem, o_map, o_coh)) return false;
+            o_cap = ob;
+        }
+        return true;
+    }
+
+    // Um item já preparado para rodar: buffer de pesos na GPU (do
+    // cache ou recém-criado) + stride que o shader usa.
+    struct ItemPrep {
+        uint32_t modo = 0;      // 0 = F32, 1 = Q4_K reempacotado
+        uint32_t n_out = 0;
+        uint32_t row_bytes = 0;  // stride da linha no buffer da GPU
         VkBuffer wbuf = VK_NULL_HANDLE;
         VkDeviceMemory wmem = VK_NULL_HANDLE;
-        void* wmap = nullptr;
-        bool wcoh = false;
         bool cached = false;
-        Key key{wdata, wbytes, fp};
-        auto it = cache.find(key);
-        if (use_cache && it != cache.end()) {
-            wbuf = it->second.buf;
-            wmem = it->second.mem;
-            wmap = it->second.mapped;
-            cached = true;
+        float* o = nullptr;      // saída no host
+        size_t o_offset = 0;     // offset no o_buf
+    };
+
+    // Sobe os pesos de um item para a GPU (ou reutiliza o cache).
+    // Q4_K é reempacotado uma vez aqui (gpu_repack_q4k); F32 vai
+    // como está. Em erro devolve false sem tocar na saída do item.
+    bool prep_peso(const TensorInfo& t, int n_in, int n_out, uint64_t fp,
+                   bool use_cache, ItemPrep& pr) {
+        pr = ItemPrep{};
+        size_t wbytes_native = 0;
+        std::vector<uint8_t> repacked;  // só Q4_K (vive até o memcpy)
+        const void* wdata = t.data;
+        size_t wbytes = 0;
+        if (t.type == GgmlType::F32) {
+            pr.modo = 0;
+            pr.row_bytes = (uint32_t)n_in * 4;
+            wbytes_native = (size_t)n_in * 4 * (size_t)n_out;
+            wbytes = wbytes_native;
+        } else if (t.type == GgmlType::Q4_K) {
+            pr.modo = 1;
+            pr.row_bytes = (uint32_t)gpu_repacked_q4k_row_bytes(n_in);
+            wbytes_native = ggml_row_bytes(t.type, n_in) * (size_t)n_out;
+            wbytes = (size_t)pr.row_bytes * (size_t)n_out;
+            if (!gpu_repack_q4k(t.data, ggml_row_bytes(t.type, n_in), n_in, n_out, repacked))
+                return false;
+            wdata = repacked.data();
         } else {
-            // Pesos: memória device-local quando o aparelho oferece
-            // (caminho rápido da GPU; na memória unificada é a mesma RAM).
-            if (!make_buffer(wbytes, wbuf, wmem, wmap, wcoh, true)) return false;
-            std::memcpy(wmap, wdata, wbytes);
-            if (!wcoh) flush(wmem, wbytes);
-            if (use_cache) {
-                cache[key] = Entry{wbuf, wmem, wmap, wbytes};
-                cache_bytes += wbytes;
-                cached = true;
-            }
-        }
-        size_t xb = (size_t)lote * n_in * sizeof(float);
-        size_t ob = (size_t)lote * n_out * sizeof(float);
-        if (!ensure_scratch(xb, ob)) {
-            if (!cached) free_buffer(wbuf, wmem);
             return false;
         }
-        std::memcpy(x_map, x, xb);
+        pr.n_out = (uint32_t)n_out;
+        Key key{t.data, wbytes_native, fp};
+        auto it = cache.find(key);
+        if (use_cache && it != cache.end()) {
+            pr.wbuf = it->second.buf;
+            pr.wmem = it->second.mem;
+            pr.cached = true;
+            return true;
+        }
+        // Pesos: memória device-local quando o aparelho oferece
+        // (caminho rápido da GPU; na memória unificada é a mesma RAM).
+        void* wmap = nullptr;
+        bool wcoh = false;
+        if (!make_buffer(wbytes, pr.wbuf, pr.wmem, wmap, wcoh, true)) return false;
+        std::memcpy(wmap, wdata, wbytes);
+        if (!wcoh) flush(pr.wmem, wbytes);
+        if (use_cache) {
+            cache[key] = Entry{pr.wbuf, pr.wmem, wmap, wbytes};
+            cache_bytes += wbytes;
+            pr.cached = true;
+        }
+        return true;
+    }
+
+    void cleanup_prep(ItemPrep* prep, int n) {
+        for (int i = 0; i < n; ++i)
+            if (!prep[i].cached && prep[i].wbuf != VK_NULL_HANDLE)
+                free_buffer(prep[i].wbuf, prep[i].wmem);
+    }
+
+    // Motor multi-item (1.6.2): todos os itens compartilham a mesma
+    // entrada x e vão num ÚNICO command buffer, com UM vkQueueSubmit
+    // + UM fence. As saídas só são copiadas de volta depois do wait —
+    // se qualquer passo falhar antes, nenhuma saída é tocada e o
+    // chamador refaz tudo na CPU.
+    bool gemm_multi(const float* x, int n_in, int batch,
+                    const GpuMatmulItem* items, int n_items,
+                    bool use_cache, const uint64_t* fps) {
+        if (state != 1 && !init()) return false;
+        if (!x || n_in <= 0 || batch <= 0 || !items || n_items <= 0 || n_items > kMaxItems) return false;
+        for (int i = 0; i < n_items; ++i)
+            if (!items[i].t || !items[i].t->data || !items[i].o || items[i].n_out <= 0) return false;
+
+        // 1) Prepara os pesos de todos os itens (cache ou upload).
+        ItemPrep prep[kMaxItems];
+        size_t o_total = 0;
+        bool has_q4k = false;
+        for (int i = 0; i < n_items; ++i) {
+            if (!prep_peso(*items[i].t, n_in, items[i].n_out, fps[i], use_cache, prep[i])) {
+                cleanup_prep(prep, i);
+                return false;
+            }
+            // prep_peso zera o ItemPrep: a saída é setada DEPOIS dele.
+            prep[i].o = items[i].o;
+            if (prep[i].modo == 1) has_q4k = true;
+            prep[i].o_offset = o_total;
+            o_total += (size_t)batch * (size_t)items[i].n_out * sizeof(float);
+        }
+
+        // 2) Entrada: n_in preenchido com zeros (múltiplo de 32 com
+        // Q4_K, de 4 com F32) e conversão para FP16 quando o pipeline
+        // FP16 subiu (metade do tráfego de ativações, 2x a taxa de
+        // FP16 no Bifrost); senão, F32 como antes.
+        const int n_in_pad = has_q4k ? ((n_in + 31) / 32) * 32 : ((n_in + 3) / 4) * 4;
+        const size_t xb = use_f16_x ? (size_t)batch * (size_t)n_in_pad * 2
+                                    : (size_t)batch * (size_t)n_in_pad * 4;
+        if (!ensure_x(xb) || !ensure_o(o_total)) {
+            cleanup_prep(prep, n_items);
+            return false;
+        }
+        if (use_f16_x) {
+            uint16_t* dst = (uint16_t*)x_map;
+            for (int b = 0; b < batch; ++b)
+                for (int j = 0; j < n_in_pad; ++j)
+                    dst[(size_t)b * n_in_pad + j] =
+                        fp32_to_fp16(j < n_in ? x[(size_t)b * n_in + j] : 0.0f);
+        } else {
+            float* dst = (float*)x_map;
+            for (int b = 0; b < batch; ++b) {
+                std::memcpy(dst + (size_t)b * n_in_pad, x + (size_t)b * n_in,
+                            (size_t)n_in * sizeof(float));
+                if (n_in_pad > n_in)
+                    std::memset(dst + (size_t)b * n_in_pad + n_in, 0,
+                                (size_t)(n_in_pad - n_in) * sizeof(float));
+            }
+        }
         if (!x_coh) flush(x_mem, xb);
 
-        VkDescriptorBufferInfo bi[3]{};
-        bi[0].buffer = wbuf; bi[0].offset = 0; bi[0].range = VK_WHOLE_SIZE;
-        bi[1].buffer = x_buf; bi[1].offset = 0; bi[1].range = VK_WHOLE_SIZE;
-        bi[2].buffer = o_buf; bi[2].offset = 0; bi[2].range = VK_WHOLE_SIZE;
-        VkWriteDescriptorSet wr[3]{};
-        for (int i = 0; i < 3; ++i) {
-            wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            wr[i].dstSet = set;
-            wr[i].dstBinding = (uint32_t)i;
-            wr[i].descriptorCount = 1;
-            wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            wr[i].pBufferInfo = &bi[i];
-        }
-        vkUpdateDescriptorSets(dev, 3, wr, 0, nullptr);
-
+        // 3) Um command buffer para o grupo inteiro.
         vkResetCommandPool(dev, pool, 0);
         VkCommandBufferBeginInfo cbbi{};
         cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         if (vkBeginCommandBuffer(cmd, &cbbi) != VK_SUCCESS) {
-            if (!cached) free_buffer(wbuf, wmem);
+            cleanup_prep(prep, n_items);
             return fail("vkBeginCommandBuffer falhou");
         }
+        if (qpool_ok) {
+            vkCmdResetQueryPool(cmd, qpool, 0, 2);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 0);
+        }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &set, 0, nullptr);
-        uint32_t pc[5] = {modo, n_in, n_out, lote, row_bytes};
-        vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
-        // Shader com tiling (1.6.1): um workgroup por bloco 32 linhas x 8 lote.
-        uint32_t groups = ((n_out + 31) / 32) * ((lote + 7) / 8);
-        vkCmdDispatch(cmd, groups, 1, 1);
+        int n_dispatch = 0;
+        for (int i = 0; i < n_items; ++i) {
+            VkDescriptorBufferInfo bi[3]{};
+            bi[0].buffer = prep[i].wbuf; bi[0].offset = 0; bi[0].range = VK_WHOLE_SIZE;
+            bi[1].buffer = x_buf; bi[1].offset = 0; bi[1].range = VK_WHOLE_SIZE;
+            bi[2].buffer = o_buf; bi[2].offset = prep[i].o_offset; bi[2].range = VK_WHOLE_SIZE;
+            VkWriteDescriptorSet wr[3]{};
+            for (int k = 0; k < 3; ++k) {
+                wr[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                wr[k].dstSet = sets[i];
+                wr[k].dstBinding = (uint32_t)k;
+                wr[k].descriptorCount = 1;
+                wr[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                wr[k].pBufferInfo = &bi[k];
+            }
+            vkUpdateDescriptorSets(dev, 3, wr, 0, nullptr);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &sets[i], 0, nullptr);
+            // Lote em chunks de 8 (8 acumuladores em registradores no
+            // shader); cada chunk é um dispatch no mesmo submit.
+            for (int b0 = 0; b0 < batch; b0 += 8) {
+                const uint32_t bcnt = (uint32_t)std::min(8, batch - b0);
+                const uint32_t pc[7] = {prep[i].modo, (uint32_t)n_in_pad, prep[i].n_out,
+                                        (uint32_t)batch, (uint32_t)b0, bcnt, prep[i].row_bytes};
+                vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+                const uint32_t groups = (prep[i].n_out + 63) / 64;
+                vkCmdDispatch(cmd, groups, 1, 1);
+                ++n_dispatch;
+            }
+        }
+        if (qpool_ok) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 1);
         if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
-            if (!cached) free_buffer(wbuf, wmem);
+            cleanup_prep(prep, n_items);
             return fail("vkEndCommandBuffer falhou");
         }
+        auto t0 = std::chrono::steady_clock::now();
         vkResetFences(dev, 1, &fence);
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd;
         if (vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) {
-            if (!cached) free_buffer(wbuf, wmem);
+            cleanup_prep(prep, n_items);
             return fail("vkQueueSubmit falhou");
         }
         if (vkWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ULL) != VK_SUCCESS) {
-            if (!cached) free_buffer(wbuf, wmem);
+            cleanup_prep(prep, n_items);
             return fail("GPU nao respondeu em 5 s (timeout do fence)");
         }
-        if (!o_coh) invalidate(o_mem, ob);
-        std::memcpy(o, o_map, ob);
-        if (!cached) free_buffer(wbuf, wmem);
+        const auto t1 = std::chrono::steady_clock::now();
+        const uint64_t wait_us =
+            (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+        uint64_t kernel_us = 0;
+        if (qpool_ok) {
+            uint64_t ts[2] = {0, 0};
+            if (vkGetQueryPoolResults(dev, qpool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS &&
+                ts[1] >= ts[0])
+                kernel_us = (uint64_t)((double)(ts[1] - ts[0]) * ts_period_ns / 1000.0);
+        }
+        if (!o_coh) invalidate(o_mem, o_total);
+        for (int i = 0; i < n_items; ++i)
+            std::memcpy(prep[i].o, (const uint8_t*)o_map + prep[i].o_offset,
+                        (size_t)batch * (size_t)prep[i].n_out * sizeof(float));
+        stats_add([&](GpuStats& s) {
+            s.multi_calls += 1;
+            s.matmuls_done += (uint64_t)n_items;
+            s.dispatches += (uint64_t)n_dispatch;
+            s.submits += 1;
+            s.waits += 1;
+            s.desc_updates += (uint64_t)3 * n_items;
+            s.readback_bytes += o_total;
+            s.submit_wait_us += wait_us;
+            s.kernel_us += kernel_us;
+        });
+        cleanup_prep(prep, n_items);
         return true;
     }
 
@@ -919,14 +1239,21 @@ GpuDeviceInfo vk_probe_info() {
     info.name = c.dev_name;
     info.driver = c.dev_driver;
     info.api = c.dev_api;
+    info.shader_float16 = c.dev_shader_float16;
+    info.subgroup_size = c.dev_subgroup_size;
     return info;
 }
 
-bool vk_gemm(uint32_t modo, uint32_t n_in, uint32_t n_out, uint32_t lote,
-             uint32_t row_bytes, const void* wdata, size_t wbytes,
-             const float* x, float* o, bool use_cache, uint64_t fp) {
+bool vk_gemm_multi(const float* x, int n_in, int batch,
+                   const GpuMatmulItem* items, int n_items,
+                   bool use_cache, const uint64_t* fps) {
     VkCtx& c = vk_ctx();
-    return c.gemm(modo, n_in, n_out, lote, row_bytes, wdata, wbytes, x, o, use_cache, fp);
+    return c.gemm_multi(x, n_in, batch, items, n_items, use_cache, fps);
+}
+
+bool vk_use_f16_x() {
+    VkCtx& c = vk_ctx();
+    return c.state == 1 && c.use_f16_x;
 }
 
 void vk_cache_clear() { vk_ctx().cache_clear(); }
@@ -952,10 +1279,11 @@ GpuDeviceInfo vk_probe_info() {
     return info;
 }
 
-bool vk_gemm(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const void*, size_t,
-             const float*, float*, bool, uint64_t) {
+bool vk_gemm_multi(const float*, int, int, const GpuMatmulItem*, int, bool, const uint64_t*) {
     return false;
 }
+
+bool vk_use_f16_x() { return false; }
 
 void vk_cache_clear() {}
 size_t vk_cache_entries() { return 0; }
@@ -997,21 +1325,10 @@ bool gpu_matmul(float* o, const float* x, const TensorInfo& t,
     if (!o || !x || !t.data || n_in <= 0 || n_out <= 0 || batch <= 0) return false;
     if (gpu_mode() == GpuMode::Off) return false;
     if (!gpu_built_with_vulkan()) return false;
-    // Política de offload da 1.6.1 (gpu_would_offload): GEMV e matmul
+    // Política de offload da 1.6.2 (gpu_would_offload): GEMV e matmul
     // pequeno ficam na CPU antes mesmo de inicializar a GPU.
     if (!gpu_would_offload(t.type, n_in, n_out, batch)) return false;
-    uint32_t modo;
-    size_t row_bytes;
-    if (t.type == GgmlType::F32) {
-        modo = 0;
-        row_bytes = (size_t)n_in * sizeof(float);
-    } else if (t.type == GgmlType::Q4_K) {
-        modo = 1;
-        row_bytes = ggml_row_bytes(t.type, n_in);
-    } else {
-        return false;  // outros tipos: CPU (fastmm ou genérico)
-    }
-    size_t wbytes = row_bytes * (size_t)n_out;
+    if (t.type != GgmlType::F32 && t.type != GgmlType::Q4_K) return false;
 
     std::lock_guard<std::mutex> lk(gpu_mu);
     std::string err;
@@ -1019,10 +1336,69 @@ bool gpu_matmul(float* o, const float* x, const TensorInfo& t,
         if (gpu_mode() == GpuMode::Required) avisar_exigida_uma_vez(err);
         return false;
     }
+    size_t wbytes = (t.type == GgmlType::F32)
+                        ? (size_t)n_in * 4 * (size_t)n_out
+                        : ggml_row_bytes(t.type, n_in) * (size_t)n_out;
     uint64_t fp = fingerprint(t.data, wbytes);
-    return vk_gemm(modo, (uint32_t)n_in, (uint32_t)n_out, (uint32_t)batch,
-                   (uint32_t)row_bytes, t.data, wbytes, x, o,
-                   cache_ligado(), fp);
+    GpuMatmulItem item{o, &t, n_out};
+    stats_add([](GpuStats& s) { s.matmul_calls += 1; });
+    return vk_gemm_multi(x, n_in, batch, &item, 1, cache_ligado(), &fp);
+}
+
+bool gpu_matmul_multi(const float* x, int n_in, int batch,
+                      const GpuMatmulItem* items, int n_items) {
+    if (!x || n_in <= 0 || batch <= 0 || !items || n_items <= 0 || n_items > 8) return false;
+    if (gpu_mode() == GpuMode::Off) return false;
+    if (!gpu_built_with_vulkan()) return false;
+    int64_t total_macs = 0;
+    for (int i = 0; i < n_items; ++i) {
+        if (!items[i].t || !items[i].t->data || !items[i].o || items[i].n_out <= 0) return false;
+        if (items[i].t->type != GgmlType::F32 && items[i].t->type != GgmlType::Q4_K) return false;
+        total_macs += (int64_t)n_in * items[i].n_out * batch;
+    }
+    // Política do grupo: o total de MACs passa do limiar (o custo de
+    // um submit é amortizado pelo grupo inteiro).
+    if (!gpu_would_offload_multi(total_macs, batch)) return false;
+
+    std::lock_guard<std::mutex> lk(gpu_mu);
+    std::string err;
+    if (!vk_ensure(err)) {
+        if (gpu_mode() == GpuMode::Required) avisar_exigida_uma_vez(err);
+        return false;
+    }
+    uint64_t fps[8];
+    for (int i = 0; i < n_items; ++i) {
+        const TensorInfo& t = *items[i].t;
+        size_t wbytes = (t.type == GgmlType::F32)
+                            ? (size_t)n_in * 4 * (size_t)items[i].n_out
+                            : ggml_row_bytes(t.type, n_in) * (size_t)items[i].n_out;
+        fps[i] = fingerprint(t.data, wbytes);
+    }
+    return vk_gemm_multi(x, n_in, batch, items, n_items, cache_ligado(), fps);
+}
+
+GpuStats gpu_stats() {
+    std::lock_guard<std::mutex> lk(g_stats_mu);
+    return g_stats;
+}
+
+void gpu_stats_reset() {
+    std::lock_guard<std::mutex> lk(g_stats_mu);
+    g_stats = GpuStats{};
+}
+
+std::string gpu_diag() {
+    GpuStats s = gpu_stats();
+    std::string o;
+    o += "diagnostico GPU   : " + std::to_string(s.matmul_calls) + " matmul + " +
+         std::to_string(s.multi_calls) + " grupos (" + std::to_string(s.matmuls_done) +
+         " matmuls) | " + std::to_string(s.dispatches) + " dispatches | " +
+         std::to_string(s.submits) + " submits | " + std::to_string(s.waits) + " waits | " +
+         std::to_string(s.desc_updates) + " updates de descritores\n";
+    o += "                    tempo de host em submit+wait: " + std::to_string(s.submit_wait_us / 1000) +
+         " ms | tempo de GPU (timestamp queries): " + std::to_string(s.kernel_us / 1000) +
+         " ms | readback: " + std::to_string(s.readback_bytes / 1024) + " KB\n";
+    return o;
 }
 
 void gpu_cache_clear() {
@@ -1058,16 +1434,22 @@ std::string gpu_report() {
         o += "dispositivo      : " + d.name + "\n";
         o += "driver           : " + d.driver + " | API Vulkan " + d.api + "\n";
         o += "disponivel       : sim\n";
+        o += "subgroup         : " + std::to_string(d.subgroup_size) + " threads\n";
+        o += std::string("shaderFloat16    : ") + (d.shader_float16 ? "sim" : "nao") + "\n";
     } else {
         o += "disponivel       : nao\n";
         o += "motivo           : " + d.reason + "\n";
     }
-    o += "offload          : matmul F32 e Q4_K (lote>=2, >= " +
+    o += "offload          : matmul F32 e Q4_K reempacotado (lote>=2, >= " +
          std::to_string(gpu_min_macs() / (1024 * 1024)) +
-         "M MACs; GEMV/lote 1 na CPU, salvo LUNA_GPU_GEMV=1; pesos em cache na GPU)\n";
+         "M MACs; GEMV/lote 1 na CPU, salvo LUNA_GPU_GEMV=1; prefill na CPU com LUNA_GPU_PREFILL=0; pesos em cache na GPU)\n";
+    o += std::string("entrada x        : ") +
+         (d.available ? (vk_use_f16_x() ? "FP16 empacotado (unpackHalf2x16)" : "F32 (LUNA_GPU_F16_X=0 ou pipeline FP16 indisponivel)") : "—") + "\n";
+    o += "grupos           : Q/K/V e gate/up num unico submit (1.6.2) — antes: 1 submit por matmul\n";
     o += "cache de pesos   : " + std::to_string(gpu_cache_entries()) + " tensor(es), " +
          std::to_string(gpu_cache_bytes() / (1024 * 1024)) + " MB\n";
     o += "fallback         : automatico para CPU quando a GPU nao esta disponivel\n";
+    o += gpu_diag();
     return o;
 }
 

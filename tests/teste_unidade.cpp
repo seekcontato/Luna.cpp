@@ -1696,8 +1696,9 @@ static void teste_gpu() {
         unsetenv("LUNA_GPU_MIN_MACS");
         CHECA(!gpu_would_offload(GgmlType::Q4_K, 896, 4864, 1));
     }
-    // Referência com tiling == referência direta (F32 e Q4_K, vários
+    // Reempacotamento Q4_K == referência direta (F32 e Q4_K, vários
     // formatos fora do múltiplo do bloco: 37, 300, 896; lotes 1..14).
+    // A diferença vem só do arredondamento FP16 das escalas/mins.
     {
         auto confere = [&](GgmlType ty, int NI, int NO, int B) {
             size_t wb = (ty == GgmlType::F32) ? (size_t)NO * NI * sizeof(float)
@@ -1725,16 +1726,28 @@ static void teste_gpu() {
                     }
                 }
             }
-            std::vector<float> x((size_t)B * NI), ref((size_t)B * NO), til((size_t)B * NO);
+            std::vector<float> x((size_t)B * NI), ref((size_t)B * NO), rep((size_t)B * NO);
             for (auto& v : x) v = rnd();
             CHECA(gpu_reference_gemm(ref.data(), x.data(), w.data(), ty, NI, NO, B));
-            CHECA(gpu_reference_gemm_tiled(til.data(), x.data(), w.data(), ty, NI, NO, B));
+            if (ty == GgmlType::Q4_K) {
+                // Stride reempacotado: ngroups*20 bytes, múltiplo de 16.
+                size_t rb = gpu_repacked_q4k_row_bytes(NI);
+                CHECA(rb == ((((NI + 31) / 32 + 1) & ~1) * 4 + (size_t)((NI + 31) / 32) * 16 + 15) / 16 * 16);
+                std::vector<uint8_t> wrep;
+                CHECA(gpu_repack_q4k(w.data(), ggml_row_bytes(ty, NI), NI, NO, wrep));
+                CHECA(wrep.size() == (size_t)NO * rb);
+                CHECA(gpu_reference_gemm_repacked(rep.data(), x.data(), wrep.data(), NI, NO, B));
+            } else {
+                // F32 não tem reempacotamento: a referência reempacotada
+                // não se aplica; compara a direta com ela mesma.
+                rep = ref;
+            }
             double maxd = 0, maxa = 0;
             for (size_t i = 0; i < ref.size(); ++i) {
-                maxd = std::max(maxd, (double)std::fabs((double)ref[i] - (double)til[i]));
+                maxd = std::max(maxd, (double)std::fabs((double)ref[i] - (double)rep[i]));
                 maxa = std::max(maxa, (double)std::fabs((double)ref[i]));
             }
-            CHECA(maxd < 1e-3 * (1.0 + maxa));
+            CHECA(maxd < 5e-3 * (1.0 + maxa));
         };
         confere(GgmlType::F32, 37, 53, 3);
         confere(GgmlType::F32, 256, 17, 8);
@@ -1745,13 +1758,73 @@ static void teste_gpu() {
         confere(GgmlType::Q4_K, 512, 53, 8);
         confere(GgmlType::Q4_K, 896, 96, 14);
         confere(GgmlType::Q4_K, 37, 17, 1);
-        // Argumentos inválidos e tipo sem suporte na referência tiled.
+        // Argumentos inválidos no reempacotamento e na referência.
         {
             float xx[4] = {1, 2, 3, 4}, ww[8] = {0}, oo[2] = {0};
-            CHECA(!gpu_reference_gemm_tiled(oo, xx, ww, GgmlType::Q8_K, 4, 2, 1));
-            CHECA(!gpu_reference_gemm_tiled(nullptr, xx, ww, GgmlType::F32, 4, 2, 1));
-            CHECA(!gpu_reference_gemm_tiled(oo, xx, ww, GgmlType::F32, 0, 2, 1));
+            std::vector<uint8_t> dst;
+            CHECA(!gpu_repack_q4k(nullptr, 144, 256, 2, dst));
+            CHECA(!gpu_repack_q4k(ww, 0, 256, 2, dst));
+            CHECA(!gpu_repack_q4k(ww, 144, 0, 2, dst));
+            CHECA(gpu_repacked_q4k_row_bytes(0) == 0);
+            CHECA(!gpu_reference_gemm_repacked(nullptr, xx, ww, 4, 2, 1));
+            CHECA(!gpu_reference_gemm_repacked(oo, xx, nullptr, 4, 2, 1));
+            CHECA(!gpu_reference_gemm_repacked(oo, xx, ww, 0, 2, 1));
         }
+    }
+    // Política de grupo (gpu_would_offload_multi — pura, sem GPU).
+    {
+        unsetenv("LUNA_GPU_MIN_MACS");
+        unsetenv("LUNA_GPU_GEMV");
+        unsetenv("LUNA_GPU_PREFILL");
+        // Grupo QKV do prefill (16M MACs, lote 14) vai para a GPU.
+        CHECA(gpu_would_offload_multi(16 * 1024 * 1024, 14));
+        // Grupo pequeno fica na CPU.
+        CHECA(!gpu_would_offload_multi(1000000, 14));
+        // GEMV em grupo fica na CPU por padrão.
+        CHECA(!gpu_would_offload_multi(16 * 1024 * 1024, 1));
+        // LUNA_GPU_PREFILL=0 desliga o prefill (e o grupo junto).
+        setenv("LUNA_GPU_PREFILL", "0", 1);
+        CHECA(!gpu_prefill_offload_ligado());
+        CHECA(!gpu_would_offload(GgmlType::Q4_K, 1024, 1024, 8));
+        CHECA(!gpu_would_offload_multi(16 * 1024 * 1024, 14));
+        setenv("LUNA_GPU_PREFILL", "1", 1);
+        CHECA(gpu_prefill_offload_ligado());
+        CHECA(gpu_would_offload_multi(16 * 1024 * 1024, 14));
+        unsetenv("LUNA_GPU_PREFILL");
+        CHECA(gpu_prefill_offload_ligado());
+        // GEMV em grupo com LUNA_GPU_GEMV=1 e limiar baixo vai.
+        setenv("LUNA_GPU_MIN_MACS", "1000000", 1);
+        setenv("LUNA_GPU_GEMV", "1", 1);
+        CHECA(gpu_would_offload_multi(1000000, 1));
+        unsetenv("LUNA_GPU_GEMV");
+        unsetenv("LUNA_GPU_MIN_MACS");
+        CHECA(!gpu_would_offload_multi(1000000, 1));
+        CHECA(!gpu_would_offload_multi(0, 14));
+        CHECA(!gpu_would_offload_multi(16 * 1024 * 1024, 0));
+    }
+    // Diagnóstico: contadores começam zerados e o texto não é vazio.
+    {
+        gpu_stats_reset();
+        GpuStats st = gpu_stats();
+        CHECA(st.matmul_calls == 0 && st.submits == 0 && st.dispatches == 0);
+        CHECA(st.kernel_us == 0 && st.submit_wait_us == 0);
+        std::string dg = gpu_diag();
+        CHECA(!dg.empty());
+        CHECA(dg.find("diagnostico") != std::string::npos);
+        // gpu_matmul_multi sem GPU (LUNA_GPU=0) devolve false sem tocar.
+        float x[4] = {1, 2, 3, 4};
+        float w[8] = {1, 0, 0, 0, 0, 1, 0, 0};
+        float o1[2] = {-777.f, -777.f}, o2[2] = {-888.f, -888.f};
+        TensorInfo t;
+        t.type = GgmlType::F32;
+        t.data = w;
+        GpuMatmulItem it[2] = {{o1, &t, 2}, {o2, &t, 2}};
+        CHECA(!gpu_matmul_multi(x, 4, 2, it, 2));
+        CHECA(o1[0] == -777.f && o2[0] == -888.f);
+        CHECA(!gpu_matmul_multi(nullptr, 4, 2, it, 2));
+        CHECA(!gpu_matmul_multi(x, 4, 2, nullptr, 2));
+        CHECA(!gpu_matmul_multi(x, 4, 2, it, 0));
+        CHECA(!gpu_matmul_multi(x, 4, 2, it, 9));
     }
     // Cache: limpar não derruba nada e zera as estatísticas.
     gpu_cache_clear();

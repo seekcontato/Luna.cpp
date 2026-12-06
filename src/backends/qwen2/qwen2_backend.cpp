@@ -371,9 +371,17 @@ void Qwen2Backend::forward_chunk(const int32_t* tokens, int B, int start, bool w
 
         const bool fq = fast(L.wq, H) && fast(L.wk, H) && fast(L.wv, H);
         if (fq) quantize_act(bxb_.data(), B, H);
-        if (L.wq) matmul_batch(bq_.data(), bxb_.data(), *L.wq, H, Q,  B, fq);
-        if (L.wk) matmul_batch(bk_.data(), bxb_.data(), *L.wk, H, KV, B, fq);
-        if (L.wv) matmul_batch(bv_.data(), bxb_.data(), *L.wv, H, KV, B, fq);
+        // GPU (1.6.2): Q/K/V compartilham a entrada — vão num único
+        // submit (gpu_matmul_multi); false = refaz as três na CPU.
+        {
+            GpuMatmulItem it[3] = {{bq_.data(), L.wq, Q}, {bk_.data(), L.wk, KV}, {bv_.data(), L.wv, KV}};
+            const bool feito = L.wq && L.wk && L.wv && gpu_matmul_multi(bxb_.data(), H, B, it, 3);
+            if (!feito) {
+                if (L.wq) matmul_batch(bq_.data(), bxb_.data(), *L.wq, H, Q,  B, fq);
+                if (L.wk) matmul_batch(bk_.data(), bxb_.data(), *L.wk, H, KV, B, fq);
+                if (L.wv) matmul_batch(bv_.data(), bxb_.data(), *L.wv, H, KV, B, fq);
+            }
+        }
 
         float* kc = kv_cache_.data() + (size_t)l * cfg_.max_seq_len * KV * 2;
         float* vc = kc + (size_t)cfg_.max_seq_len * KV;
@@ -421,8 +429,15 @@ void Qwen2Backend::forward_chunk(const int32_t* tokens, int B, int start, bool w
         if (L.w_gate && L.w_up && L.w_down) {
             const bool ff = fast(L.w_gate, H) && fast(L.w_up, H);
             if (ff) quantize_act(bxb_.data(), B, H);
-            matmul_batch(bgate_.data(), bxb_.data(), *L.w_gate, H, FF, B, ff);
-            matmul_batch(bup_.data(),   bxb_.data(), *L.w_up,   H, FF, B, ff);
+            // GPU (1.6.2): gate/up compartilham a entrada — um submit só.
+            {
+                GpuMatmulItem it[2] = {{bgate_.data(), L.w_gate, FF}, {bup_.data(), L.w_up, FF}};
+                const bool feito = gpu_matmul_multi(bxb_.data(), H, B, it, 2);
+                if (!feito) {
+                    matmul_batch(bgate_.data(), bxb_.data(), *L.w_gate, H, FF, B, ff);
+                    matmul_batch(bup_.data(),   bxb_.data(), *L.w_up,   H, FF, B, ff);
+                }
+            }
             for (size_t i = 0; i < (size_t)B * FF; ++i) {
                 const float g = bgate_[i];
                 bff_[i] = (g / (1.0f + std::exp(-g))) * bup_[i];
@@ -471,10 +486,18 @@ void Qwen2Backend::forward_impl(int32_t tid, int pos, bool want_logits) {
             std::memcpy(xb_.data(), x_.data(), H * sizeof(float));
         }
 
-        // 3) QKV projections + bias
-        if (L.wq) matmul(q_.data(), xb_.data(), *L.wq, H, Q);
-        if (L.wk) matmul(k_.data(), xb_.data(), *L.wk, H, KV);
-        if (L.wv) matmul(v_.data(), xb_.data(), *L.wv, H, KV);
+        // 3) QKV projections + bias (GPU 1.6.2: um submit só p/ QKV;
+        // false = refaz as três na CPU; o GEMV segue na CPU por
+        // padrão — o grupo só anda com LUNA_GPU_GEMV=1).
+        {
+            GpuMatmulItem it[3] = {{q_.data(), L.wq, Q}, {k_.data(), L.wk, KV}, {v_.data(), L.wv, KV}};
+            const bool feito = L.wq && L.wk && L.wv && gpu_matmul_multi(xb_.data(), H, 1, it, 3);
+            if (!feito) {
+                if (L.wq) matmul(q_.data(), xb_.data(), *L.wq, H, Q);
+                if (L.wk) matmul(k_.data(), xb_.data(), *L.wk, H, KV);
+                if (L.wv) matmul(v_.data(), xb_.data(), *L.wv, H, KV);
+            }
+        }
         add_bias(q_.data(), L.bq, Q);
         add_bias(k_.data(), L.bk, KV);
         add_bias(v_.data(), L.bv, KV);
@@ -526,10 +549,14 @@ void Qwen2Backend::forward_impl(int32_t tid, int pos, bool want_logits) {
             rmsnorm(xb_.data(), x_.data(), w, H);
         }
 
-        // 9) SwiGLU
+        // 9) SwiGLU (GPU 1.6.2: gate/up num único submit).
         if (L.w_gate && L.w_up && L.w_down) {
-            matmul(gate_.data(), xb_.data(), *L.w_gate, H, FF);
-            matmul(up_.data(),   xb_.data(), *L.w_up,   H, FF);
+            GpuMatmulItem it[2] = {{gate_.data(), L.w_gate, FF}, {up_.data(), L.w_up, FF}};
+            const bool feito = gpu_matmul_multi(xb_.data(), H, 1, it, 2);
+            if (!feito) {
+                matmul(gate_.data(), xb_.data(), *L.w_gate, H, FF);
+                matmul(up_.data(),   xb_.data(), *L.w_up,   H, FF);
+            }
             for (int i = 0; i < FF; ++i) {
                 float g = gate_[i];
                 ff_[i] = (g / (1.0f + std::exp(-g))) * up_[i];
