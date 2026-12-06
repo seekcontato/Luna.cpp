@@ -9,8 +9,10 @@
 #include "luna/sysinfo.h"
 #include "luna/httpserver.h"
 #include "luna/brain.h"
+#include "luna/embed.h"
 #include "luna/pool.h"
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -45,6 +47,12 @@ static void usage(const char* p) {
         "  %s verify  <modelo> [--text T]  (confere: caminho em lote == caminho antigo?)\n"
         "  %s about   <modelo>             (quem e o modelo: nome, parametros, quantizacao, contexto)\n"
         "  %s brain   stats | list [N] | search <termo> | add <texto> | forget <id>\n"
+        "             | buscar <pergunta> [--modo lexico|semantico|hibrido] [-m <modelo>] [-k N]\n"
+        "             | reindexar -m <modelo>  (calcula o embedding das lembrancas sem vetor)\n"
+        "  %s embed   -m <modelo> [--pooling last|mean] [--max-tokens N] [--save arq.emb] \"texto\"\n"
+        "             (embedding do texto: vetor normalizado, sem gerar texto)\n"
+        "  %s similaridade -m <modelo> [--pooling last|mean] \"texto A\" \"texto B\"\n"
+        "             (cosseno entre os embeddings dos dois textos)\n"
         "  %s sessions                     (conversas salvas)\n"
         "  %s models  [pasta] [--all|--scan] (lista .gguf; --all procura em todas as pastas de modelo)\n"
         "  %s inspect <modelo>\n"
@@ -88,7 +96,7 @@ static void usage(const char* p) {
         "      cache de pesos da GPU (sobe o peso a cada matmul — mais lento).\n"
         "      LUNA_GPU_MIN_MACS=N muda o limiar de offload (padrao 8M MACs);\n"
         "      LUNA_GPU_GEMV=1 reativa o offload do decode (lote 1).\n",
-        p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p);
+        p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p);
 }
 
 static bool resolve_or_report(const std::string& query, std::string& out_path) {
@@ -530,8 +538,15 @@ static std::string one_line(std::string t, size_t n) {
 static void print_recalls(const std::vector<Recall>& rs, bool with_score) {
     if (rs.empty()) { std::printf("  (nada)\n"); return; }
     for (auto& r : rs) {
-        if (with_score) std::printf("  [%llu] %-8s %.2f  %s\n", (unsigned long long)r.id, r.kind.c_str(), r.score, one_line(r.text, 110).c_str());
-        else            std::printf("  [%llu] %-8s %s\n", (unsigned long long)r.id, r.kind.c_str(), one_line(r.text, 110).c_str());
+        if (with_score) {
+            std::printf("  [%llu] %-8s %.2f", (unsigned long long)r.id, r.kind.c_str(), r.score);
+            // Componentes (1.7.0): no modo semântico/híbrido, mostra de
+            // onde veio o score; no léxico, cos_sim é 0 e some.
+            if (r.cos_sim != 0.f) std::printf("  cos %.2f", r.cos_sim);
+            if (r.cos_sim != 0.f && r.bm25 != 0.f) std::printf("  bm25 %.2f", r.bm25);
+            std::printf("  %s\n", one_line(r.text, 100).c_str());
+        }
+        else std::printf("  [%llu] %-8s %s\n", (unsigned long long)r.id, r.kind.c_str(), one_line(r.text, 110).c_str());
     }
 }
 
@@ -1414,6 +1429,128 @@ static int cmd_about(int argc, char** argv) {
     return 0;
 }
 
+// ---------- embeddings (1.7.0) ----------
+// Carrega o modelo e devolve o backend pronto para embutir. O ChatState
+// fica vivo no chamador (o backend aponta para o GGUF dele).
+static bool load_for_embed(const std::string& path, ChatState& S) {
+    Opts o;
+    o.use_brain = false;
+    attach_brain(S, o);
+    if (!load_model_smart(S, path, false)) return false;
+    if (!S.backend || S.backend->hidden_size() <= 0) {
+        std::fprintf(stderr, "este modelo nao expoe hidden state (sem suporte a embeddings)\n");
+        return false;
+    }
+    return true;
+}
+
+static void print_embedding(const Embedding& e, const std::string& text, double secs) {
+    std::printf("modelo    : %s\n", e.model.c_str());
+    std::printf("texto     : %s\n", one_line(text, 100).c_str());
+    std::printf("dimensao  : %d\n", e.dim);
+    std::printf("pooling   : %s\n", e.pooling.c_str());
+    double n = 0;
+    for (float x : e.vec) n += (double)x * x;
+    std::printf("norma L2  : %.4f\n", std::sqrt(n));
+    std::printf("tempo     : %.1fs\n", secs);
+    std::printf("primeiros : [");
+    for (int i = 0; i < std::min(e.dim, 8); ++i)
+        std::printf("%s%.4f", i ? ", " : "", e.vec[(size_t)i]);
+    std::printf(e.dim > 8 ? ", ...]\n" : "]\n");
+}
+
+static int cmd_embed(int argc, char** argv) {
+    std::string model, pooling = "last", save;
+    int max_tokens = 128;
+    std::string text;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() -> const char* {
+            if (i + 1 >= argc) { std::fprintf(stderr, "opcao '%s' sem valor -- ignorada\n", a.c_str()); return ""; }
+            return argv[++i];
+        };
+        if      (a == "-m")            model = next();
+        else if (a == "--pooling")     pooling = next();
+        else if (a == "--max-tokens")  { const char* v = next(); if (*v) max_tokens = std::atoi(v); }
+        else if (a == "--save")        save = next();
+        else if (a == "--help" || a == "-h") { usage(argv[0]); return 0; }
+        else { if (!text.empty()) text += ' '; text += a; }
+    }
+    if (model.empty() || text.empty()) { usage(argv[0]); return 1; }
+    if (pooling != "last" && pooling != "mean") {
+        std::fprintf(stderr, "pooling '%s' desconhecido (use 'last' ou 'mean')\n", pooling.c_str());
+        return 1;
+    }
+    std::string path;
+    if (!resolve_or_report(model, path)) return 1;
+    ChatState S;
+    if (!load_for_embed(path, S)) return 1;
+    auto t0 = std::chrono::steady_clock::now();
+    Embedding e;
+    std::string err;
+    if (!embed_text(*S.backend, text, max_tokens, pooling, e, &err)) {
+        std::fprintf(stderr, "embed falhou: %s\n", err.c_str());
+        return 1;
+    }
+    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    print_embedding(e, text, secs);
+    if (!save.empty()) {
+        if (save_embedding(save, e)) std::printf("salvo em  : %s\n", save.c_str());
+        else { std::fprintf(stderr, "nao consegui salvar '%s'\n", save.c_str()); return 1; }
+    }
+    return 0;
+}
+
+static int cmd_similaridade(int argc, char** argv) {
+    std::string model, pooling = "last";
+    int max_tokens = 128;
+    std::vector<std::string> texts;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() -> const char* {
+            if (i + 1 >= argc) { std::fprintf(stderr, "opcao '%s' sem valor -- ignorada\n", a.c_str()); return ""; }
+            return argv[++i];
+        };
+        if      (a == "-m")            model = next();
+        else if (a == "--pooling")     pooling = next();
+        else if (a == "--max-tokens")  { const char* v = next(); if (*v) max_tokens = std::atoi(v); }
+        else if (a == "--help" || a == "-h") { usage(argv[0]); return 0; }
+        else texts.push_back(a);
+    }
+    if (model.empty() || texts.size() != 2) {
+        std::fprintf(stderr, "uso: luna similaridade -m <modelo> \"texto A\" \"texto B\"\n");
+        return 1;
+    }
+    if (pooling != "last" && pooling != "mean") {
+        std::fprintf(stderr, "pooling '%s' desconhecido (use 'last' ou 'mean')\n", pooling.c_str());
+        return 1;
+    }
+    std::string path;
+    if (!resolve_or_report(model, path)) return 1;
+    ChatState S;
+    if (!load_for_embed(path, S)) return 1;
+    Embedding ea, eb;
+    std::string err;
+    if (!embed_text(*S.backend, texts[0], max_tokens, pooling, ea, &err) ||
+        !embed_text(*S.backend, texts[1], max_tokens, pooling, eb, &err)) {
+        std::fprintf(stderr, "embed falhou: %s\n", err.c_str());
+        return 1;
+    }
+    float cos = cosine_similarity(ea.vec, eb.vec);
+    std::printf("modelo    : %s (dim %d, pooling %s)\n", ea.model.c_str(), ea.dim, pooling.c_str());
+    std::printf("A         : %s\n", one_line(texts[0], 100).c_str());
+    std::printf("B         : %s\n", one_line(texts[1], 100).c_str());
+    // Rótulos calibrados para embedding de LM generativo (1.7.0): os
+    // vetores são anisotrópicos — até textos sem relação dão ~0,7 no
+    // Qwen2.5-0.5B. O que vale é a ORDEM (relacionado > não relacionado),
+    // não o valor absoluto. Ver MELHORIAS.md §20.
+    std::printf("cosseno   : %.3f  (%s)\n", cos,
+                cos >= 0.9f ? "muito parecidos" :
+                cos >= 0.8f ? "parecidos" :
+                cos >= 0.65f ? "pouco parecidos" : "sem relacao");
+    return 0;
+}
+
 // ---------- brain ----------
 static int cmd_brain(int argc, char** argv) {
     if (argc < 3) { usage(argv[0]); return 1; }
@@ -1421,14 +1558,25 @@ static int cmd_brain(int argc, char** argv) {
     parse_opts(argc, argv, 3, o);
     std::string sub = argv[2];
 
-    // junta os argumentos livres (tudo que não é opção) num texto só
+    // Opções próprias do brain (1.7.0): modelo p/ embutir, modo de busca,
+    // pooling e k — os valores delas NÃO entram no texto livre.
+    std::string model, modo = "lexico", pooling = "last";
+    int k = 10, max_tokens = 128;
     std::string rest;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--brain" || a == "--ctx" || a == "--session") { ++i; continue; }
-        if (a == "--no-brain" || a == "--think") continue;
-        if (!rest.empty()) rest += ' ';
-        rest += a;
+        auto next = [&]() -> const char* {
+            if (i + 1 >= argc) { std::fprintf(stderr, "opcao '%s' sem valor -- ignorada\n", a.c_str()); return ""; }
+            return argv[++i];
+        };
+        if (a == "-m")            model = next();
+        else if (a == "--modo")    modo = next();
+        else if (a == "--pooling") pooling = next();
+        else if (a == "-k")        { const char* v = next(); if (*v) k = std::atoi(v); }
+        else if (a == "--max-tokens") { const char* v = next(); if (*v) max_tokens = std::atoi(v); }
+        else if (a == "--brain" || a == "--ctx" || a == "--session") { ++i; continue; }
+        else if (a == "--no-brain" || a == "--think") continue;
+        else { if (!rest.empty()) rest += ' '; rest += a; }
     }
 
     Brain b;
@@ -1437,10 +1585,74 @@ static int cmd_brain(int argc, char** argv) {
     if (sub == "stats") {
         std::printf("pasta       : %s\nlembrancas  : %zu\ntamanho     : %.1f KB\nsessoes     : %zu\n",
                     b.dir().c_str(), b.size(), b.file_bytes() / 1024.0, session_list(o.brain_dir).size());
+        std::printf("embeddings  : %zu de %zu lembrancas", b.embedding_count(), b.size());
+        if (b.embedding_dim() > 0) std::printf(" (dim %d)\n", b.embedding_dim());
+        else std::printf(" — rode 'luna brain reindexar -m <modelo>'\n");
         return 0;
     }
     if (sub == "list") { print_recalls(b.recent(rest.empty() ? 20 : std::atoi(rest.c_str())), false); return 0; }
     if (sub == "search" && !rest.empty()) { print_recalls(b.search(rest, 10, 0.f), true); return 0; }
+    if (sub == "buscar" && !rest.empty()) {
+        if (modo != "lexico" && modo != "semantico" && modo != "hibrido") {
+            std::fprintf(stderr, "modo '%s' desconhecido (use lexico, semantico ou hibrido)\n", modo.c_str());
+            return 1;
+        }
+        if (k < 1) k = 10;
+        if (modo == "lexico") {
+            print_recalls(b.search(rest, k, 0.f), true);
+            return 0;
+        }
+        // Semântico e híbrido precisam do embedding da pergunta.
+        if (model.empty()) {
+            std::fprintf(stderr, "o modo '%s' precisa de um modelo: use -m <modelo>\n", modo.c_str());
+            return 1;
+        }
+        std::string path;
+        if (!resolve_or_report(model, path)) return 1;
+        ChatState S;
+        if (!load_for_embed(path, S)) return 1;
+        Embedding q;
+        std::string err;
+        if (!embed_text(*S.backend, rest, max_tokens, pooling, q, &err)) {
+            std::fprintf(stderr, "nao consegui embutir a pergunta: %s\n", err.c_str());
+            return 1;
+        }
+        if (b.embedding_count() == 0)
+            std::fprintf(stderr, "[aviso] nenhuma lembranca tem embedding ainda — rode 'luna brain reindexar -m %s'\n", model.c_str());
+        SearchMode m = (modo == "semantico") ? SearchMode::Semantic : SearchMode::Hybrid;
+        print_recalls(b.search_mode(rest, k, 0.f, m, &q.vec), true);
+        return 0;
+    }
+    if (sub == "reindexar") {
+        if (model.empty()) {
+            std::fprintf(stderr, "uso: luna brain reindexar -m <modelo> [--pooling last|mean]\n");
+            return 1;
+        }
+        if (pooling != "last" && pooling != "mean") {
+            std::fprintf(stderr, "pooling '%s' desconhecido (use 'last' ou 'mean')\n", pooling.c_str());
+            return 1;
+        }
+        std::string path;
+        if (!resolve_or_report(model, path)) return 1;
+        ChatState S;
+        if (!load_for_embed(path, S)) return 1;
+        const std::string model_name = S.backend->model_name();
+        size_t failed = 0, total = b.size();
+        size_t done = b.reindex_missing(
+            [&](const std::string& text) {
+                Embedding e;
+                std::string err;
+                if (!embed_text(*S.backend, text, max_tokens, pooling, e, &err)) {
+                    std::fprintf(stderr, "[reindexar] falhou em '%.40s...': %s\n", text.c_str(), err.c_str());
+                    return std::vector<float>{};
+                }
+                return e.vec;
+            }, model_name, &failed);
+        std::printf("reindexado: %zu de %zu lembrancas (modelo %s, pooling %s, dim %d)\n",
+                    done, total, model_name.c_str(), pooling.c_str(), S.backend->hidden_size());
+        if (failed) std::printf("falhas    : %zu (seguem sem embedding, busca lexica continua valendo)\n", failed);
+        return 0;
+    }
     if (sub == "add" && !rest.empty()) {
         uint64_t id = b.add("fato", rest, 2.0f);
         if (id) std::printf("lembrado [%llu]\n", (unsigned long long)id);
@@ -1493,7 +1705,9 @@ int main(int argc, char** argv) {
     if (argc < 2) { usage(argv[0]); return 1; }
     std::string cmd = argv[1];
     if (cmd == "--help" || cmd == "-h" || cmd == "help") { usage(argv[0]); return 0; }
-    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.6.2 (C++20, sem dependencias de ML)\n"); return 0; }
+    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.7.0 (C++20, sem dependencias de ML)\n"); return 0; }
+    if (cmd == "embed")                 return cmd_embed(argc, argv);
+    if (cmd == "similaridade")          return cmd_similaridade(argc, argv);
     if (cmd == "gpu")                   return cmd_gpu(argc, argv);
     if (cmd == "families")              return cmd_families();
     if (cmd == "mmproj" && argc >= 3)   return cmd_mmproj(argc, argv);

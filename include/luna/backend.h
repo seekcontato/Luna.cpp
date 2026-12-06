@@ -44,6 +44,20 @@ public:
     // max_seq_len().
     virtual void set_ctx_limit(int) {}
 
+    // ---- Embeddings (1.7.0): hidden state do último token processado ----
+    // Depois de forward()/forward_no_logits(), o vetor hidden final (já
+    // normalizado pela norm de saída) fica disponível aqui — é o que o
+    // comando `luna embed` usa, sem precisar do LM head. Padrão: sem
+    // suporte (hidden_size 0, hidden_state nulo).
+    virtual int hidden_size() const { return 0; }
+    virtual const float* hidden_state() const { return nullptr; }
+
+    // Processa um token sem calcular o LM head (logits): o hidden final
+    // fica em hidden_state(). Pular o LM head importa — no Qwen2.5 são
+    // 151936 linhas, ~40% do custo do forward. Padrão: forward normal
+    // (backends sem a otimização continuam funcionando, só mais lentos).
+    virtual void forward_no_logits(int32_t token, int pos) { forward(token, pos); }
+
     virtual const float* logits() const = 0;
     virtual int   vocab_size() const = 0;
     virtual int   max_seq_len() const = 0;

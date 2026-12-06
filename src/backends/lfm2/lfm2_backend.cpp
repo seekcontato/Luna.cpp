@@ -411,6 +411,16 @@ void Lfm2Backend::forward_conv(Layer& L, int l, int pos) {
     }
 }
 
+void Lfm2Backend::forward_no_logits(int32_t token, int pos) {
+    int H = cfg_.hidden_size;
+    if (token < 0 || token >= cfg_.vocab_size || pos < 0 || pos >= cfg_.max_seq_len) return;
+    auto deq_emb = get_dequant(emb_->type);
+    if (!deq_emb) return;
+    size_t epr = ggml_row_bytes(emb_->type, H);
+    deq_emb((const uint8_t*)emb_->data + (size_t)token * epr, x_.data(), H);
+    forward_hidden(pos, false);
+}
+
 void Lfm2Backend::forward(int32_t tid, int pos) {
     int H = cfg_.hidden_size;
 
@@ -429,7 +439,7 @@ void Lfm2Backend::forward_embd(const float* emb, int pos) {
     forward_hidden(pos);
 }
 
-void Lfm2Backend::forward_hidden(int pos) {
+void Lfm2Backend::forward_hidden(int pos, bool want_logits) {
     int H = cfg_.hidden_size;
     int FF = cfg_.intermediate_size;
 
@@ -473,6 +483,9 @@ void Lfm2Backend::forward_hidden(int pos) {
         rmsnorm(x_.data(), x_.data(), w, H);
     }
 
+    // Sem logits (embeddings, 1.7.0): o hidden final ja esta
+    // normalizado em x_; o LM head e o matmul mais caro e nao faz falta.
+    if (!want_logits) return;
     const TensorInfo* lmh = out_w_ ? out_w_ : emb_;
     matmul(logits_.data(), x_.data(), *lmh, H, cfg_.vocab_size);
 }

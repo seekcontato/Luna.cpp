@@ -392,7 +392,7 @@ void Qwen3Backend::forward_batch(const int32_t* tokens, int n, int start_pos) {
         forward_core(tokens + i, std::min(MAX_BATCH, n - i), start_pos + i);
 }
 
-void Qwen3Backend::forward_core(const int32_t* toks, int B, int start_pos) {
+void Qwen3Backend::forward_core(const int32_t* toks, int B, int start_pos, bool want_logits) {
     const int H = cfg_.hidden_size;
     const int Q = cfg_.n_heads * cfg_.head_dim;
     const int KV = cfg_.n_kv_heads * cfg_.head_dim;
@@ -528,9 +528,12 @@ void Qwen3Backend::forward_core(const int32_t* toks, int B, int start_pos) {
     }
 
     // Cabeça de projeção: só o ÚLTIMO token do lote precisa de logits.
+    // Com want_logits=false (embeddings, 1.7.0) ela é pulada: o hidden
+    // final já está normalizado em x_ e é o que interessa.
+    if (!want_logits) return;
+    const TensorInfo* lmh = out_w_ ? out_w_ : emb_;
     // São 151936 x 1024 = 155 milhões de MACs por token (40% do custo do
     // modelo). Calcular isso 91 vezes durante o prefill era desperdício puro.
-    const TensorInfo* lmh = out_w_ ? out_w_ : emb_;
     matmul_batch(logits_.data(), x_.data() + (size_t)(B - 1) * H, *lmh, H, cfg_.vocab_size, 1, false);
 }
 

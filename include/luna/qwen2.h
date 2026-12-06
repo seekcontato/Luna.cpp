@@ -12,6 +12,11 @@ public:
     void forward_batch(const int32_t* tokens, int n, int start_pos) override;
     void reset() override;
 
+    // Embeddings (1.7.0): hidden final em x_, sem LM head.
+    int hidden_size() const override { return cfg_.hidden_size; }
+    const float* hidden_state() const override { return x_.data(); }
+    void forward_no_logits(int32_t token, int pos) override { forward_impl(token, pos, false); }
+
     const float* logits() const override { return logits_.data(); }
     int vocab_size() const override { return cfg_.vocab_size; }
     int max_seq_len() const override { return cfg_.max_seq_len; }

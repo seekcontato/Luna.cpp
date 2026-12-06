@@ -24,6 +24,11 @@ public:
     int32_t think_open_id()  const override { return think_open_; }
     int32_t think_close_id() const override { return think_close_; }
 
+    // Embeddings (1.7.0): hidden final na linha 0 de x_, sem LM head.
+    int hidden_size() const override { return cfg_.hidden_size; }
+    const float* hidden_state() const override { return x_.data(); }
+    void forward_no_logits(int32_t token, int pos) override { forward_core(&token, 1, pos, false); }
+
     // Diagnóstico: bytes de KV cache realmente alocados (o antigo alocava
     // tudo de uma vez: 448 MB no Qwen3-0.6B, mesmo com 50 tokens de conversa).
     size_t kv_bytes() const;
@@ -106,7 +111,7 @@ private:
     void quantize_act(const float* x, int B, int n_in);
     void rope_batch(float* q, float* k, int B, int start_pos);
     void attention(int layer, int start_pos, int B);
-    void forward_core(const int32_t* toks, int B, int start_pos);
+    void forward_core(const int32_t* toks, int B, int start_pos, bool want_logits = true);
 };
 
 }

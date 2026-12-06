@@ -132,7 +132,12 @@ private:
     // Camadas + norm final + logits, com x_ já preenchido (pelo
     // embedding do token em forward() ou pelo vetor pronto em
     // forward_embd()). Mesmo caminho nos dois casos.
-    void forward_hidden(int pos);
+    void forward_hidden(int pos, bool want_logits = true);
+
+    // Embeddings (1.7.0): hidden final em x_, sem LM head.
+    int hidden_size() const override { return cfg_.hidden_size; }
+    const float* hidden_state() const override { return x_.data(); }
+    void forward_no_logits(int32_t token, int pos) override;
 };
 
 }

@@ -1,4 +1,5 @@
 #include "luna/brain.h"
+#include "luna/embed.h"
 #include "luna/jsonlite.h"
 #include <algorithm>
 #include <cmath>
@@ -125,6 +126,22 @@ bool Brain::open(const std::string& dir) {
         std::string line;
         while (std::getline(f, line)) {
             if (line.empty()) continue;
+            // Linha de embedding (1.7.0): {"emb_id":N,"model":"...","emb":[...]}
+            // — só-acrescenta, como o "del" abaixo; não reescreve a memória.
+            if (line.find("\"emb_id\"") != std::string::npos) {
+                double eid = 0;
+                if (json::get_number(line, "emb_id", eid)) {
+                    auto it = id_to_idx_.find((uint64_t)eid);
+                    if (it != id_to_idx_.end() && !docs_[it->second].deleted) {
+                        std::vector<float> v;
+                        if (json::get_float_array(line, "emb", v) && !v.empty()) {
+                            docs_[it->second].embedding = std::move(v);
+                            json::get_string(line, "model", docs_[it->second].embed_model);
+                        }
+                    }
+                }
+                continue;
+            }
             double did = 0;
             std::string tmp;
             if (line.find("\"del\"") != std::string::npos && json::get_number(line, "del", did)) {
@@ -144,6 +161,11 @@ bool Brain::open(const std::string& dir) {
             if (json::get_number(line, "imp", n)) m.importance = (float)n;
             json::get_string(line, "kind", m.kind);
             if (!json::get_string(line, "text", m.text)) continue;
+            // Embedding inline (se a linha tiver "emb":[...]) — o formato
+            // atual grava via {"emb_id":...}, mas aceitar inline não custa
+            // nada e deixa o arquivo legível por outras ferramentas.
+            json::get_float_array(line, "emb", m.embedding);
+            json::get_string(line, "model", m.embed_model);
             uint32_t idx = (uint32_t)docs_.size();
             id_to_idx_[m.id] = idx;
             if (m.id >= next_id_) next_id_ = m.id + 1;
@@ -203,27 +225,116 @@ bool Brain::forget(uint64_t id) {
     return true;
 }
 
-static Recall to_recall(const Memory& m, float score) {
+static Recall to_recall(const Memory& m, float score, float bm25 = 0.f, float cos_sim = 0.f) {
     Recall r;
     r.id = m.id; r.score = score; r.ts = m.ts; r.kind = m.kind; r.text = m.text;
+    r.bm25 = bm25; r.cos_sim = cos_sim;
     return r;
 }
 
 std::vector<Recall> Brain::search(const std::string& query, int k, float min_score) const {
+    return search_mode(query, k, min_score, SearchMode::Lexical, nullptr);
+}
+
+std::vector<Recall> Brain::search_semantic(const std::vector<float>& query_emb, int k,
+                                           float min_score) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<Recall> out;
+    if (live_ == 0 || k <= 0 || query_emb.empty()) return out;
+    std::vector<std::pair<float, uint32_t>> ranked;
+    for (uint32_t i = 0; i < docs_.size(); ++i) {
+        const Memory& m = docs_[i];
+        if (m.deleted || !m.has_embedding()) continue;
+        if (m.embedding.size() != query_emb.size()) continue;  // outro modelo/dimensão
+        float cos = cosine_similarity(query_emb, m.embedding);
+        float s = cos * (0.75f + 0.25f * m.importance);
+        if (s >= min_score) ranked.emplace_back(s, i);
+    }
+    size_t take = std::min<size_t>((size_t)k, ranked.size());
+    std::partial_sort(ranked.begin(), ranked.begin() + take, ranked.end(),
+        [](auto& a, auto& c) { return a.first != c.first ? a.first > c.first : a.second > c.second; });
+    for (size_t i = 0; i < take; ++i) {
+        const Memory& m = docs_[ranked[i].second];
+        out.push_back(to_recall(m, ranked[i].first, 0.f,
+                                cosine_similarity(query_emb, m.embedding)));
+    }
+    return out;
+}
+
+std::vector<Recall> Brain::search_mode(const std::string& query, int k, float min_score,
+                                       SearchMode mode,
+                                       const std::vector<float>* query_emb) const {
+    if (mode == SearchMode::Semantic) {
+        if (!query_emb) return {};
+        return search_semantic(*query_emb, k, min_score);
+    }
+    if (mode != SearchMode::Hybrid) {
+        // Léxico (o comportamento de sempre).
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<Recall> out;
+        if (live_ == 0 || k <= 0) return out;
+        auto score = bm25_raw(query);
+        std::vector<std::pair<float, uint32_t>> ranked;
+        ranked.reserve(score.size());
+        for (auto& kv : score) {
+            const Memory& m = docs_[kv.first];
+            float s = kv.second * (0.75f + 0.25f * m.importance);
+            if (s >= min_score) ranked.emplace_back(s, kv.first);
+        }
+        size_t take = std::min<size_t>((size_t)k, ranked.size());
+        std::partial_sort(ranked.begin(), ranked.begin() + take, ranked.end(),
+            [](auto& a, auto& c) { return a.first != c.first ? a.first > c.first : a.second > c.second; });
+        for (size_t i = 0; i < take; ++i)
+            out.push_back(to_recall(docs_[ranked[i].second], ranked[i].first, score[ranked[i].second], 0.f));
+        return out;
+    }
+    // Híbrido: 0.5 * BM25 normalizado + 0.5 * cosseno normalizado.
+    // Sem embedding na pergunta, cai para o léxico (aviso vai no CLI).
+    if (!query_emb || query_emb->empty()) return search_mode(query, k, min_score, SearchMode::Lexical, nullptr);
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<Recall> out;
     if (live_ == 0 || k <= 0) return out;
+    auto bm = bm25_raw(query);
+    float bm_max = 0.f;
+    for (auto& kv : bm) bm_max = std::max(bm_max, kv.second);
+    std::vector<std::pair<float, uint32_t>> ranked;
+    for (uint32_t i = 0; i < docs_.size(); ++i) {
+        const Memory& m = docs_[i];
+        if (m.deleted) continue;
+        float bm_n = (bm_max > 0.f && bm.count(i)) ? bm[i] / bm_max : 0.f;
+        float cos = 0.f, cos_n = 0.f;
+        if (m.has_embedding() && m.embedding.size() == query_emb->size()) {
+            cos = cosine_similarity(*query_emb, m.embedding);
+            cos_n = (cos + 1.f) / 2.f;   // [-1,1] -> [0,1]
+        }
+        if (bm_n <= 0.f && cos_n <= 0.f) continue;
+        float s = (0.5f * bm_n + 0.5f * cos_n) * (0.75f + 0.25f * m.importance);
+        if (s >= min_score) ranked.emplace_back(s, i);
+    }
+    size_t take = std::min<size_t>((size_t)k, ranked.size());
+    std::partial_sort(ranked.begin(), ranked.begin() + take, ranked.end(),
+        [](auto& a, auto& c) { return a.first != c.first ? a.first > c.first : a.second > c.second; });
+    for (size_t i = 0; i < take; ++i) {
+        const Memory& m = docs_[ranked[i].second];
+        float cos = (m.has_embedding() && m.embedding.size() == query_emb->size())
+                        ? cosine_similarity(*query_emb, m.embedding) : 0.f;
+        out.push_back(to_recall(m, ranked[i].first,
+                                bm.count(ranked[i].second) ? bm[ranked[i].second] : 0.f, cos));
+    }
+    return out;
+}
 
+std::unordered_map<uint32_t, float> Brain::bm25_raw(const std::string& query) const {
+    std::unordered_map<uint32_t, float> score;
     auto qterms = terms_of(query);
     std::sort(qterms.begin(), qterms.end());
     qterms.erase(std::unique(qterms.begin(), qterms.end()), qterms.end());
-    if (qterms.empty()) return out;
+    if (qterms.empty()) return score;
 
     const float k1 = 1.2f, b = 0.75f;
     float avgdl = live_ ? (float)total_len_ / (float)live_ : 1.f;
     if (avgdl < 1.f) avgdl = 1.f;
 
-    std::unordered_map<uint32_t, float> score;
     for (auto& t : qterms) {
         auto it = postings_.find(t);
         if (it == postings_.end()) continue;
@@ -237,19 +348,7 @@ std::vector<Recall> Brain::search(const std::string& query, int k, float min_sco
             score[pr.first] += idf * (tf * (k1 + 1.f)) / (tf + k1 * (1.f - b + b * dl / avgdl));
         }
     }
-
-    std::vector<std::pair<float, uint32_t>> ranked;
-    ranked.reserve(score.size());
-    for (auto& kv : score) {
-        const Memory& m = docs_[kv.first];
-        float s = kv.second * (0.75f + 0.25f * m.importance);
-        if (s >= min_score) ranked.emplace_back(s, kv.first);
-    }
-    size_t take = std::min<size_t>((size_t)k, ranked.size());
-    std::partial_sort(ranked.begin(), ranked.begin() + take, ranked.end(),
-        [](auto& a, auto& c) { return a.first != c.first ? a.first > c.first : a.second > c.second; });
-    for (size_t i = 0; i < take; ++i) out.push_back(to_recall(docs_[ranked[i].second], ranked[i].first));
-    return out;
+    return score;
 }
 
 std::vector<Recall> Brain::recent(int n) const {
@@ -266,6 +365,64 @@ bool Brain::get(uint64_t id, Memory& out) const {
     if (it == id_to_idx_.end() || docs_[it->second].deleted) return false;
     out = docs_[it->second];
     return true;
+}
+
+// ---- Embeddings (1.7.0) ----
+bool Brain::set_embedding(uint64_t id, const std::vector<float>& vec, const std::string& model) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (vec.empty() || !out_) return false;
+    auto it = id_to_idx_.find(id);
+    if (it == id_to_idx_.end() || docs_[it->second].deleted) return false;
+    Memory& m = docs_[it->second];
+    if (m.has_embedding() && m.embedding.size() != vec.size()) return false;  // outra dimensão
+    std::string line = "{\"emb_id\":" + std::to_string((unsigned long long)id) +
+                       ",\"model\":\"" + json::escape(model) + "\",\"emb\":[";
+    char buf[32];
+    for (size_t i = 0; i < vec.size(); ++i) {
+        if (i) line += ',';
+        std::snprintf(buf, sizeof(buf), "%.6g", (double)vec[i]);
+        line += buf;
+    }
+    line += "]}";
+    if (!write_line(line)) return false;
+    m.embedding = vec;
+    m.embed_model = model;
+    return true;
+}
+
+size_t Brain::embedding_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t n = 0;
+    for (auto& m : docs_) if (!m.deleted && m.has_embedding()) ++n;
+    return n;
+}
+
+int Brain::embedding_dim() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& m : docs_) if (!m.deleted && m.has_embedding()) return (int)m.embedding.size();
+    return 0;
+}
+
+size_t Brain::reindex_missing(const std::function<std::vector<float>(const std::string&)>& embed,
+                              const std::string& model, size_t* failed) {
+    if (failed) *failed = 0;
+    if (!embed) return 0;
+    // Coleta os pendentes sem segurar o mutex (embutir leva segundos por
+    // texto e o cérebro ficaria travado para o chat nesse meio tempo).
+    std::vector<std::pair<uint64_t, std::string>> todo;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& m : docs_)
+            if (!m.deleted && !m.has_embedding()) todo.emplace_back(m.id, m.text);
+    }
+    size_t done = 0;
+    for (auto& t : todo) {
+        std::vector<float> v = embed(t.second);
+        if (v.empty()) { if (failed) ++(*failed); continue; }
+        if (set_embedding(t.first, v, model)) ++done;
+        else if (failed) ++(*failed);
+    }
+    return done;
 }
 
 size_t Brain::size() const { std::lock_guard<std::mutex> lk(mu_); return (size_t)live_; }

@@ -2370,3 +2370,170 @@ LUNA_GPU_GEMV=1 LUNA_GPU_MIN_MACS=1000000 LUNA_GPU_PREFILL=0 ./build/luna bench 
 # Para comparar a variante de entrada F32 com a FP16:
 LUNA_GPU_F16_X=0 ./build/luna gpu bench
 ```
+
+## 20. Embeddings e busca semântica no cérebro — versão 1.7.0 (2026-12-05)
+
+O cérebro do luna só buscava por palavra (BM25): "cachorro" achava
+"cachorro", não "pet". A 1.7.0 traz embeddings de verdade — o modelo
+roda sem gerar texto e devolve o vetor do texto — e a busca passa a
+ranquear por sentido (cosseno), com o BM25 como complemento.
+
+### 20.1 O que foi feito
+
+- **Hidden state nos backends.** A interface `IArchBackend` ganhou
+  `hidden_size()`, `hidden_state()` e `forward_no_logits()` (ver
+  `include/luna/backend.h`). Todos os 5 backends implementam: depois
+  do forward, o hidden final — já normalizado pela norm de saída —
+  fica em `x_`, e `forward_no_logits()` pula o LM head, que no
+  Qwen2.5 são 151936 linhas (~40% do custo) e não faz falta para o
+  embedding. Qwen2 e GPT-2 já tinham `forward_impl(..., want_logits)`;
+  Qwen3 ganhou o parâmetro em `forward_core()`; LFM2/LFM3 ganharam
+  em `forward_hidden()`.
+- **Módulo de embeddings (`include/luna/embed.h`, `src/embed.cpp`).**
+  `embed_text()` tokeniza o texto cru (sem BOS/EOS — o `encode()` do
+  luna não adiciona especiais) e processa os tokens um por um com
+  `forward_no_logits()`. Pooling `last` (padrão: o hidden do último
+  token, o certo para modelos causais, que já "viu" o texto inteiro)
+  ou `mean` (média dos hiddens). O vetor sai normalizado (norma L2
+  = 1). `cosine_similarity()` normaliza internamente. Arquivo `.emb`:
+  binário simples — 8 bytes `LUNAEMB1`, int32 dim, depois os floats.
+- **Comandos novos.**
+  - `luna embed -m <modelo> [--pooling last|mean] [--max-tokens N] [--save arq.emb] "texto"` —
+    imprime modelo, dimensão, pooling, norma, tempo e os 8 primeiros
+    valores.
+  - `luna similaridade -m <modelo> [--pooling last|mean] "texto A" "texto B"` —
+    cosseno entre os dois textos, com rótulo calibrado (ver §20.2).
+  - `luna brain buscar <pergunta> [--modo lexico|semantico|hibrido] [-m <modelo>] [-k N]` —
+    semântico e híbrido embutem a pergunta com o modelo dado.
+  - `luna brain reindexar -m <modelo> [--pooling last|mean]` — calcula
+    o embedding das lembranças que ainda não têm um.
+  - `luna brain stats` agora mostra quantas lembranças têm embedding
+    e a dimensão.
+- **Cérebro semântico (`src/brain.cpp`, `include/luna/brain.h`).**
+  Cada `Memory` ganhou `embedding` (vetor normalizado) e
+  `embed_model`. O vetor é gravado no `memories.jsonl` numa linha
+  só-acrescenta `{"emb_id":N,"model":"...","emb":[...]}` — o mesmo
+  padrão do `{"del":...}` — e lido na abertura (linhas inline
+  `"emb":[...]` também são aceitas). Modos de busca (`SearchMode`):
+  - `lexico`: BM25 de sempre (o `search()` antigo não mudou).
+  - `semantico`: só cosseno; lembranças sem embedding ficam fora.
+  - `hibrido`: `0.5 * BM25 normalizado + 0.5 * cosseno normalizado`
+    (cosseno mapeado de [-1,1] para [0,1]); lembrança sem embedding
+    entra só com o termo léxico. O `Recall` ganhou os campos `bm25`
+    e `cos_sim`, e o `brain buscar` imprime os dois.
+  - Lembranças antigas sem embedding continuam funcionando no
+    léxico e no híbrido; ganham embedding no `reindexar`.
+  - O `chat` continua usando busca léxica (não mexido): trocar o
+    recall do chat para híbrido é trabalho futuro (ver §20.4).
+
+### 20.2 Scores reais medidos (Qwen2.5-0.5B-Instruct Q4_K_M, nesta VM)
+
+Pooling `last` (o padrão):
+
+| A | B | cosseno |
+|---|---|---|
+| gato | cachorro | 0,887 |
+| gato | carro | 0,796 |
+| o gato dorme no sofá | o cachorro dorme na cama | 0,949 |
+| o gato dorme no sofá | o carro anda na estrada | 0,893 |
+| eu gosto de café | eu adoro café | 0,833 |
+| eu gosto de café | o céu está azul | 0,750 |
+| o presidente anunciou novas medidas | o governo divulgou um novo plano | 0,854 |
+| o presidente anunciou novas medidas | a receita de bolo leva farinha | 0,708 |
+| gato | gato | 1,000 |
+
+Pooling `mean` (mesmos pares): 0,853 / 0,806 / 0,926 / 0,894 /
+0,943 / 0,892 / 0,938 / 0,848 — separação PIOR que o `last`
+(gaps menores), por isso `last` é o padrão.
+
+**A ordem está certa em todos os pares** (relacionado > não
+relacionado), mas **os valores absolutos são inflados**: até
+"presidente x bolo" dá 0,708. Isso é anisotropia — os hiddens de um
+LM generativo vivem num cone estreito, e tudo parece parecido. Por
+isso os rótulos do `similaridade` foram recalibrados (>= 0,9 muito
+parecidos; >= 0,8 parecidos; >= 0,65 pouco parecidos) e o que vale
+é a **ordem**, não o número. Um modelo de embedding dedicado
+(E5, BGE) não tem esse problema — mas não é o que o luna roda.
+
+Exemplo real no cérebro (4 lembranças, Qwen2.5, `buscar "onde dorme
+o meu gato"`): no modo **semântico** puro, o cachorro (cos 0,93)
+empatou com o gato (cos 0,93) e ficou em primeiro por um fio — a
+anisotropia cobra o preço. No modo **híbrido**, o gato ficou em
+primeiro (score 1,23, cos 0,93, bm25 1,81) e o cachorro em segundo
+(0,83). **Recomendação: use o híbrido**; o semântico puro é para
+quando as palavras não batem (sinônimos, paráfrases).
+
+Custo: 4 lembranças reindexadas em ~10 s nesta VM (sem dotprod);
+o arquivo foi de 0,4 KB para 38,9 KB (896 floats por lembrança,
+~9,7 KB cada, com 6 casas decimais). `reindexar` de novo: 0 feitas.
+
+### 20.3 Limites honestos
+
+- **Não é um modelo de embedding dedicado.** O Qwen2.5-0.5B foi
+  treinado para gerar texto, não para embutir. A busca semântica
+  funciona para tópicos próximos, mas o ranking fino é fraco
+  (ver o empate gato/cachorro acima) — o híbrido compensa com o
+  léxico. Não prometa "busca por sentido" como se fosse E5/BGE.
+- **Anisotropia:** valores absolutos de cosseno correm altos
+  (~0,7 para textos sem relação). Não use limiares de outros
+  modelos (ex: 0,3 = "sem relação" não vale aqui).
+- **Dimensão presa ao modelo:** embeddings de modelos diferentes
+  (Qwen 896 vs MiniGPT 384) não se comparam — a busca ignora
+  silenciosamente lembranças com dimensão diferente da pergunta.
+  O `embed_model` fica registrado na lembrança para auditar isso.
+- **Texto cortado:** `--max-tokens` padrão é 128; texto maior é
+  cortado no começo (com aviso) — o embedding é do começo do texto.
+- **Velocidade:** embutir é um forward por token, sem LM head
+  (~1,2 s para "gato" nesta VM sem dotprod; no celular com SDOT
+  deve ser mais rápido). Reindexar um cérebro grande leva minutos.
+- **Não feito:** recall semântico/híbrido dentro do `chat` (o chat
+  ainda usa BM25); endpoint de embeddings no servidor web
+  (`/api/embed`); embedding de imagem (o encoder de visão já
+  produz vetores, mas não há busca por imagem ainda).
+
+### 20.4 Validação
+
+- **Build** Release `-Wall -Wextra`: **0 erros, 0 warnings** no
+  build padrão e no build com Vulkan (`-DLUNA_VULKAN=ON`, SDK
+  restaurado dos .deb em cache). ASan/UBSan: limpo.
+- **Testes unitários: 742 checks, 0 falhas** (eram 682 na 1.6.2;
+  +60). Novos em `teste_embed()`: cosseno (identidade, simetria,
+  ortogonal, nulo, dimensão errada), normalização L2, round-trip
+  `.emb`, mecânica com backend falso determinístico (dimensão,
+  norma 1, determinismo, mean != last, erros), cérebro semântico
+  com vetores feitos à mão (ordem, híbrido, sem embedding,
+  reindexar, persistência ao reabrir) e o teste com o modelo real
+  (só roda quando `models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`
+  existe; pula sem falhar no Termux).
+- **Sem regressão:** `validate` OK em Qwen2.5-0.5B e
+  mini-gpt-teste (nos dois builds); `run` Qwen2.5 em português
+  OK ("Olá! Como posso ajudar você hoje"); `scan` acha os 2
+  modelos; `embed` no mini-gpt-teste (dim 384, norma 1, 0,1 s).
+- **Versão:** `luna-lite 1.7.0` (`--version`, README, esta seção).
+  Não publicado no GitHub — código pronto só localmente, como pedido.
+
+### 20.5 O que ainda não se sabe (honesto)
+
+- **A qualidade semântica no celular** é a mesma daqui (mesmo
+  modelo, mesma matemática) — mas o tempo de reindexar com SDOT
+  no A32 ainda não foi medido.
+- **Se o híbrido ajuda no chat de verdade.** O `chat` ainda usa
+  BM25; ligar o híbrido nele precisa de um modelo carregado para
+  embutir cada pergunta (custo de ~1 s por mensagem) e de medir se
+  as respostas melhoram — não foi feito nesta versão.
+
+**Para testar no Termux do Sergio (depois de `git pull` + rebuild):**
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
+./build/luna --version   # tem que mostrar 1.7.0
+./build/luna embed -m Qwen2.5-0.5B "o gato dorme no sofa"
+./build/luna similaridade -m Qwen2.5-0.5B "gato" "cachorro"
+./build/luna similaridade -m Qwen2.5-0.5B "gato" "carro"
+./build/luna brain add "meu gato se chama Mingau e dorme no sofa"
+./build/luna brain reindexar -m Qwen2.5-0.5B
+./build/luna brain buscar "onde dorme o meu gato" --modo hibrido -m Qwen2.5-0.5B
+./build/luna brain buscar "onde dorme o meu gato" --modo semantico -m Qwen2.5-0.5B
+./build/luna brain stats
+```

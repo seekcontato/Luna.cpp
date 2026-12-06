@@ -1,13 +1,12 @@
 # luna-lite
 
-> Versão 1.6.2 — GPU corrigida (1 submit por forward, GEMV sem
-> `shared`, Q4_K reempacotado, entrada FP16): o tiling da 1.6.1 não
-> resolveu no Mali-G52 (prefill em lote 4,73 vs 13,03 tok/s da CPU);
-> a 1.6.2 reescreve o caminho da GPU seguindo a pesquisa sobre a
-> Mali. Ver [MELHORIAS.md](MELHORIAS.md) §19. A 1.6.1 continua
-> documentada lá (§18).
-> A 1.5.1 continua documentada lá (§13 JPEG e §14 tiling).
-> A 1.5.0 continua documentada lá (§12): a visão de verdade (sem JPEG).
+> Versão 1.7.0 — embeddings e busca semântica no cérebro: o
+> modelo agora devolve o vetor do texto (`luna embed`,
+> `luna similaridade`) e o cérebro busca por sentido (cosseno) ou
+> no modo híbrido (meio BM25, meio cosseno). Ver
+> [MELHORIAS.md](MELHORIAS.md) §20. A 1.6.2 continua documentada
+> lá (§19): GPU corrigida (1 submit por forward, GEMV sem `shared`,
+> Q4_K reempacotado, entrada FP16).
 > A 1.4.3 continua documentada lá (§11.6): correção do validador de mmproj.
 > A 1.4.2 continua documentada lá (§11): base do projetor de visão.
 > A 1.4.1 continua documentada lá (§10): pasta "Modelos" do Android
@@ -626,8 +625,10 @@ fingir uma janela gigante, o luna-lite usa um **cérebro externo**:
   em <1 ms, reabrir em ~0,7 s).
 - A cada mensagem, as lembranças mais relevantes (BM25 por palavras, com
   acento e plural normalizados) são buscadas e entregues ao modelo entre
-  `[Lembrancas relevantes]`. A busca é **lexical, não semântica**:
-  "cachorro" acha "cachorro", não "pet".
+  `[Lembrancas relevantes]`. Desde a 1.7.0 a busca também pode ser
+  **semântica** (cosseno do embedding) ou **híbrida** (meio BM25, meio
+  cosseno) — ver "Embeddings e busca semântica" abaixo. O `chat` ainda
+  usa BM25 por padrão.
 - Frases como "lembre que ...", "meu nome é ...", "eu moro ..." viram
   *fatos* de maior importância automaticamente. `/lembrar texto` grava na mão.
 - Quando a janela enche, os turnos mais antigos **saem da janela, não da
@@ -649,6 +650,38 @@ pararam:
 ./build/luna brain add "o servidor de testes é o 192.168.0.10"
 ./build/luna chat -m qwen2.5 --no-brain           # uma execução sem memória
 ```
+
+## Embeddings e busca semântica (1.7.0)
+
+O modelo roda sem gerar texto e devolve o vetor do texto (hidden final
+normalizado, dimensão = hidden do modelo). Pooling `last` (padrão, o
+certo para modelos causais) ou `mean`:
+
+```bash
+./build/luna embed -m qwen2.5-0.5b "o gato dorme no sofa"   # dim 896, norma 1
+./build/luna embed -m qwen2.5-0.5b --save gato.emb "gato"    # salva o vetor (.emb)
+./build/luna similaridade -m qwen2.5-0.5b "gato" "cachorro"  # cosseno 0,887
+./build/luna similaridade -m qwen2.5-0.5b "gato" "carro"     # cosseno 0,796
+```
+
+O cérebro guarda o embedding junto com cada lembrança e busca por
+sentido — `buscar` com `--modo semantico` (só cosseno) ou `--modo
+hibrido` (meio BM25, meio cosseno; o recomendado). Lembranças antigas
+sem vetor continuam valendo no léxico e ganham vetor no `reindexar`:
+
+```bash
+./build/luna brain add "meu gato se chama Mingau e dorme no sofa"
+./build/luna brain reindexar -m qwen2.5-0.5b
+./build/luna brain buscar "onde dorme o meu gato" --modo hibrido -m qwen2.5-0.5b
+./build/luna brain stats   # quantas lembranças têm embedding (e a dimensão)
+```
+
+**Limite honesto:** o Qwen2.5-0.5B é um modelo generativo, não um
+modelo de embedding dedicado — os cossenos correm altos até para textos
+sem relação (~0,7) e a ordem é o que vale (relacionado > não
+relacionado). O semântico puro pode empatar tópicos próximos; o
+híbrido compensa com o léxico. Scores reais e detalhes em
+[MELHORIAS.md](MELHORIAS.md) §20.
 
 `/clear` apaga a conversa atual mas **não** o cérebro. A memória é
 compartilhada entre sessões; mude o lugar com `--brain DIR` ou
@@ -699,7 +732,8 @@ cmake --build build -j
                       # todas as quantizações (tamanho, bloco e vetor
                       # de dequantização por tipo), tokenizer por
                       # caractere e BPE, sampler, cérebro/BM25 e GGUF
-                      # corrompido
+                      # corrompido, embeddings e busca semântica/híbrida
+                      # (cosseno, .emb, reindexação, modelo real opcional)
 ```
 
 ## Estrutura
@@ -731,10 +765,11 @@ src/
                       scan de modelos (só .gguf, pastas de modelo, até
                       3 níveis) + seleção por número/nome parcial
   engine.cpp        motor de chat compartilhado: identidade, contexto, recall (CLI + web)
-  brain.cpp         cérebro (memória em disco + busca BM25) e sessões
+  brain.cpp         cérebro (memória em disco + busca BM25/semântica/híbrida) e sessões
+  embed.cpp         embeddings (hidden final normalizado, cosseno, .emb)
   httpserver.cpp     servidor HTTP embutido (sockets puros) + página de chat
   factory.cpp       registro de arquiteturas, roteamento por família
-  main.cpp          CLI: run, chat, auto, scan/procurar, serve, about, brain, sessions, models, inspect, dump, tokenize, validate, mmproj, describe, gpu
+  main.cpp          CLI: run, chat, auto, scan/procurar, serve, about, brain, sessions, models, inspect, dump, tokenize, validate, mmproj, describe, gpu, embed, similaridade
   backends/<nome>/  um backend por arquitetura (forward pass escalar)
 shaders/
   gemm.comp         compute shader Vulkan do matmul (F32 e Q4_K)

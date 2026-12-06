@@ -2,6 +2,7 @@
 // JSON minimalista (só o que o projeto precisa: escapar texto e ler campos
 // simples de objetos planos). Não é um parser genérico, de propósito.
 #include <string>
+#include <vector>
 #include <cstdlib>
 #include <cstdio>
 
@@ -78,6 +79,34 @@ inline bool get_number(const std::string& body, const std::string& key, double& 
     char* end = nullptr;
     out = std::strtod(body.c_str() + p, &end);
     return end != body.c_str() + p;
+}
+
+// Lê um array de números ("chave":[1.5,-2,...]) — usado para os
+// embeddings guardados no memories.jsonl. Devolve false se a chave não
+// existe ou o array está malformado/truncado.
+inline bool get_float_array(const std::string& body, const std::string& key,
+                            std::vector<float>& out) {
+    std::string pat = "\"" + key + "\"";
+    size_t p = body.find(pat);
+    if (p == std::string::npos) return false;
+    p = body.find(':', p);
+    if (p == std::string::npos) return false;
+    ++p;
+    while (p < body.size() && (body[p] == ' ' || body[p] == '\t')) ++p;
+    if (p >= body.size() || body[p] != '[') return false;
+    ++p;
+    out.clear();
+    while (p < body.size()) {
+        while (p < body.size() && (body[p] == ' ' || body[p] == '\t' || body[p] == ',')) ++p;
+        if (p >= body.size()) return false;
+        if (body[p] == ']') return true;
+        char* end = nullptr;
+        double v = std::strtod(body.c_str() + p, &end);
+        if (end == body.c_str() + p) return false;
+        out.push_back((float)v);
+        p = (size_t)(end - body.c_str());
+    }
+    return false;
 }
 
 }}

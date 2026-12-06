@@ -19,6 +19,8 @@
 #include "luna/tokenizer.h"
 #include "luna/sampler.h"
 #include "luna/brain.h"
+#include "luna/embed.h"
+#include "luna/engine.h"
 #include "jpeg_fixtures.h"
 #include <array>
 #include <cmath>
@@ -1860,6 +1862,164 @@ static void teste_gguf_corrompido() {
     CHECA(!g.load("/tmp/luna_testes_cortado.gguf"));
 }
 
+
+// ---- Embeddings (1.7.0) ----
+// Backend falso e determinístico: o hidden é função pura do token, sem
+// modelo. Serve para testar a mecânica (dimensão, norma, pooling,
+// erros) sem depender de nenhum .gguf.
+class BackendFalso : public IArchBackend {
+public:
+    bool load(GgufFile&) override { return true; }
+    void forward(int32_t t, int) override { set_token(t); }
+    void forward_no_logits(int32_t t, int) override { set_token(t); }
+    void reset() override { cur_ = -1; }
+    int hidden_size() const override { return 64; }
+    const float* hidden_state() const override { return h_; }
+    const float* logits() const override { return nullptr; }
+    int vocab_size() const override { return 1000; }
+    int max_seq_len() const override { return 8; }
+    const Tokenizer& tokenizer() const override { return tok_; }
+    std::string chat_template() const override { return ""; }
+    std::string model_name() const override { return "falso"; }
+    void set_token(int32_t t) {
+        cur_ = t;
+        for (int i = 0; i < 64; ++i) {
+            int v = (int)((t * 7 + i * 13) % 100);
+            h_[i] = (float)v / 100.f - 0.5f;
+        }
+    }
+private:
+    int32_t cur_ = -1;
+    float h_[64] = {0};
+    Tokenizer tok_;
+};
+
+static void teste_embed() {
+    // Cosseno: identidade, simetria, ortogonal, nulo, dimensão errada.
+    std::vector<float> a = {1, 0, 0}, b = {0, 1, 0}, c = {1, 1, 0}, z = {0, 0, 0};
+    CHECA(std::fabs(cosine_similarity(a, a) - 1.f) < 1e-6f);
+    CHECA(std::fabs(cosine_similarity(a, b)) < 1e-6f);
+    CHECA(std::fabs(cosine_similarity(a, c) - cosine_similarity(c, a)) < 1e-6f);
+    CHECA(std::fabs(cosine_similarity(a, c) - 0.7071f) < 1e-3f);
+    CHECA(cosine_similarity(a, z) == 0.f);
+    CHECA(cosine_similarity(a, std::vector<float>{1, 0}) == 0.f);
+    auto n = l2_normalize(std::vector<float>{3, 4});
+    CHECA(std::fabs(n[0] - 0.6f) < 1e-6f && std::fabs(n[1] - 0.8f) < 1e-6f);
+    CHECA(l2_normalize(std::vector<float>{0, 0}) == std::vector<float>({0, 0}));
+
+    // Mecânica com o backend falso (o hidden é função pura do token,
+    // preenchido em forward_no_logits).
+    BackendFalso fb;
+    Embedding e;
+    std::string err;
+    CHECA(embed_tokens(fb, {5}, "last", e, &err));
+    CHECA(e.dim == 64 && e.pooling == "last");
+    double norm = 0;
+    for (float x : e.vec) norm += (double)x * x;
+    CHECA(std::fabs(norm - 1.0) < 1e-5);
+    // Determinístico: mesmo texto, mesmo vetor (cosseno 1).
+    Embedding e2;
+    CHECA(embed_tokens(fb, {5}, "last", e2, &err));
+    CHECA(std::fabs(cosine_similarity(e.vec, e2.vec) - 1.f) < 1e-6f);
+    // Mean != last com mais de um token; mean de 1 token == last.
+    Embedding em;
+    CHECA(embed_tokens(fb, {5, 9, 2}, "mean", em, &err));
+    Embedding el;
+    CHECA(embed_tokens(fb, {5, 9, 2}, "last", el, &err));
+    CHECA(cosine_similarity(em.vec, el.vec) < 0.999f);
+    Embedding e1m, e1l;
+    CHECA(embed_tokens(fb, {5}, "mean", e1m, &err));
+    CHECA(embed_tokens(fb, {5}, "last", e1l, &err));
+    CHECA(std::fabs(cosine_similarity(e1m.vec, e1l.vec) - 1.f) < 1e-6f);
+    // Erros: vazio, pooling inválido, texto maior que o contexto (8).
+    CHECA(!embed_tokens(fb, {}, "last", e, &err));
+    CHECA(!embed_tokens(fb, {1}, "mediana", e, &err));
+    CHECA(!embed_tokens(fb, {1,2,3,4,5,6,7,8,9}, "last", e, &err));
+
+    // Salvar/carregar .emb (round-trip exato).
+    CHECA(save_embedding("/tmp/luna_teste.emb", e2));
+    Embedding el2;
+    CHECA(load_embedding("/tmp/luna_teste.emb", el2));
+    CHECA(el2.dim == 64 && el2.vec == e2.vec);
+    CHECA(!load_embedding("/tmp/luna_teste_inexistente.emb", el2));
+    CHECA(!save_embedding("/tmp", e2));  // diretório, não arquivo
+
+    // Cérebro semântico com vetores feitos à mão (sem modelo).
+    {
+        Brain br;
+        std::string dir = "/tmp/luna_testes_brain_sem";
+        if (std::system("rm -rf /tmp/luna_testes_brain_sem") != 0) { /* diretorio pode nao existir */ }
+        CHECA(br.open(dir));
+        uint64_t ia = br.add("fato", "meu gato dorme no sofa", 1.0f);
+        uint64_t ib = br.add("fato", "meu carro e prata", 1.0f);
+        uint64_t ic = br.add("fato", "o wifi e 1234", 1.0f);
+        CHECA(br.set_embedding(ia, {1, 0, 0}, "falso"));
+        CHECA(br.set_embedding(ib, {0, 1, 0}, "falso"));
+        CHECA(br.set_embedding(ic, {0, 0, 1}, "falso"));
+        CHECA(!br.set_embedding(ia, {1, 0}, "falso"));  // dimensão diferente
+        CHECA(!br.set_embedding(99999, {1, 0, 0}, "falso"));  // id inexistente
+        CHECA(br.embedding_count() == 3 && br.embedding_dim() == 3);
+        auto rs = br.search_semantic({1, 0, 0}, 3, 0.f);
+        CHECA(rs.size() == 3 && rs[0].id == ia && std::fabs(rs[0].cos_sim - 1.f) < 1e-6f);
+        CHECA(std::fabs(rs[1].cos_sim) < 1e-6f && std::fabs(rs[2].cos_sim) < 1e-6f);
+        // Sem embedding na pergunta, o semântico devolve vazio.
+        CHECA(br.search_mode("gato", 3, 0.f, SearchMode::Semantic, nullptr).empty());
+        // Híbrido: termo léxico "carro" + vetor do gato — os dois sinais
+        // aparecem e o carro (léxico) fica na frente do gato (semântico).
+        std::vector<float> qv = {1, 0, 0};
+        auto rh = br.search_mode("carro", 3, 0.f, SearchMode::Hybrid, &qv);
+        CHECA(rh.size() == 3 && rh[0].id == ib && rh[1].id == ia);
+        CHECA(rh[0].bm25 > 0.f && rh[1].cos_sim > 0.9f);
+        // Lembrança sem embedding: o semântico pula, o léxico acha.
+        uint64_t id = br.add("fato", "gato siames", 1.0f);
+        CHECA(br.search_semantic({1, 0, 0}, 10, 0.f).size() == 3);
+        CHECA(!br.search("gato siames", 5, 0.f).empty());
+        // Reindexar preenche só a que falta, com a função dada.
+        size_t failed = 0;
+        size_t done = br.reindex_missing([](const std::string&) { return std::vector<float>{1, 0, 0}; }, "falso", &failed);
+        CHECA(done == 1 && failed == 0 && br.embedding_count() == 4);
+        CHECA(br.reindex_missing([](const std::string&) { return std::vector<float>{1, 0, 0}; }, "falso", &failed) == 0);
+        // Persistência: reabrir o cérebro lê os {"emb_id":...} do arquivo.
+        Brain br2;
+        CHECA(br2.open(dir));
+        CHECA(br2.embedding_count() == 4 && br2.embedding_dim() == 3);
+        Memory m;
+        CHECA(br2.get(id, m) && m.has_embedding() && m.embed_model == "falso");
+    }
+
+    // Modelo real (opcional): só roda quando o Qwen2.5-0.5B está em
+    // models/ — no Termux depois do git pull ele não está, e o teste
+    // pula sem falhar. Medido em 2026-12-05 (pooling last): gato x
+    // cachorro 0.887 > gato x carro 0.796; frases 0.949 > 0.893.
+    if (fs::exists("models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf")) {
+        ChatState S;
+        CHECA(load_model_smart(S, "models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf", false));
+        CHECA(S.backend && S.backend->hidden_size() == 896);
+        Embedding eg, ec, ecar, ef1, ef2;
+        CHECA(embed_text(*S.backend, "gato", 128, "last", eg, &err));
+        CHECA(eg.dim == 896);
+        double nn = 0;
+        for (float x : eg.vec) nn += (double)x * x;
+        CHECA(std::fabs(nn - 1.0) < 1e-4);
+        CHECA(embed_text(*S.backend, "cachorro", 128, "last", ec, &err));
+        CHECA(embed_text(*S.backend, "carro", 128, "last", ecar, &err));
+        float sim_rel = cosine_similarity(eg.vec, ec.vec);
+        float sim_irrel = cosine_similarity(eg.vec, ecar.vec);
+        std::printf("[embed real] gato x cachorro = %.3f | gato x carro = %.3f\n", sim_rel, sim_irrel);
+        CHECA(sim_rel > sim_irrel + 0.03f);
+        Embedding eg2;
+        CHECA(embed_text(*S.backend, "gato", 128, "last", eg2, &err));
+        CHECA(std::fabs(cosine_similarity(eg.vec, eg2.vec) - 1.f) < 1e-6f);
+        CHECA(embed_text(*S.backend, "o gato dorme no sofa", 128, "last", ef1, &err));
+        CHECA(embed_text(*S.backend, "o cachorro dorme na cama", 128, "last", ef2, &err));
+        Embedding ef3;
+        CHECA(embed_text(*S.backend, "o carro anda na estrada", 128, "last", ef3, &err));
+        CHECA(cosine_similarity(ef1.vec, ef2.vec) > cosine_similarity(ef1.vec, ef3.vec) + 0.03f);
+    } else {
+        std::printf("[embed real] pulando (sem models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf)\n");
+    }
+}
+
 int main() {
     teste_gpu();
     teste_row_bytes();
@@ -1877,6 +2037,7 @@ int main() {
     teste_tiling();
     teste_visao();
     teste_gguf_corrompido();
+    teste_embed();
     if (falhas) {
         std::printf("\n%d teste(s) FALHARAM\n", falhas);
         return 1;
