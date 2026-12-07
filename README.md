@@ -1,11 +1,12 @@
 # luna-lite
 
-> Versão 1.7.0 — embeddings e busca semântica no cérebro: o
-> modelo agora devolve o vetor do texto (`luna embed`,
-> `luna similaridade`) e o cérebro busca por sentido (cosseno) ou
-> no modo híbrido (meio BM25, meio cosseno). Ver
-> [MELHORIAS.md](MELHORIAS.md) §20. A 1.6.2 continua documentada
-> lá (§19): GPU corrigida (1 submit por forward, GEMV sem `shared`,
+> Versão 1.8.0 — chat web novo no servidor: seletor de modelo,
+> temperatura e máximo de tokens, parar/regenerar/copiar, markdown
+> com blocos de código, troca de sessão e tema claro/escuro, tudo
+> embutido e sem internet. Ver [MELHORIAS.md](MELHORIAS.md) §21.
+> A 1.7.0 continua documentada lá (§20): embeddings e busca
+> semântica no cérebro. A 1.6.2 continua documentada lá (§19):
+> GPU corrigida (1 submit por forward, GEMV sem `shared`,
 > Q4_K reempacotado, entrada FP16).
 > A 1.4.3 continua documentada lá (§11.6): correção do validador de mmproj.
 > A 1.4.2 continua documentada lá (§11): base do projetor de visão.
@@ -334,6 +335,20 @@ rodando no Termux do celular, acessando do navegador do notebook, ou o
 contrário). Página em HTML/JS puro, sem build step, sem dependência de
 internet.
 
+A página (1.8.0) tem: seletor de modelo (troca sem reiniciar o
+servidor — a conversa atual é limpa), temperatura e máximo de tokens,
+botão parar (interrompe a geração), nova conversa, regenerar a última
+resposta, copiar resposta e copiar bloco de código, markdown básico
+(blocos de código, `código`, **negrito**, *itálico*), troca de sessão
+pelo nome, indicador "digitando..." e tema claro/escuro (escuro é o
+padrão). Tudo o que o usuário e o modelo escrevem é escapado antes de
+virar HTML na página — uma mensagem com `<script>` não executa nada.
+
+> ⚠️ **O servidor continua sem autenticação** (como antes): qualquer
+> pessoa na mesma rede local pode abrir a página e usar o modelo. Só
+> rode em rede que você confia, ou atrás de um proxy com senha. A
+> página mostra esse aviso no rodapé.
+
 O texto aparece token a token conforme é gerado (HTTP chunked transfer
 encoding de verdade, não um JSON único no final) — junto com o tempo real
 de cada token e a velocidade média atualizando ao vivo, no estilo do
@@ -352,10 +367,22 @@ curl -N -X POST http://localhost:8080/api/generate \
 # {"type":"done","text":"Olá! Como posso ajudar?","tokens":7,"elapsed_s":1.2,"tok_per_s":5.8}
 
 curl http://localhost:8080/api/models
+# trocar de modelo sem reiniciar (limpa a conversa atual):
+curl -X POST http://localhost:8080/api/model \
+  -H "Content-Type: application/json" -d '{"model":"Qwen2.5-0.5B"}'
+# nova conversa / trocar de sessão:
+curl -X POST http://localhost:8080/api/reset
+curl -X POST http://localhost:8080/api/session \
+  -H "Content-Type: application/json" -d '{"name":"trabalho"}'
 ```
 
 (`-N` desliga o buffer do próprio `curl` — sem ele, dá pra não ver o
 efeito incremental mesmo o servidor mandando certo.)
+
+O `POST /api/generate` também aceita `"temp"` e `"max_tokens"` no
+corpo (a página manda os valores dos controles). Os endpoints antigos
+(`/api/identity`, `/api/history`, `/api/brain`, `/api/save`) não
+mudaram.
 
 `save_as` (ou o botão "salvar última resposta" na página) grava a
 resposta em `outputs/<nome>` — nome sanitizado, sem `/` nem `\`, então

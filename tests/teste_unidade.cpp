@@ -21,6 +21,7 @@
 #include "luna/brain.h"
 #include "luna/embed.h"
 #include "luna/engine.h"
+#include "luna/httpserver.h"
 #include "jpeg_fixtures.h"
 #include <array>
 #include <cmath>
@@ -30,7 +31,15 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
+#include <chrono>
 #include <vector>
+#ifndef _WIN32
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -2020,6 +2029,195 @@ static void teste_embed() {
     }
 }
 
+// -----------------------------------------------------------------------------
+// Servidor web (1.8.0): sobe o `serve` de verdade com o modelo de teste
+// (mini-gpt-teste, 41 MB) numa thread e fala HTTP com ele por socket cru.
+// Sem o modelo, pula sem falhar (no Termux, igual ao teste com o modelo
+// real do teste_embed). No Windows, pula: o teste usa sockets POSIX.
+// -----------------------------------------------------------------------------
+#ifndef _WIN32
+static bool http_raw(const std::string& req, int port, std::string& resp, int timeout_ms = 5000) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (connect(fd, (sockaddr*)&addr, sizeof(addr)) != 0) { close(fd); return false; }
+    size_t sent = 0;
+    while (sent < req.size()) {
+        ssize_t n = send(fd, req.data() + sent, req.size() - sent, 0);
+        if (n <= 0) { close(fd); return false; }
+        sent += (size_t)n;
+    }
+    char buf[8192];
+    resp.clear();
+    while (true) {
+        ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, (size_t)n);
+    }
+    close(fd);
+    return true;
+}
+
+static bool http_split(const std::string& resp, std::string& status, std::string& headers, std::string& body) {
+    size_t p = resp.find("\r\n");
+    if (p == std::string::npos) return false;
+    status = resp.substr(0, p);
+    size_t h = resp.find("\r\n\r\n");
+    if (h == std::string::npos) return false;
+    headers = resp.substr(0, h);
+    body = resp.substr(h + 4);
+    if (headers.find("Transfer-Encoding: chunked") != std::string::npos) {
+        std::string out;
+        size_t i = 0;
+        while (i < body.size()) {
+            size_t e = body.find("\r\n", i);
+            if (e == std::string::npos) break;
+            long sz = std::strtol(body.c_str() + i, nullptr, 16);
+            if (sz <= 0) break;
+            out += body.substr(e + 2, (size_t)sz);
+            i = e + 2 + (size_t)sz + 2;
+        }
+        body = out;
+    }
+    return true;
+}
+
+static bool http_get(int port, const std::string& path, std::string& status, std::string& body) {
+    std::string resp, headers;
+    if (!http_raw("GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", port, resp)) return false;
+    return http_split(resp, status, headers, body);
+}
+
+static bool http_post(int port, const std::string& path, const std::string& json, std::string& status, std::string& body) {
+    std::string req = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                      "Content-Length: " + std::to_string(json.size()) + "\r\nConnection: close\r\n\r\n" + json;
+    std::string resp, headers;
+    if (!http_raw(req, port, resp, 30000)) return false;  // generate pode demorar
+    return http_split(resp, status, headers, body);
+}
+
+static int http_conta_linhas(const std::string& body, const std::string& prefixo) {
+    int n = 0;
+    size_t p = 0;
+    while (p < body.size()) {
+        size_t e = body.find('\n', p);
+        if (e == std::string::npos) e = body.size();
+        if (body.compare(p, prefixo.size(), prefixo) == 0) ++n;
+        p = e + 1;
+    }
+    return n;
+}
+#endif
+
+static void teste_httpserver() {
+#if defined(_WIN32)
+    std::printf("(pulando teste_httpserver no Windows)\n");
+    return;
+#else
+    const std::string modelo = "models/mini-gpt-teste.gguf";
+    if (!fs::exists(modelo)) {
+        std::printf("(pulando teste_httpserver: sem %s)\n", modelo.c_str());
+        return;
+    }
+    int porta = 0;
+    for (int p : {18777, 18778, 18779}) {
+        std::thread([](int port) {
+            run_http_server(port, "models/mini-gpt-teste.gguf", "models", "", "web", 0, false);
+        }, p).detach();
+        for (int i = 0; i < 50 && !porta; ++i) {
+            std::string st, body;
+            if (http_get(p, "/api/identity", st, body) && st.find("200") != std::string::npos) porta = p;
+            else std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (porta) break;
+    }
+    CHECA(porta != 0);
+    if (!porta) return;
+
+    std::string st, body;
+    // A página do chat carrega, com os marcadores da nova versão.
+    CHECA(http_get(porta, "/", st, body) && st.find("200") != std::string::npos);
+    CHECA(body.find("luna-lite") != std::string::npos);
+    CHECA(body.find("id=\"prompt\"") != std::string::npos);
+    CHECA(body.find("id=\"send\"") != std::string::npos);
+    CHECA(body.find("id=\"modelSelect\"") != std::string::npos);
+    CHECA(body.find("id=\"tempInput\"") != std::string::npos);
+    CHECA(body.find("id=\"maxInput\"") != std::string::npos);
+    CHECA(body.find("id=\"stopBtn\"") != std::string::npos);
+    CHECA(body.find("data-theme=\"dark\"") != std::string::npos);
+    // Escape antes do markdown: a página tem o escapador e o renderizador
+    // que o usa; e não tem o padrão antigo (texto cru jogado em innerHTML).
+    CHECA(body.find("escapeHtml") != std::string::npos);
+    CHECA(body.find("renderMarkdown") != std::string::npos);
+    CHECA(body.find("escapeHtml(chunks[i])") != std::string::npos);
+    CHECA(body.find("innerHTML = accumulated") == std::string::npos);
+    // Aviso de falta de autenticação visível na página.
+    CHECA(body.find("sem autentica") != std::string::npos);
+
+    // Endpoints antigos continuam respondendo como antes.
+    CHECA(http_get(porta, "/api/models", st, body) && st.find("200") != std::string::npos);
+    CHECA(body.find("\"models\"") != std::string::npos);
+    CHECA(body.find("mini-gpt-teste.gguf") != std::string::npos);
+    CHECA(body.find("\"runnable\":true") != std::string::npos);
+    CHECA(http_get(porta, "/api/identity", st, body) && st.find("200") != std::string::npos);
+    CHECA(body.find("\"loaded\":true") != std::string::npos);
+    CHECA(body.find("mini-gpt-teste") != std::string::npos);
+    CHECA(http_get(porta, "/api/history", st, body) && st.find("200") != std::string::npos);
+    CHECA(body.find("\"turns\"") != std::string::npos);
+    CHECA(http_get(porta, "/api/brain", st, body) && st.find("200") != std::string::npos);
+    CHECA(body.find("\"enabled\":false") != std::string::npos);
+    CHECA(http_get(porta, "/rota-inexistente", st, body) && st.find("404") != std::string::npos);
+
+    // Streaming de verdade: chunked, linhas de token chegando antes do done.
+    {
+        std::string req = "POST /api/generate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n";
+        std::string payload = "{\"prompt\":\"<script>alert(1)</script>\",\"max_tokens\":8,\"temp\":0.7}";
+        req += "Content-Length: " + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload;
+        std::string resp, headers, b;
+        CHECA(http_raw(req, porta, resp, 30000));
+        CHECA(http_split(resp, st, headers, b));
+        CHECA(st.find("200") != std::string::npos);
+        CHECA(headers.find("Transfer-Encoding: chunked") != std::string::npos);
+        CHECA(http_conta_linhas(b, "{\"type\":\"token\"") >= 1);
+        CHECA(b.find("\"type\":\"done\"") != std::string::npos);
+        // O prompt com <script> fica guardado no histórico como string
+        // JSON (não como HTML): o servidor devolve texto, a página é
+        // que escapa antes de renderizar.
+        CHECA(http_get(porta, "/api/history", st, body) && body.find("alert(1)") != std::string::npos);
+    }
+    // Prompt vazio é recusado, sem derrubar o servidor.
+    CHECA(http_post(porta, "/api/generate", "{\"prompt\":\"\"}", st, body) && st.find("400") != std::string::npos);
+    CHECA(http_get(porta, "/api/identity", st, body) && body.find("\"loaded\":true") != std::string::npos);
+
+    // Troca de modelo: ok, e falha que não derruba o modelo atual.
+    CHECA(http_post(porta, "/api/model", "{\"model\":\"mini-gpt-teste\"}", st, body) && st.find("200") != std::string::npos);
+    CHECA(body.find("\"ok\":true") != std::string::npos);
+    CHECA(http_post(porta, "/api/model", "{\"model\":\"modelo-que-nao-existe\"}", st, body) && st.find("404") != std::string::npos);
+    CHECA(http_get(porta, "/api/identity", st, body) && body.find("\"loaded\":true") != std::string::npos);
+    CHECA(body.find("mini-gpt-teste") != std::string::npos);
+
+    // Nova conversa e troca de sessão.
+    CHECA(http_post(porta, "/api/reset", "{}", st, body) && st.find("200") != std::string::npos);
+    CHECA(body.find("\"ok\":true") != std::string::npos);
+    CHECA(http_post(porta, "/api/session", "{\"name\":\"teste-web\"}", st, body) && st.find("200") != std::string::npos);
+    CHECA(body.find("\"session\":\"teste-web\"") != std::string::npos);
+    CHECA(http_post(porta, "/api/session", "{\"name\":\"web\"}", st, body) && st.find("200") != std::string::npos);
+
+    // save_as continua sanitizado: "../.." não escapa de outputs/.
+    CHECA(http_post(porta, "/api/save", "{\"text\":\"oi\",\"filename\":\"../../evil.txt\"}", st, body) && st.find("200") != std::string::npos);
+    CHECA(body.find("\"path\":\"outputs/evil.txt\"") != std::string::npos);
+    CHECA(fs::exists("outputs/evil.txt"));
+    CHECA(!fs::exists("../evil.txt"));
+    fs::remove("outputs/evil.txt");
+#endif
+}
+
 int main() {
     teste_gpu();
     teste_row_bytes();
@@ -2038,6 +2236,7 @@ int main() {
     teste_visao();
     teste_gguf_corrompido();
     teste_embed();
+    teste_httpserver();
     if (falhas) {
         std::printf("\n%d teste(s) FALHARAM\n", falhas);
         return 1;

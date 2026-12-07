@@ -3,6 +3,7 @@
 #include "luna/models.h"
 #include "luna/brain.h"
 #include "luna/jsonlite.h"
+#include "luna/quant.h"
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -40,21 +41,27 @@ namespace luna {
 // celular acessando o servidor rodando no PC, ou vice-versa).
 // -----------------------------------------------------------------------------
 static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
-<html lang="pt-BR">
+<html lang="pt-BR" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>luna-lite</title>
+<title>luna-lite — chat</title>
 <style>
-  :root {
+  :root, [data-theme="dark"] {
     --bg: #0f1115; --panel: #171a21; --text: #e8e8ea; --muted: #8a8f98;
-    --accent: #4f8cff; --bubble-user: #2a3142; --bubble-ai: #1b1f28;
-    --border: #262b36;
+    --accent: #4f8cff; --accent-text: #fff;
+    --bubble-user: #2a3142; --bubble-ai: #1b1f28;
+    --border: #262b36; --input: #0f1115;
+    --code-bg: #0b0d11; --code-border: #2a2f3a; --code-text: #d6deeb;
+    --danger: #e5484d;
   }
-  @media (prefers-color-scheme: light) {
-    :root { --bg:#f5f6f8; --panel:#fff; --text:#1a1d23; --muted:#6b7280;
-             --accent:#2f6fed; --bubble-user:#e6edff; --bubble-ai:#f1f2f4;
-             --border:#e3e5e9; }
+  [data-theme="light"] {
+    --bg: #f5f6f8; --panel: #ffffff; --text: #1a1d23; --muted: #6b7280;
+    --accent: #2f6fed; --accent-text: #fff;
+    --bubble-user: #e6edff; --bubble-ai: #f1f2f4;
+    --border: #e3e5e9; --input: #ffffff;
+    --code-bg: #1e2430; --code-border: #2a2f3a; --code-text: #d6deeb;
+    --danger: #d92d20;
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
@@ -66,98 +73,336 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
   header {
-    padding: 14px 16px; border-bottom: 1px solid var(--border);
+    padding: 10px 14px; border-bottom: 1px solid var(--border);
     display: flex; align-items: center; justify-content: space-between;
-    background: var(--panel);
+    background: var(--panel); gap: 8px;
   }
-  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
-  header .model { font-size: 12px; color: var(--muted); }
-  #log { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
-  .msg { max-width: 85%; padding: 10px 13px; border-radius: 12px; line-height: 1.45; font-size: 14.5px; white-space: pre-wrap; word-wrap: break-word; }
-  .user { align-self: flex-end; background: var(--bubble-user); border-bottom-right-radius: 3px; }
-  .ai   { align-self: flex-start; background: var(--bubble-ai); border: 1px solid var(--border); border-bottom-left-radius: 3px; }
-  .stats { font-size: 11px; color: var(--muted); margin-top: 4px; }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .brand .moon { font-size: 20px; }
+  .brand h1 { font-size: 15px; margin: 0; font-weight: 600; line-height: 1.2; }
+  .brand .model { font-size: 12px; color: var(--muted); display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 62vw; }
+  button { border: none; border-radius: 10px; padding: 0 14px; min-height: 38px; background: var(--accent); color: var(--accent-text); font-size: 14px; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.ghost { background: transparent; color: var(--muted); border: 1px solid var(--border); font-weight: 500; padding: 0 10px; min-height: 32px; font-size: 13px; }
+  button.danger { background: var(--danger); }
+  button.iconbtn { background: transparent; color: var(--text); border: 1px solid var(--border); min-width: 38px; padding: 0 8px; font-size: 16px; }
+  #controls, #sessionbar {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    padding: 8px 12px 0; font-size: 13px; color: var(--muted);
+  }
+  #controls label, #sessionbar label { display: flex; align-items: center; gap: 6px; }
+  select, input[type="number"], input[type="text"] {
+    background: var(--input); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 8px; font-size: 13.5px; font-family: inherit;
+  }
+  select { max-width: 52vw; }
+  input[type="number"] { width: 70px; }
+  input[type="text"] { width: 130px; }
+  #status { margin: 8px 12px 0; padding: 8px 10px; border-radius: 8px; font-size: 13px; background: var(--bubble-ai); border: 1px solid var(--border); }
+  #status.error { border-color: var(--danger); color: var(--danger); }
+  #log { flex: 1; overflow-y: auto; padding: 16px 12px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: 88%; padding: 10px 13px; border-radius: 12px; line-height: 1.5; font-size: 14.5px; word-wrap: break-word; overflow-wrap: break-word; }
+  .user { align-self: flex-end; background: var(--bubble-user); border-bottom-right-radius: 3px; white-space: pre-wrap; }
+  .ai { align-self: flex-start; background: var(--bubble-ai); border: 1px solid var(--border); border-bottom-left-radius: 3px; }
+  .ai .body p { margin: 0 0 8px; }
+  .ai .body p:last-child { margin-bottom: 0; }
+  .ai .body code { background: var(--code-bg); color: var(--code-text); padding: 1px 5px; border-radius: 5px; font-size: 13px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  .codeblock { margin: 8px 0; border: 1px solid var(--code-border); border-radius: 8px; overflow: hidden; }
+  .codeblock .codehead { display: flex; justify-content: space-between; align-items: center; background: var(--code-bg); padding: 4px 8px; font-size: 12px; color: var(--muted); }
+  .codeblock .codehead button { min-height: 24px; padding: 0 8px; font-size: 12px; border-radius: 6px; }
+  .codeblock pre { margin: 0; padding: 10px; background: var(--code-bg); overflow-x: auto; }
+  .codeblock pre code { background: none; padding: 0; font-size: 13px; line-height: 1.45; }
+  .actions { display: flex; gap: 6px; margin-top: 8px; }
+  .actions button { min-height: 26px; padding: 0 9px; font-size: 12px; border-radius: 7px; background: transparent; color: var(--muted); border: 1px solid var(--border); font-weight: 500; }
+  .stats { font-size: 11px; color: var(--muted); margin-top: 6px; }
+  .typing { display: inline-flex; gap: 4px; padding: 6px 2px; }
+  .typing span { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); animation: blink 1.2s infinite; }
+  .typing span:nth-child(2) { animation-delay: .2s; }
+  .typing span:nth-child(3) { animation-delay: .4s; }
+  @keyframes blink { 0%, 80%, 100% { opacity: .25; } 40% { opacity: 1; } }
   #bar { display: flex; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--border); background: var(--panel); }
-  #prompt { flex: 1; resize: none; border-radius: 10px; border: 1px solid var(--border); background: var(--bg); color: var(--text); padding: 10px 12px; font-size: 14.5px; font-family: inherit; max-height: 120px; }
-  button { border: none; border-radius: 10px; padding: 0 16px; background: var(--accent); color: #fff; font-size: 14px; font-weight: 600; cursor: pointer; }
-  button:disabled { opacity: .5; }
-  button.ghost { background: transparent; color: var(--muted); border: 1px solid var(--border); font-weight: 500; padding: 0 10px; }
-  #toolbar { display:flex; gap:6px; padding: 6px 12px 0; }
+  #prompt { flex: 1; resize: none; border-radius: 10px; border: 1px solid var(--border); background: var(--input); color: var(--text); padding: 10px 12px; font-size: 14.5px; font-family: inherit; max-height: 140px; }
+  footer { padding: 6px 12px calc(8px + env(safe-area-inset-bottom, 0px)); font-size: 11.5px; color: var(--muted); text-align: center; background: var(--panel); border-top: 1px solid var(--border); }
+  .hidden { display: none !important; }
+  @media (min-width: 700px) { .msg { max-width: 75%; } #log { padding: 16px 24px; } }
 </style>
 </head>
 <body>
 <header>
-  <h1>&#x1F319; luna-lite</h1>
-  <span class="model" id="modelName">carregando...</span>
+  <div class="brand">
+    <span class="moon">&#x1F319;</span>
+    <div>
+      <h1>luna-lite</h1>
+      <span class="model" id="modelName">carregando...</span>
+    </div>
+  </div>
+  <button class="iconbtn" id="themeBtn" onclick="toggleTheme()" title="Alternar tema claro/escuro">&#x2600;&#xFE0F;</button>
 </header>
-<div id="toolbar">
-  <button class="ghost" onclick="clearChat()">limpar conversa</button>
-  <button class="ghost" onclick="remember()">lembrar...</button>
-  <button class="ghost" onclick="searchBrain()">memorias</button>
-  <button class="ghost" onclick="saveLast()">salvar ultima resposta</button>
+<div id="controls">
+  <label>Modelo
+    <select id="modelSelect" onchange="switchModel()"><option value="">carregando modelos...</option></select>
+  </label>
+  <label>Temperatura <input id="tempInput" type="number" min="0" max="2" step="0.1" value="0.7"></label>
+  <label>M&aacute;x. tokens <input id="maxInput" type="number" min="1" max="4096" step="1" value="200"></label>
 </div>
+<div id="sessionbar">
+  <label>Sess&atilde;o <input id="sessionInput" type="text" value="web" spellcheck="false"></label>
+  <button class="ghost" onclick="switchSession()">trocar sess&atilde;o</button>
+  <button class="ghost" onclick="clearChat()">nova conversa</button>
+  <button class="ghost" onclick="regenerate()">regenerar &uacute;ltima</button>
+  <button class="ghost" onclick="remember()">lembrar...</button>
+  <button class="ghost" onclick="searchBrain()">mem&oacute;rias</button>
+  <button class="ghost" onclick="saveLast()">salvar &uacute;ltima</button>
+</div>
+<div id="status" class="hidden"></div>
 <div id="log"></div>
 <div id="bar">
   <textarea id="prompt" rows="1" placeholder="Pergunta..."></textarea>
+  <button id="stopBtn" class="danger hidden" onclick="stopGeneration()">Parar</button>
   <button id="send" onclick="send()">Enviar</button>
 </div>
+<footer>&#x26A0;&#xFE0F; Servidor sem autentica&ccedil;&atilde;o &mdash; qualquer pessoa na mesma rede pode usar. S&oacute; use na sua rede local.</footer>
 <script>
 let lastReply = "";
-let pendingReset = false;
+let lastUserPrompt = "";
+let abortCtrl = null;
+let generating = false;
+let statusTimer = null;
+
+function showStatus(msg, isError) {
+  const el = document.getElementById('status');
+  el.textContent = msg;
+  el.className = isError ? 'error' : '';
+  el.classList.remove('hidden');
+  clearTimeout(statusTimer);
+  statusTimer = setTimeout(() => el.classList.add('hidden'), 8000);
+}
 
 function fmtParams(p) { return p >= 1e9 ? (p/1e9).toFixed(1) + 'B' : Math.round(p/1e6) + 'M'; }
+
+// ---- tema claro/escuro (escuro por padrão; escolha salva no navegador) ----
+function applyTheme(t) {
+  document.documentElement.setAttribute('data-theme', t);
+  document.getElementById('themeBtn').innerHTML = t === 'dark' ? '&#x2600;&#xFE0F;' : '&#x1F319;';
+  try { localStorage.setItem('luna-theme', t); } catch (e) {}
+}
+function toggleTheme() {
+  applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+}
+try {
+  const saved = localStorage.getItem('luna-theme');
+  if (saved === 'light' || saved === 'dark') applyTheme(saved); else applyTheme('dark');
+} catch (e) { applyTheme('dark'); }
+
+// ---- escape + markdown mínimo (o escape vem SEMPRE antes da formatação) ----
+// Todo texto do usuário e do modelo passa por escapeHtml antes de virar
+// HTML. Sem isso, uma mensagem com <script> viraria tag de verdade na
+// página. O markdown só formata o texto JÁ escapado.
+function escapeHtml(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function renderInline(escaped) {
+  let s = escaped.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/(^|[^*\n])\*([^*]+)\*/g, '$1<em>$2</em>');
+  return s;
+}
+function renderMarkdown(raw) {
+  // Blocos de código cercados por ``` (primeira linha pode ser a linguagem).
+  const chunks = raw.split('```');
+  const out = [];
+  for (let i = 0; i < chunks.length; i++) {
+    if (i % 2 === 1) {
+      let code = chunks[i].replace(/^\n/, '');
+      let lang = '';
+      const nl = code.indexOf('\n');
+      if (nl > 0 && /^[a-zA-Z0-9_+-]{1,20}$/.test(code.slice(0, nl).trim())) {
+        lang = code.slice(0, nl).trim();
+        code = code.slice(nl + 1);
+      }
+      out.push('<div class="codeblock"><div class="codehead"><span>' + escapeHtml(lang || 'código') +
+        '</span><button onclick="copyCode(this)">copiar</button></div><pre><code>' +
+        escapeHtml(code.replace(/\n$/, '')) + '</code></pre></div>');
+    } else {
+      out.push(renderInline(escapeHtml(chunks[i])).replace(/\n/g, '<br>'));
+    }
+  }
+  return out.join('');
+}
+
+function copyText(text, btn) {
+  const done = () => { if (btn) { const old = btn.textContent; btn.textContent = 'copiado!'; setTimeout(() => btn.textContent = old, 1200); } };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else fallbackCopy(text, done);
+}
+function fallbackCopy(text, done) {
+  const ta = document.createElement('textarea');
+  ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); } catch (e) {}
+  document.body.removeChild(ta); done();
+}
+function copyCode(btn) {
+  const code = btn.closest('.codeblock').querySelector('code').textContent;
+  copyText(code, btn);
+}
+
+function scrollLog() {
+  const log = document.getElementById('log');
+  log.scrollTop = log.scrollHeight;
+}
+
+function addMsg(role, rawText) {
+  const log = document.getElementById('log');
+  const div = document.createElement('div');
+  div.className = 'msg ' + (role === 'user' ? 'user' : 'ai');
+  if (role === 'user') {
+    div.textContent = rawText;  // texto do usuário: sempre como texto, nunca HTML
+  } else {
+    div.dataset.raw = rawText;
+    const body = document.createElement('div');
+    body.className = 'body';
+    body.innerHTML = renderMarkdown(rawText);
+    div.appendChild(body);
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    const copyBtn = document.createElement('button');
+    copyBtn.textContent = 'copiar resposta';
+    copyBtn.onclick = () => copyText(div.dataset.raw, copyBtn);
+    actions.appendChild(copyBtn);
+    div.appendChild(actions);
+  }
+  log.appendChild(div);
+  scrollLog();
+  return div;
+}
 
 function refreshIdentity() {
   fetch('/api/identity').then(r => r.json()).then(d => {
     const el = document.getElementById('modelName');
     if (!d.loaded) { el.textContent = '(nenhum modelo)'; return; }
     el.textContent = d.name + ' | ' + d.arch + ' ~' + fmtParams(d.params) + ' ' + d.quant +
-      ' | janela ' + d.ctx_active + ' | ' + (d.brain === null ? 'sem cerebro' : d.brain + ' lembrancas') +
-      ' | sessao ' + d.session;
+      ' | janela ' + d.ctx_active + ' | ' + (d.brain === null ? 'sem cérebro' : d.brain + ' lembranças') +
+      ' | sessão ' + d.session;
+    const sess = document.getElementById('sessionInput');
+    if (sess && d.session) sess.value = d.session;
+  }).catch(() => {});
+}
+
+function loadModels() {
+  fetch('/api/models').then(r => r.json()).then(d => {
+    const sel = document.getElementById('modelSelect');
+    sel.innerHTML = '';
+    const runnable = (d.models || []).filter(m => m.runnable !== false && m.ok !== false);
+    if (!runnable.length) {
+      const o = document.createElement('option');
+      o.value = ''; o.textContent = '(nenhum modelo encontrado)';
+      sel.appendChild(o); return;
+    }
+    runnable.forEach(m => {
+      const o = document.createElement('option');
+      o.value = m.filename;
+      o.textContent = m.filename + ' (' + m.arch + ', ' + m.size_mb + ' MB)';
+      if (d.loaded && d.loaded.endsWith('/' + m.filename)) o.selected = true;
+      sel.appendChild(o);
+    });
+  }).catch(() => {
+    const sel = document.getElementById('modelSelect');
+    sel.innerHTML = '<option value="">(erro ao listar modelos)</option>';
+  });
+}
+
+function loadHistory() {
+  fetch('/api/history').then(r => r.json()).then(d => {
+    (d.turns || []).forEach(t => {
+      addMsg('user', t.u);
+      const div = addMsg('ai', t.a);
+      const st = document.createElement('div');
+      st.className = 'stats';
+      div.appendChild(st);
+      lastReply = t.a; lastUserPrompt = t.u;
+    });
   }).catch(() => {});
 }
 refreshIdentity();
+loadModels();
+loadHistory();
 
-fetch('/api/history').then(r => r.json()).then(d => {
-  (d.turns || []).forEach(t => { addMsg('user', t.u); addMsg('ai', t.a); });
-}).catch(() => {});
-
-function addMsg(role, text) {
-  const log = document.getElementById('log');
-  const div = document.createElement('div');
-  div.className = 'msg ' + (role === 'user' ? 'user' : 'ai');
-  div.textContent = text;
-  log.appendChild(div);
-  log.scrollTop = log.scrollHeight;
-  return div;
+function setGenerating(on) {
+  generating = on;
+  document.getElementById('send').disabled = on;
+  document.getElementById('stopBtn').classList.toggle('hidden', !on);
+  document.getElementById('modelSelect').disabled = on;
 }
 
 function clearChat() {
-  pendingReset = true;   // apaga a conversa no servidor na proxima mensagem; o cerebro fica
-  document.getElementById('log').innerHTML = '';
+  if (generating) return;
+  fetch('/api/reset', {method: 'POST'}).then(r => r.json()).then(d => {
+    if (d.ok) { document.getElementById('log').innerHTML = ''; lastReply = ''; lastUserPrompt = ''; }
+    else showStatus(d.error || 'não consegui limpar', true);
+  }).catch(() => showStatus('erro de rede ao limpar', true));
+}
+
+function switchSession() {
+  if (generating) return;
+  const name = document.getElementById('sessionInput').value.trim();
+  if (!name) { showStatus('digite um nome de sessão', true); return; }
+  fetch('/api/session', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name})}).then(r => r.json()).then(d => {
+    if (d.ok) {
+      document.getElementById('log').innerHTML = ''; lastReply = ''; lastUserPrompt = '';
+      loadHistory(); refreshIdentity();
+      showStatus('sessão "' + d.session + '" (' + d.turns + ' turnos)');
+    } else showStatus(d.error || 'não consegui trocar de sessão', true);
+  }).catch(() => showStatus('erro de rede ao trocar de sessão', true));
+}
+
+async function switchModel() {
+  if (generating) return;
+  const sel = document.getElementById('modelSelect');
+  const name = sel.value;
+  if (!name) return;
+  sel.disabled = true;
+  showStatus('trocando de modelo para ' + name + '... (a conversa atual é limpa)');
+  try {
+    const r = await fetch('/api/model', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({model: name})});
+    const d = await r.json();
+    if (d.ok) {
+      document.getElementById('log').innerHTML = ''; lastReply = ''; lastUserPrompt = '';
+      refreshIdentity();
+      showStatus('modelo trocado: ' + d.name + ' (' + d.arch + ')');
+    } else {
+      showStatus('não trocou: ' + (d.error || r.status), true);
+      loadModels(); // volta a seleção para o modelo carregado
+    }
+  } catch (e) { showStatus('erro de rede ao trocar de modelo', true); }
+  sel.disabled = false;
 }
 
 async function remember() {
   const t = prompt('o que o modelo deve lembrar?');
   if (!t) return;
   const r = await fetch('/api/brain', {method: 'POST', headers: {'Content-Type': 'application/json'},
-                                       body: JSON.stringify({text: t})});
+    body: JSON.stringify({text: t})});
   const d = await r.json();
-  alert(d.ok ? 'lembrado (id ' + d.id + ')' : (d.error || 'erro'));
+  showStatus(d.ok ? 'lembrado (id ' + d.id + ')' : (d.error || 'erro'), !d.ok);
   refreshIdentity();
 }
 
 async function searchBrain() {
-  const q = prompt('buscar nas memorias (vazio = mais recentes):', '');
+  const q = prompt('buscar nas memórias (vazio = mais recentes):', '');
   if (q === null) return;
   const r = await fetch('/api/brain?q=' + encodeURIComponent(q));
   const d = await r.json();
-  if (!d.enabled) { alert('cerebro desligado'); return; }
-  alert(d.count + ' lembrancas no total\n\n' + (d.results.map(x => '[' + x.id + '] ' + x.text.replace(/\n/g, ' | ').slice(0, 140)).join('\n') || '(nada)'));
+  if (!d.enabled) { showStatus('cérebro desligado', true); return; }
+  showStatus(d.count + ' lembranças no total — ' + (d.results.map(x => '[' + x.id + '] ' + x.text.replace(/\n/g, ' | ').slice(0, 140)).join(' | ') || '(nada)'));
 }
 
 async function saveLast() {
-  if (!lastReply) { alert('nada pra salvar ainda'); return; }
+  if (!lastReply) { showStatus('nada pra salvar ainda', true); return; }
   const name = prompt('salvar como (dentro de outputs/):', 'resposta.txt');
   if (!name) return;
   const r = await fetch('/api/save', {
@@ -165,46 +410,72 @@ async function saveLast() {
     body: JSON.stringify({text: lastReply, filename: name})
   });
   const d = await r.json();
-  alert(d.ok ? ('salvo em ' + d.path) : ('erro: ' + d.error));
+  showStatus(d.ok ? ('salvo em ' + d.path) : ('erro: ' + d.error), !d.ok);
 }
 
-async function send() {
-  const box = document.getElementById('prompt');
-  const text = box.value.trim();
-  if (!text) return;
-  box.value = '';
-  addMsg('user', text);
-  const btn = document.getElementById('send');
-  btn.disabled = true;
+function stopGeneration() {
+  if (abortCtrl) abortCtrl.abort();
+}
 
-  const aiDiv = addMsg('ai', '');
-  const textSpan = document.createElement('span');
+async function regenerate() {
+  if (generating || !lastUserPrompt) { if (!lastUserPrompt) showStatus('nada pra regenerar ainda', true); return; }
+  const log = document.getElementById('log');
+  const ais = log.querySelectorAll('.msg.ai');
+  if (ais.length) ais[ais.length - 1].remove();
+  await send(lastUserPrompt, true);
+}
+
+async function send(promptOverride, skipUserBubble) {
+  const box = document.getElementById('prompt');
+  const text = (promptOverride !== undefined ? promptOverride : box.value).trim();
+  if (!text || generating) return;
+  if (promptOverride === undefined) box.value = '';
+  lastUserPrompt = text;
+  if (!skipUserBubble) addMsg('user', text);
+
+  const log = document.getElementById('log');
+  const aiDiv = document.createElement('div');
+  aiDiv.className = 'msg ai';
+  const body = document.createElement('div');
+  body.className = 'body';
+  const typing = document.createElement('div');
+  typing.className = 'typing';
+  typing.innerHTML = '<span></span><span></span><span></span>';
+  body.appendChild(typing);
+  aiDiv.appendChild(body);
   const statSpan = document.createElement('div');
   statSpan.className = 'stats';
-  statSpan.textContent = 'gerando...';
-  aiDiv.appendChild(textSpan);
+  statSpan.textContent = 'digitando...';
   aiDiv.appendChild(statSpan);
+  log.appendChild(aiDiv);
+  scrollLog();
 
+  const temp = Math.min(2, Math.max(0, parseFloat(document.getElementById('tempInput').value) || 0.7));
+  const maxTok = Math.min(4096, Math.max(1, parseInt(document.getElementById('maxInput').value) || 200));
+
+  abortCtrl = new AbortController();
+  setGenerating(true);
   let accumulated = '';
+  let gotToken = false;
+  let aborted = false;
 
   try {
     const resp = await fetch('/api/generate', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({prompt: text, reset: pendingReset})
+      body: JSON.stringify({prompt: text, temp: temp, max_tokens: maxTok}),
+      signal: abortCtrl.signal
     });
-    pendingReset = false;
 
     if (!resp.ok || !resp.body) {
-      const d = await resp.json().catch(() => ({error: 'resposta invalida'}));
-      textSpan.textContent = '[erro] ' + (d.error || resp.status);
+      const d = await resp.json().catch(() => ({error: 'resposta inválida'}));
+      body.textContent = '[erro] ' + (d.error || resp.status);
       statSpan.textContent = '';
-      btn.disabled = false;
-      return;
+      setGenerating(false); box.focus(); return;
     }
 
-    // Le o stream de linhas JSON (ndjson) conforme elas chegam -- cada
-    // chunk pode trazer uma linha inteira, um pedaco de linha, ou varias
-    // linhas de uma vez, entao bufferiza e processa por "\n".
+    // Lê o stream de linhas JSON (ndjson) conforme elas chegam — cada
+    // chunk pode trazer uma linha inteira, um pedaço de linha, ou várias
+    // linhas de uma vez, então bufferiza e processa por "\n".
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
@@ -222,32 +493,53 @@ async function send() {
         try { ev = JSON.parse(line); } catch (e) { continue; }
 
         if (ev.type === 'token') {
+          if (!gotToken) { gotToken = true; body.innerHTML = ''; }
           accumulated += ev.text;
-          textSpan.textContent = accumulated;
-          statSpan.textContent = ev.n + ' tok | ultimo: ' + ev.dt_ms.toFixed(0) + 'ms | ' + ev.tok_per_s.toFixed(1) + ' tok/s';
+          body.textContent = accumulated;  // durante o stream: texto puro
+          statSpan.textContent = ev.n + ' tok | último: ' + ev.dt_ms.toFixed(0) + 'ms | ' + ev.tok_per_s.toFixed(1) + ' tok/s';
           aiDiv.scrollIntoView({block: 'nearest'});
         } else if (ev.type === 'done') {
           lastReply = ev.text;
-          textSpan.textContent = ev.text;
-          statSpan.textContent = ev.tokens + ' tokens em ' + ev.elapsed_s.toFixed(1) + 's (' + ev.tok_per_s.toFixed(1) + ' tok/s media)' +
-                                  (ev.saved_to ? ' -- salvo em ' + ev.saved_to : '');
+          aiDiv.dataset.raw = ev.text;
+          body.innerHTML = renderMarkdown(ev.text);  // fim: texto escapado + markdown
+          statSpan.textContent = ev.tokens + ' tokens em ' + ev.elapsed_s.toFixed(1) + 's (' + ev.tok_per_s.toFixed(1) + ' tok/s média)' +
+                                  (ev.saved_to ? ' — salvo em ' + ev.saved_to : '');
+          const actions = document.createElement('div');
+          actions.className = 'actions';
+          const copyBtn = document.createElement('button');
+          copyBtn.textContent = 'copiar resposta';
+          copyBtn.onclick = () => copyText(aiDiv.dataset.raw, copyBtn);
+          actions.appendChild(copyBtn);
+          aiDiv.appendChild(actions);
         } else if (ev.error) {
-          textSpan.textContent = '[erro] ' + ev.error;
+          body.textContent = '[erro] ' + ev.error;
           statSpan.textContent = '';
         }
       }
     }
   } catch (e) {
-    textSpan.textContent = accumulated || ('[erro de rede] ' + e);
-    statSpan.textContent = '';
+    aborted = (e && e.name === 'AbortError');
+    if (aborted) {
+      statSpan.textContent = accumulated ? '(interrompido)' : '(interrompido antes do primeiro token)';
+      if (accumulated) { body.innerHTML = renderMarkdown(accumulated); aiDiv.dataset.raw = accumulated; lastReply = accumulated; }
+      else body.textContent = '';
+    } else {
+      body.textContent = accumulated || ('[erro de rede] ' + e);
+      statSpan.textContent = '';
+    }
   }
-  btn.disabled = false;
+  setGenerating(false);
   box.focus();
   refreshIdentity();
 }
 
-document.getElementById('prompt').addEventListener('keydown', e => {
+const promptBox = document.getElementById('prompt');
+promptBox.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+});
+promptBox.addEventListener('input', () => {
+  promptBox.style.height = 'auto';
+  promptBox.style.height = Math.min(140, promptBox.scrollHeight) + 'px';
 });
 </script>
 </body>
@@ -556,9 +848,109 @@ static void handle_models(sock_t fd) {
         if (i) body += ",";
         body += "{\"filename\":\"" + json_escape(models[i].filename) + "\","
                 "\"arch\":\"" + json_escape(models[i].arch) + "\","
+                "\"runnable\":" + std::string(is_runnable_model(models[i]) ? "true" : "false") + ","
+                "\"ok\":" + std::string(models[i].load_ok ? "true" : "false") + ","
                 "\"size_mb\":" + std::to_string(models[i].size_mb) + "}";
     }
     body += "]}";
+    send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
+}
+
+// Validação barata antes de trocar o modelo no servidor: lê o header
+// GGUF (mmap, sem carregar pesos), confere arquitetura e quantizações.
+// Sem isso, um arquivo ruim derrubaria o modelo atual antes de falhar —
+// e no celular, com pouca RAM, carregar dois modelos ao mesmo tempo para
+// validar (um rascunho + o atual) poderia estourar a memória.
+static std::string validate_model_file(const std::string& path) {
+    GgufFile g;
+    if (!g.load(path)) return "nao consegui ler o arquivo (corrompido ou nao e GGUF)";
+    std::string arch = g.arch();
+    if (!create_backend(arch)) {
+        std::string msg = arch_support_message(arch);
+        return "arquitetura '" + arch + "' sem backend" + (msg.empty() ? "" : " -- " + msg);
+    }
+    for (const auto& t : g.tensors()) {
+        if (!get_dequant(t.type)) {
+            const char* motivo = ggml_type_unsupported_reason((GgmlType)t.type);
+            return std::string("quantizacao sem suporte: ") + ggml_type_name((GgmlType)t.type) +
+                   (motivo ? std::string(" -- ") + motivo : "");
+        }
+    }
+    return "";
+}
+
+// POST /api/model {"model": "<nome, parte do nome ou caminho>"}
+// Troca o modelo carregado sem reiniciar o servidor. Outro modelo =
+// outra conversa: o histórico é limpo (reset_conversation). Se a troca
+// falhar na validação, o modelo atual continua carregado. Se falhar
+// DEPOIS da validação (só falta de tensor no backend), o servidor fica
+// sem modelo mas vivo — outro /api/model carrega um modelo bom.
+static void handle_model(const HttpRequest& req, sock_t fd) {
+    std::string query;
+    if (!json::get_string(req.body, "model", query) || query.empty()) {
+        send_response(fd, 400, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"campo 'model' obrigatorio (nome, parte do nome ou caminho)\"}");
+        return;
+    }
+    std::vector<std::string> dirs;
+    if (!g_models_dir.empty()) dirs.push_back(g_models_dir);
+    for (auto& d : default_model_dirs()) dirs.push_back(d);
+    std::string path;
+    std::vector<ModelEntry> candidates;
+    if (!resolve_model_path(query, dirs, path, candidates, ResolveKind::Runnable)) {
+        std::string body = "{\"ok\":false,\"error\":\"modelo nao encontrado ou ambiguo\"";
+        if (!candidates.empty()) {
+            body += ",\"candidates\":[";
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                if (i) body += ",";
+                body += "\"" + json_escape(candidates[i].filename) + "\"";
+            }
+            body += "]";
+        }
+        body += "}";
+        send_response(fd, 404, "Not Found", "application/json", body);
+        return;
+    }
+    std::string bad = validate_model_file(path);
+    if (!bad.empty()) {
+        send_response(fd, 422, "Unprocessable Entity", "application/json", "{\"ok\":false,\"error\":\"" + json_escape(bad) + "\"}");
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!load_model_smart(g_state, path, false)) {
+        g_state.backend.reset();
+        g_state.model_path.clear();
+        g_state.identity = ModelIdentity{};
+        g_state.tokens_seen.clear();
+        g_state.cached_pos = 0;
+        g_state.initialized = false;
+        send_response(fd, 503, "Service Unavailable", "application/json", "{\"ok\":false,\"error\":\"falha ao carregar o modelo (o modelo anterior foi descarregado)\"}");
+        return;
+    }
+    reset_conversation(g_state);
+    const ModelIdentity& d = g_state.identity;
+    std::string body = "{\"ok\":true,\"name\":\"" + json_escape(d.name) + "\",\"arch\":\"" + json_escape(d.arch) +
+        "\",\"quant\":\"" + json_escape(d.quant) + "\",\"params\":" + std::to_string(d.params) + "}";
+    send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
+}
+
+// POST /api/reset — limpa a conversa atual (janela + sessão). O cérebro fica.
+static void handle_reset(sock_t fd) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    reset_conversation(g_state);
+    send_response(fd, 200, "OK", "application/json", "{\"ok\":true}");
+}
+
+// POST /api/session {"name": "<nome>"} — troca a sessão e carrega o
+// histórico salvo dela (o conceito já existe no CLI: `luna sessions`).
+static void handle_session(const HttpRequest& req, sock_t fd) {
+    std::string name;
+    if (!json::get_string(req.body, "name", name) || name.empty()) {
+        send_response(fd, 400, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"campo 'name' obrigatorio\"}");
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    set_session(g_state, name);
+    std::string body = "{\"ok\":true,\"session\":\"" + json_escape(g_state.session) + "\",\"turns\":" + std::to_string(g_state.history.size()) + "}";
     send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
 }
 
@@ -688,6 +1080,12 @@ static void handle_connection(sock_t fd) {
             handle_brain_forget(req, fd);
         } else if (req.method == "POST" && path == "/api/generate") {
             handle_generate(req, fd);
+        } else if (req.method == "POST" && path == "/api/model") {
+            handle_model(req, fd);
+        } else if (req.method == "POST" && path == "/api/reset") {
+            handle_reset(fd);
+        } else if (req.method == "POST" && path == "/api/session") {
+            handle_session(req, fd);
         } else if (req.method == "POST" && path == "/api/save") {
             handle_save(req, fd);
         } else if (req.method == "OPTIONS") {

@@ -2537,3 +2537,139 @@ cmake --build build -j$(nproc)
 ./build/luna brain buscar "onde dorme o meu gato" --modo semantico -m Qwen2.5-0.5B
 ./build/luna brain stats
 ```
+
+---
+
+## 21. Chat web novo no servidor — versão 1.8.0 (2026-12-06)
+
+O servidor (`luna serve`) funcionava, mas a página era mínima: sem
+troca de modelo (o comentário no código dizia "use um endpoint depois
+de implementar troca de modelo"), sem controle de temperatura, sem
+parar, sem copiar, sem markdown e sem trocar de sessão — e o "limpar
+conversa" só apagava na próxima mensagem. A 1.8.0 refaz a página e
+completa a API do servidor, sem tocar nos endpoints antigos.
+
+### 21.1 O que foi feito
+
+- **Página nova (`src/httpserver.cpp`, `HTML_PAGE`).** Tudo embutido
+  (HTML/CSS/JS puro, sem CDN nem biblioteca externa — funciona
+  offline, como antes): balões de usuário/modelo, envio por Enter,
+  rolagem automática, indicador "digitando..." com animação enquanto
+  o modelo gera, tokens ao vivo (o stream NDJSON de sempre) e
+  estatísticas por resposta (tokens, tempo, tok/s). Tema escuro por
+  padrão, com botão de tema claro/escuro (a escolha fica salva no
+  navegador). Layout responsivo (controles quebram de linha no
+  celular). Textos em pt-BR.
+- **Controles.** Seletor de modelo (lista os `.gguf` de
+  `/api/models`, só os rodáveis); temperatura (0–2) e máximo de
+  tokens (1–4096) enviados no corpo do `/api/generate` (o servidor
+  já aceitava os dois — a página não os expunha); botão **Parar**
+  (cancela o fetch com `AbortController`); **nova conversa**;
+  **regenerar última** (reenvia o último prompt sem duplicar o
+  balão do usuário); **copiar resposta** em cada mensagem da IA.
+- **Markdown mínimo no cliente, sem dependência.** Blocos de código
+  (```) com fundo distinto, nome da linguagem e botão de copiar o
+  código; `código` inline; **negrito**; *itálico*; quebras de linha.
+  O renderizador é JS puro, escrito para esta página.
+- **Sessões.** A conversa continua no servidor como antes
+  (histórico da sessão `web`, carregado de `/api/history` ao abrir
+  a página). Agora dá pra trocar de sessão pelo nome (campo +
+  botão) e limpar de verdade, na hora.
+- **Novos endpoints (os antigos não mudaram).**
+  - `POST /api/model {"model": "<nome, parte do nome ou caminho>"}` —
+    troca o modelo sem reiniciar o servidor. Resolve como o
+    `run`/`chat` (nome parcial, sem diferenciar maiúsculas, sem
+    mmproj) nas pastas de modelo. Outro modelo = outra conversa:
+    o histórico é limpo. Se a troca falhar na validação, o modelo
+    atual continua carregado; se falhar depois (só falta de tensor
+    no backend), o servidor fica sem modelo mas vivo, e outro
+    `/api/model` carrega um modelo bom.
+  - `POST /api/reset` — limpa a conversa atual na hora (janela +
+    sessão). O cérebro fica.
+  - `POST /api/session {"name": "<nome>"}` — troca a sessão e
+    carrega o histórico salvo dela (o conceito já existe no CLI:
+    `luna sessions`).
+  - `GET /api/models` agora também devolve `"runnable"` (não é
+    mmproj) e `"ok"` (arquivo íntegro) por modelo — campos novos,
+    a resposta antiga continua válida.
+- **Segurança.** Todo texto do usuário e do modelo passa por
+  `escapeHtml()` antes de virar HTML — o markdown só formata o
+  texto já escapado. Durante o stream, o texto vai por
+  `textContent`; só no fim a resposta é renderizada com markdown.
+  Uma mensagem com `<script>` não executa nada (testado). Nada de
+  path traversal (o `sanitize_filename` de sempre), nada de
+  Content-Length sem teto (4 MB de sempre). A página mostra no
+  rodapé o aviso de falta de autenticação (ver §21.3).
+
+### 21.2 Limites honestos
+
+- **O servidor continua sem autenticação.** Qualquer pessoa na
+  mesma rede local pode abrir a página, trocar de modelo, ler o
+  histórico e usar o cérebro. Só rode em rede que você confia, ou
+  atrás de um proxy com senha. Isso já era assim antes da 1.8.0 —
+  a versão só deixa o aviso visível na página e no README.
+- **Parar não para o motor na hora.** O botão Parar cancela o
+  download no navegador e o servidor para de mandar tokens, mas a
+  geração continua em segundo plano até acabar (o motor não tem
+  cancelamento) — e o `g_mutex` fica travado até ela terminar, então
+  a próxima mensagem espera. Num celular, parar uma resposta longa
+  ainda gasta alguns segundos de CPU à toa.
+- **Regenerar duplica o turno no histórico do servidor.** A última
+  resposta some da tela, mas o turno antigo continua na sessão —
+  a nova resposta vira um turno novo com o mesmo prompt. Não apaga
+  nada do cérebro.
+- **Trocar de modelo limpa a conversa (de propósito).** O histórico
+  da sessão `web` é apagado junto — os turnos eram do modelo
+  anterior. As lembranças do cérebro não são apagadas.
+- **Markdown é mínimo.** Não tem tabelas, listas numeradas, links
+  nem LaTeX — só código, `inline`, **negrito**, *itálico* e quebras
+  de linha. Link vira texto, não clicável.
+- **Build com Vulkan não foi refeito nesta versão** (sem headers
+  Vulkan nesta VM); o build padrão é o verificado. O código do
+  servidor não toca na GPU.
+
+### 21.3 Validação
+
+- **Build** Release `-Wall -Wextra`: **0 erros, 0 warnings**.
+- **Testes unitários: 792 checks, 0 falhas** (eram 742 na 1.7.0;
+  +50). Novos em `teste_httpserver()` (sobe o `serve` de verdade
+  com o modelo de teste, fala HTTP por socket cru, pula sem falhar
+  se não houver modelo ou no Windows): página 200 com os marcadores
+  da nova versão (campo, enviar, seletor de modelo, temperatura,
+  máximo de tokens, parar, tema escuro, `escapeHtml` +
+  `renderMarkdown`, sem o padrão antigo de `innerHTML` com texto
+  cru, aviso de falta de autenticação); endpoints antigos
+  (`/api/models`, `/api/identity`, `/api/history`, `/api/brain`,
+  404 em rota inexistente); streaming chunked com linhas de token
+  antes do `done`; prompt vazio recusado (400) sem derrubar o
+  servidor; troca de modelo ok e falha 404 que mantém o modelo
+  atual; `/api/reset` e `/api/session`; `save_as` com `../../`
+  continua caindo em `outputs/evil.txt` (nada escapa da pasta).
+- **Sem regressão:** `validate` OK no mini-gpt-teste;
+  `run mini-gpt-teste "Era uma vez"` gera 15 tokens
+  (texto aleatório — pesos aleatórios, esperado); `run` com o
+  Qwen2.5-0.5B também OK.
+- **Teste real do servidor (nesta VM, modelo de teste):**
+  `serve -m models/mini-gpt-teste.gguf --port 18793` — página
+  carrega com todos os controles; `POST /api/generate
+  {"prompt":"ola, quem e voce?","max_tokens":20}` devolve 20
+  linhas de token + `done` (texto aleatório, pesos aleatórios);
+  `POST /api/model {"model":"mini-gpt-teste"}` devolve
+  `{"ok":true,...}`.
+- **Versão:** `luna-lite 1.8.0` (`--version`, README, esta seção).
+  Não publicado no GitHub — código pronto só localmente, como pedido.
+
+**Para testar no Termux do Sergio (depois de `git pull` + rebuild):**
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DLUNA_BUILD_TESTS=ON
+cmake --build build -j$(nproc)
+./build/luna --version   # tem que mostrar 1.8.0
+./build/luna_testes      # tem que passar 792 checks
+./build/luna serve -m Qwen2.5-0.5B --port 8080
+```
+
+Aí abre `http://localhost:8080` no navegador do celular: troca o
+modelo pelo seletor, ajusta temperatura e máximo de tokens, testa
+parar no meio da geração, regenerar e copiar a resposta. De outro
+aparelho na mesma Wi-Fi, usa `http://<ip-do-celular>:8080`.
