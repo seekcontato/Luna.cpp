@@ -1978,9 +1978,9 @@ static void teste_embed() {
 // o prefill rodar token a token, ele não come o roteiro).
 class BackendRoteiro : public IArchBackend {
 public:
-    BackendRoteiro(Tokenizer tok, std::vector<int32_t> roteiro)
+    BackendRoteiro(Tokenizer tok, std::vector<int32_t> roteiro, int max_seq = 512)
         : tok_(std::move(tok)), roteiro_(std::move(roteiro)),
-          logits_((size_t)tok_.vocab_size(), 0.f) {}
+          max_seq_(max_seq), logits_((size_t)tok_.vocab_size(), 0.f) {}
     bool load(GgufFile&) override { return true; }
     void forward(int32_t, int) override {
         if (pronto_ && idx_ < roteiro_.size()) ++idx_;
@@ -1995,7 +1995,7 @@ public:
         return logits_.data();
     }
     int vocab_size() const override { return tok_.vocab_size(); }
-    int max_seq_len() const override { return 512; }
+    int max_seq_len() const override { return max_seq_; }
     const Tokenizer& tokenizer() const override { return tok_; }
     std::string chat_template() const override { return ""; }
     std::string model_name() const override { return "roteiro-qwen3"; }
@@ -2005,6 +2005,7 @@ public:
 private:
     Tokenizer tok_;
     std::vector<int32_t> roteiro_;
+    int max_seq_;
     size_t idx_ = 0;
     mutable bool pronto_ = false;
     mutable std::vector<float> logits_;
@@ -2084,6 +2085,68 @@ static void teste_think_im_end() {
         ChatState S = estado(std::move(roteiro), true, 5);
         CHECA(chat_reply(S, "oi", false, false).empty());
     }
+}
+
+// -----------------------------------------------------------------------------
+// Prompt de sistema universal (1.8.5): UM SÓ para todos os modelos, sem
+// menção ao luna e sem o nome do modelo. LUNA_SYS_PROMPT="texto" vence o
+// padrão; LUNA_SYS_PROMPT=full traz o universal + os detalhes do modelo.
+// As exceções de contexto curto do GPT-2/MiniGPT continuam valendo.
+static void teste_sys_prompt() {
+    const std::string universal =
+        "Você é um assistente pessoal rodando localmente neste aparelho. "
+        "Responda em português, de forma breve e direta, chamando o usuário de Senhor.";
+    Tokenizer tok = tokenizer_roteiro();
+    auto estado = [&](const char* arch, const char* name, const char* quant, int max_seq) {
+        ChatState S;
+        S.backend = std::make_unique<BackendRoteiro>(tok, std::vector<int32_t>{}, max_seq);
+        S.identity = ModelIdentity{name, "modelo.gguf", arch, quant, "0.5B", 0, 0, 0, 0};
+        return S;
+    };
+    unsetenv("LUNA_SYS_PROMPT");
+    // 1) Padrão: o MESMO texto para dois modelos diferentes — e sem luna.
+    {
+        auto A = estado("qwen2", "Qwen2.5-0.5B", "Q4_K", 512);
+        auto B = estado("lfm2", "LFM2.5-1.2B", "Q4_K_M", 512);
+        std::string ta = system_prompt_text(A), tb = system_prompt_text(B);
+        CHECA(ta == "<|im_start|>system\n" + universal + "<|im_end|>\n");
+        CHECA(ta == tb);
+        CHECA(ta.find("luna") == std::string::npos);
+        CHECA(ta.find("Qwen2.5") == std::string::npos &&
+              ta.find("LFM2.5") == std::string::npos);
+    }
+    // 2) LUNA_SYS_PROMPT="texto" vence o padrão.
+    {
+        setenv("LUNA_SYS_PROMPT", "meu prompt proprio", 1);
+        auto A = estado("qwen2", "Qwen2.5-0.5B", "Q4_K", 512);
+        CHECA(system_prompt_text(A) ==
+              "<|im_start|>system\nmeu prompt proprio<|im_end|>\n");
+        unsetenv("LUNA_SYS_PROMPT");
+    }
+    // 3) LUNA_SYS_PROMPT=full: universal + detalhes do modelo, sem luna.
+    {
+        setenv("LUNA_SYS_PROMPT", "full", 1);
+        auto A = estado("qwen2", "Qwen2.5-0.5B", "Q4_K", 512);
+        std::string t = system_prompt_text(A);
+        CHECA(t.rfind("<|im_start|>system\n" + universal + " Você é o modelo ", 0) == 0);
+        CHECA(t.find("Qwen2.5-0.5B") != std::string::npos);
+        CHECA(t.find("qwen2") != std::string::npos);
+        CHECA(t.find("Q4_K") != std::string::npos);
+        CHECA(t.find("luna") == std::string::npos);
+        unsetenv("LUNA_SYS_PROMPT");
+    }
+    // 4) GPT-2/MiniGPT, contexto curto: 128 -> vazio; 256 -> curto;
+    // 512 -> universal em texto puro (sem marcadores <|im_start|>).
+    {
+        auto A = estado("gpt2", "mini-gpt-teste", "F32", 128);
+        CHECA(system_prompt_text(A).empty());
+        auto B = estado("gpt2", "mini-gpt-teste", "F32", 256);
+        CHECA(system_prompt_text(B) ==
+              "Voce e mini-gpt-teste. Responda em portugues, de forma breve.\n\n");
+        auto C = estado("gpt2", "mini-gpt-teste", "F32", 512);
+        CHECA(system_prompt_text(C) == universal + "\n\n");
+    }
+    unsetenv("LUNA_SYS_PROMPT");
 }
 
 // -----------------------------------------------------------------------------
@@ -2390,6 +2453,7 @@ int main() {
     teste_gguf_corrompido();
     teste_embed();
     teste_think_im_end();
+    teste_sys_prompt();
     teste_ramificacoes();
     teste_httpserver();
     if (falhas) {

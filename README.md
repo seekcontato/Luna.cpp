@@ -1,10 +1,11 @@
 # luna-lite
 
-> Versão 1.8.4 — ramificações: quando a conversa enche a janela de
+> Versão 1.8.5 — prompt de sistema universal: um só para todos os modelos,
+> sem menção ao luna e sem o nome do modelo (ver [MELHORIAS.md](MELHORIAS.md) §26).
+> A 1.8.4 continua documentada lá (§25): ramificações — quando a conversa enche a janela de
 > contexto, o luna abre sozinho uma nova ramificação que herda um resumo
 > de tudo o que veio antes + os últimos turnos inteiros, em vez de
-> descartar o começo da conversa (ver [MELHORIAS.md](MELHORIAS.md) §25).
-> Tudo só em memória, como desde a 1.8.2. A 1.8.3 continua documentada
+> descartar o começo da conversa. Tudo só em memória, como desde a 1.8.2. A 1.8.3 continua documentada
 > lá (§24): o `<|im_end|>` no meio do pensamento do Qwen3 não corta
 > mais a resposta. A 1.8.2 continua documentada lá (§23): o cérebro
 > foi removido do projeto — não há mais memória de longo prazo, sessões
@@ -568,13 +569,19 @@ modelo soltar um `<|im_end|>` no meio do pensamento, o luna ignora e
 continua gerando até o `</think>` fechar (ver MELHORIAS.md §24).
 
 **Prompt do sistema:** o prompt inicial é reprocessado a cada início de
-conversa, então cada token dele é latência. O padrão agora é curto; as
-variantes:
+conversa, então cada token dele é latência. Desde a 1.8.5 o padrão é UM SÓ
+para todos os modelos, sem menção ao luna e sem o nome do modelo:
+
+> Você é um assistente pessoal rodando localmente neste aparelho. Responda em português, de forma breve e direta, chamando o usuário de Senhor.
+
+As variantes:
 
 ```bash
-LUNA_SYS_PROMPT=full ./build/luna chat -m modelo   # versão verbosa (com a identidade do modelo)
+LUNA_SYS_PROMPT=full ./build/luna chat -m modelo   # universal + detalhes do modelo (nome, arquitetura, tamanho, quantização)
 LUNA_SYS_PROMPT="Você é um assistente útil." ./build/luna chat -m modelo   # prompt próprio
 ```
+
+Com contexto curto (MiniGPT, 128 tokens) o prompt continua vazio, como antes.
 
 
 ```bash

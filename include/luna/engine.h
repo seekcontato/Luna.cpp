@@ -66,8 +66,12 @@ std::string   identity_report(const ChatState& S);   // texto multi-linha p/ exi
 // Janela de contexto efetiva, em tokens (nunca passa do KV cache do backend).
 int context_budget(const ChatState& S);
 
-// Prepara a janela: system prompt (com a identidade do modelo) + os turnos
-// mais recentes da conversa que cabem.
+// Texto do prompt de sistema (1.8.5: universal, um só para todos os modelos,
+// sem menção ao luna) — exposto para os testes verificarem o texto exato.
+std::string system_prompt_text(const ChatState& S);
+
+// Prepara a janela: system prompt (universal) + os turnos mais recentes da
+// conversa que cabem.
 void chat_init(ChatState& S, bool verbose);
 
 // Callback chamado a cada token (texto + latência real daquele token).

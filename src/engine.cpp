@@ -225,9 +225,13 @@ static void prefill(ChatState& S, const std::vector<int32_t>& toks, int start, i
 }
 
 // O prompt de sistema é reprocessado a CADA início de conversa — logo, cada
-// token dele é latência. O padrão é curto; LUNA_SYS_PROMPT=full traz a versão
-// verbosa (com todos os detalhes do modelo) e LUNA_SYS_PROMPT="texto" usa um
-// prompt próprio.
+// token dele é latência. O padrão é UM SÓ para todos os modelos (1.8.5): não
+// menciona o luna nem o nome do modelo. LUNA_SYS_PROMPT=full traz o universal
+// + os detalhes do modelo, e LUNA_SYS_PROMPT="texto" usa um prompt próprio.
+static const char* kSysPromptUniversal =
+    "Você é um assistente pessoal rodando localmente neste aparelho. "
+    "Responda em português, de forma breve e direta, chamando o usuário de Senhor.";
+
 static bool is_gpt2_model(const ChatState& S) {
     return arch_family(S.identity.arch) == "gpt2";
 }
@@ -235,20 +239,17 @@ static bool is_gpt2_model(const ChatState& S) {
 static std::string sys_text(const ChatState& S) {
     const ModelIdentity& d = S.identity;
     const char* custom = std::getenv("LUNA_SYS_PROMPT");
+    const std::string sz = d.size_label.empty() ? "~" + params_str(d.params) : d.size_label;
     std::string body;
     if (custom && *custom) {
         if (std::strcmp(custom, "full") == 0) {
-            body = "Voce e " + d.name + ", modelo " + d.arch + " (~" + params_str(d.params) +
-                   " parametros, " + d.quant + ") rodando localmente neste aparelho via luna-lite. "
-                   "Responda em portugues, de forma breve.";
+            body = std::string(kSysPromptUniversal) + " Você é o modelo " + d.name +
+                   " (" + d.arch + ", " + sz + ", " + d.quant + ").";
         } else {
             body = custom;
         }
     } else {
-        const std::string sz = d.size_label.empty() ? "~" + params_str(d.params) : d.size_label;
-        body = "Voce e " + d.name + ", modelo " + d.arch + " (" + sz + " parametros, " + d.quant +
-               ") rodando localmente neste aparelho via luna-lite. "
-               "Responda em portugues, de forma breve.";
+        body = kSysPromptUniversal;
     }
     // GPT-2 (ex: MiniGPT) não tem tokens <|im_start|>/<|im_end|>: eles
     // virariam pedaços de BPE / seriam descartados e comeriam o contexto
@@ -266,6 +267,9 @@ static std::string sys_text(const ChatState& S) {
     std::string pre = (t == "lfm2" || t == "lfm3") ? "<|startoftext|>" : "";
     return pre + "<|im_start|>system\n" + body + "<|im_end|>\n";
 }
+
+// Texto do prompt de sistema (ver sys_text) — exposto para os testes.
+std::string system_prompt_text(const ChatState& S) { return sys_text(S); }
 
 // Qwen3 "pensa" por padrão. Desligar = abrir a resposta com um bloco <think> vazio,
 // que é o que o template oficial faz com enable_thinking=false.

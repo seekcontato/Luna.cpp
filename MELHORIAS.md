@@ -3266,3 +3266,75 @@ anterior (gerado pelo próprio modelo) e os últimos turnos inteiros.
   com `--ctx 512` até aparecer `[ramificação 2 — resumo + últimos
   turnos herdados]` — depois perguntar uma coisa do começo da conversa
   para confirmar que o resumo segurou o fato.
+
+## 26. Prompt de sistema universal: um só para todos os modelos — versão 1.8.5 (2026-12-07)
+
+### O problema
+
+O prompt de sistema padrão era montado por modelo ("Voce e {nome}, modelo
+{arch} ({size} parametros, {quant}) rodando localmente neste aparelho via
+luna-lite. Responda em portugues, de forma breve.") — mudava a cada modelo
+e mencionava o luna. O Sergio pediu um prompt único para todos os modelos,
+sem mencionar o luna.
+
+### Decisão do usuário
+
+Texto fixo, igual para qualquer modelo:
+
+> Você é um assistente pessoal rodando localmente neste aparelho. Responda em português, de forma breve e direta, chamando o usuário de Senhor.
+
+### Como funciona
+
+- **Padrão (sem variável):** o texto universal acima, para qualquer modelo.
+  Antes o padrão era montado com o nome do modelo; agora `sys_text()` usa
+  a constante `kSysPromptUniversal` (`src/engine.cpp`).
+- **`LUNA_SYS_PROMPT="texto"` continua vencendo o padrão** (prompt próprio
+  do usuário, como antes).
+- **`LUNA_SYS_PROMPT=full`:** universal + os detalhes do modelo depois
+  dele — "Você é o modelo {nome} ({arch}, {size}, {quant})." — sem
+  mencionar o luna. Antes o `full` era o texto antigo por modelo.
+- **MiniGPT/contexto curto, sem mudança:** com janela ≤ 128 o prompt
+  continua vazio e com janela ≤ 256 continua o prompt curto ("Voce e
+  <nome>. Responda em portugues, de forma breve.") — o universal é longo
+  demais para o contexto de 128 tokens. O resumo de ramificação da 1.8.4
+  ("Resumo da conversa anterior: ...") não muda.
+- O texto tem acentos (UTF-8); o tokenizer BPE do Qwen codifica
+  normalmente. O prompt curto do GPT-2 continua sem acento porque o
+  tokenizer por caractere do MiniGPT é 1:1 por byte.
+
+### Arquivos alterados
+
+- `src/engine.cpp`: `sys_text()` usa `kSysPromptUniversal`; novo
+  `system_prompt_text()` (acessor para os testes verificarem o texto exato).
+- `include/luna/engine.h`: declaração de `system_prompt_text()`; comentário
+  do `chat_init()` atualizado.
+- `src/main.cpp`: `--version` 1.8.5.
+- `tests/teste_unidade.cpp`: novo `teste_sys_prompt()` (14 checagens, com
+  `BackendRoteiro` de janela configurável) + registro no `main()`.
+- `README.md`: cabeçalho 1.8.5 + seção do prompt reescrita.
+
+### Verificação
+
+- Rebuild do zero: 0 erros, 0 warnings; `--version` = `luna-lite 1.8.5`.
+- `./build/luna_testes`: **823 checks em tempo de execução, 0 falhas**
+  (14 novos do `teste_sys_prompt()`; o total de 832 medido na 1.8.4 varia
+  com checagens condicionais do ambiente — ex.: GPU — e nada foi removido,
+  só adicionado). O teste prova o texto exato: padrão idêntico para Qwen2
+  e LFM2, sem "luna" e sem o nome do modelo; `LUNA_SYS_PROMPT` próprio
+  vence; `full` traz universal + detalhes; GPT-2 com ctx 128 vazio, com
+  256 curto e com 512 universal em texto puro.
+- Manual: `run` Qwen2.5-0.5B "oi" funciona; `chat -m` Qwen2.5 respondeu
+  "Senhor" quando perguntado como deve chamar o usuário (o prompt está
+  em vigor); system tokens medidos no chat — padrão 47, `LUNA_SYS_PROMPT="teste X"`
+  7, `full` 79; MiniGPT com ctx 128: system 0 (vazio, como antes);
+  `validate` OK nos dois modelos; `run` MiniGPT funciona (texto aleatório,
+  esperado — pesos aleatórios).
+
+### Limites (o que a 1.8.5 NÃO resolve)
+
+- **O modelo pode não obedecer.** O prompt pede "Senhor", mas modelo
+  pequeno (0.5B) nem sempre segue a instrução — no teste ele seguiu, mas
+  não é garantido em toda resposta.
+- **O `full` repete "Você é".** O universal já diz "Você é um assistente
+  pessoal..." e o `full` acrescenta "Você é o modelo ..." — redundante,
+  mas foi a forma pedida (universal + detalhes).
