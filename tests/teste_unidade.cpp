@@ -18,7 +18,6 @@
 #include "luna/quant.h"
 #include "luna/tokenizer.h"
 #include "luna/sampler.h"
-#include "luna/brain.h"
 #include "luna/embed.h"
 #include "luna/engine.h"
 #include "luna/httpserver.h"
@@ -144,23 +143,6 @@ static void teste_sampler() {
     Sampler s3(p);
     std::vector<float> vazio;
     CHECA(s3.sample(vazio, 0, {}) == 0);
-}
-
-static void teste_brain() {
-    CHECA(brain_fold("Ação do Coração") == "acao do coracao");
-    CHECA(brain_fold("NÃO, VOCÊ!") == "nao voce");
-    Brain b;
-    std::string dir = "/tmp/luna_testes_brain";
-    if (std::system("rm -rf /tmp/luna_testes_brain") != 0) { /* diretorio pode nao existir */ }
-    CHECA(b.open(dir));
-    uint64_t id = b.add("fato", "meu nome é Sergio", 2.0f);
-    CHECA(id != 0);
-    CHECA(b.add("fato", "meu nome é Sergio", 2.0f) == 0);  // duplicado
-    auto rs = b.search("nome sergio", 5, 0.f);
-    CHECA(!rs.empty() && rs[0].id == id);
-    CHECA(b.forget(id));
-    CHECA(b.search("nome sergio", 5, 0.f).empty());
-    CHECA(session_sanitize("../../etc/passwd") == "etcpasswd");
 }
 
 static void teste_familias() {
@@ -1953,49 +1935,6 @@ static void teste_embed() {
     CHECA(!load_embedding("/tmp/luna_teste_inexistente.emb", el2));
     CHECA(!save_embedding("/tmp", e2));  // diretório, não arquivo
 
-    // Cérebro semântico com vetores feitos à mão (sem modelo).
-    {
-        Brain br;
-        std::string dir = "/tmp/luna_testes_brain_sem";
-        if (std::system("rm -rf /tmp/luna_testes_brain_sem") != 0) { /* diretorio pode nao existir */ }
-        CHECA(br.open(dir));
-        uint64_t ia = br.add("fato", "meu gato dorme no sofa", 1.0f);
-        uint64_t ib = br.add("fato", "meu carro e prata", 1.0f);
-        uint64_t ic = br.add("fato", "o wifi e 1234", 1.0f);
-        CHECA(br.set_embedding(ia, {1, 0, 0}, "falso"));
-        CHECA(br.set_embedding(ib, {0, 1, 0}, "falso"));
-        CHECA(br.set_embedding(ic, {0, 0, 1}, "falso"));
-        CHECA(!br.set_embedding(ia, {1, 0}, "falso"));  // dimensão diferente
-        CHECA(!br.set_embedding(99999, {1, 0, 0}, "falso"));  // id inexistente
-        CHECA(br.embedding_count() == 3 && br.embedding_dim() == 3);
-        auto rs = br.search_semantic({1, 0, 0}, 3, 0.f);
-        CHECA(rs.size() == 3 && rs[0].id == ia && std::fabs(rs[0].cos_sim - 1.f) < 1e-6f);
-        CHECA(std::fabs(rs[1].cos_sim) < 1e-6f && std::fabs(rs[2].cos_sim) < 1e-6f);
-        // Sem embedding na pergunta, o semântico devolve vazio.
-        CHECA(br.search_mode("gato", 3, 0.f, SearchMode::Semantic, nullptr).empty());
-        // Híbrido: termo léxico "carro" + vetor do gato — os dois sinais
-        // aparecem e o carro (léxico) fica na frente do gato (semântico).
-        std::vector<float> qv = {1, 0, 0};
-        auto rh = br.search_mode("carro", 3, 0.f, SearchMode::Hybrid, &qv);
-        CHECA(rh.size() == 3 && rh[0].id == ib && rh[1].id == ia);
-        CHECA(rh[0].bm25 > 0.f && rh[1].cos_sim > 0.9f);
-        // Lembrança sem embedding: o semântico pula, o léxico acha.
-        uint64_t id = br.add("fato", "gato siames", 1.0f);
-        CHECA(br.search_semantic({1, 0, 0}, 10, 0.f).size() == 3);
-        CHECA(!br.search("gato siames", 5, 0.f).empty());
-        // Reindexar preenche só a que falta, com a função dada.
-        size_t failed = 0;
-        size_t done = br.reindex_missing([](const std::string&) { return std::vector<float>{1, 0, 0}; }, "falso", &failed);
-        CHECA(done == 1 && failed == 0 && br.embedding_count() == 4);
-        CHECA(br.reindex_missing([](const std::string&) { return std::vector<float>{1, 0, 0}; }, "falso", &failed) == 0);
-        // Persistência: reabrir o cérebro lê os {"emb_id":...} do arquivo.
-        Brain br2;
-        CHECA(br2.open(dir));
-        CHECA(br2.embedding_count() == 4 && br2.embedding_dim() == 3);
-        Memory m;
-        CHECA(br2.get(id, m) && m.has_embedding() && m.embed_model == "falso");
-    }
-
     // Modelo real (opcional): só roda quando o Qwen2.5-0.5B está em
     // models/ — no Termux depois do git pull ele não está, e o teste
     // pula sem falhar. Medido em 2026-12-05 (pooling last): gato x
@@ -2128,7 +2067,7 @@ static void teste_httpserver() {
     int porta = 0;
     for (int p : {18777, 18778, 18779}) {
         std::thread([](int port) {
-            run_http_server(port, "models/mini-gpt-teste.gguf", "models", "", "web", 0, false);
+            run_http_server(port, "models/mini-gpt-teste.gguf", "models", 0);
         }, p).detach();
         for (int i = 0; i < 50 && !porta; ++i) {
             std::string st, body;
@@ -2170,8 +2109,9 @@ static void teste_httpserver() {
     CHECA(body.find("mini-gpt-teste") != std::string::npos);
     CHECA(http_get(porta, "/api/history", st, body) && st.find("200") != std::string::npos);
     CHECA(body.find("\"turns\"") != std::string::npos);
-    CHECA(http_get(porta, "/api/brain", st, body) && st.find("200") != std::string::npos);
-    CHECA(body.find("\"enabled\":false") != std::string::npos);
+    // Rotas do cérebro removido (1.8.2) respondem 404.
+    CHECA(http_get(porta, "/api/brain", st, body) && st.find("404") != std::string::npos);
+    CHECA(http_post(porta, "/api/session", "{\"name\":\"teste-web\"}", st, body) && st.find("404") != std::string::npos);
     CHECA(http_get(porta, "/rota-inexistente", st, body) && st.find("404") != std::string::npos);
 
     // Streaming de verdade: chunked, linhas de token chegando antes do done.
@@ -2202,12 +2142,9 @@ static void teste_httpserver() {
     CHECA(http_get(porta, "/api/identity", st, body) && body.find("\"loaded\":true") != std::string::npos);
     CHECA(body.find("mini-gpt-teste") != std::string::npos);
 
-    // Nova conversa e troca de sessão.
+    // Nova conversa (só em memória; sem sessões desde a 1.8.2).
     CHECA(http_post(porta, "/api/reset", "{}", st, body) && st.find("200") != std::string::npos);
     CHECA(body.find("\"ok\":true") != std::string::npos);
-    CHECA(http_post(porta, "/api/session", "{\"name\":\"teste-web\"}", st, body) && st.find("200") != std::string::npos);
-    CHECA(body.find("\"session\":\"teste-web\"") != std::string::npos);
-    CHECA(http_post(porta, "/api/session", "{\"name\":\"web\"}", st, body) && st.find("200") != std::string::npos);
 
     // save_as continua sanitizado: "../.." não escapa de outputs/.
     CHECA(http_post(porta, "/api/save", "{\"text\":\"oi\",\"filename\":\"../../evil.txt\"}", st, body) && st.find("200") != std::string::npos);
@@ -2227,7 +2164,6 @@ int main() {
     teste_tokenizer_char();
     teste_tokenizer_bpe_fallback();
     teste_sampler();
-    teste_brain();
     teste_familias();
     teste_scan_selecao();
     teste_mmproj();

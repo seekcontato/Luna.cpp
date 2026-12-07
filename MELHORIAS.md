@@ -2880,3 +2880,124 @@ intactos nos dois. `<cctype>` continua incluído nos dois arquivos
 
 - Nada novo: os parsers repetidos acima são duplicação viva, não
   coisa inútil — só mexer se ele pedir.
+
+## 23. Cérebro removido do projeto — versão 1.8.2 (2026-12-07)
+
+### O motivo
+
+No teste da 1.8.1 no telefone, o `run` respondeu "oi" misturando
+fragmentos de conversas antigas ("rodando localmente no Luna-2",
+"problema com o LFM2"). Não era vazamento de dados — tudo roda local
+e as lembranças eram do próprio Sergio — mas o modelo pequeno costurava
+os pedaços injetados de forma errada e a resposta saía confusa. O
+Sergio pediu para tirar a injeção e apagar as memórias dele no
+telefone, e depois confirmou: **tirar o cérebro inteiro do projeto**,
+não só a injeção. A primeira versão desta seção (só o recall removido)
+foi substituída por esta — o escopo mudou antes de publicar.
+
+### O que foi removido
+
+- O módulo inteiro: `src/brain.cpp` e `include/luna/brain.h`
+  (memória de longo prazo em disco, busca BM25, sessões, tudo).
+  O CMake usa `file(GLOB_RECURSE...)`, então os arquivos saíram
+  do build sozinhos ao serem apagados.
+- Comandos: `luna brain` (add/buscar/stats/reindexar) e
+  `luna sessions`.
+- Comandos de chat: `/lembrar`, `/memorias`, `/esquecer`,
+  `/cerebro`, `/sessao`, `/sessoes`.
+- Flags `--brain`, `--no-brain`, `--session`; env var
+  `LUNA_BRAIN_DIR`; `attach_brain()`; `S.brain`; os campos
+  `ChatState.brain`, `brain_dir` e `session`.
+- A injeção de recall: `build_recall_block()` em `src/engine.cpp`
+  (buscava as lembranças mais relevantes e montava o bloco
+  `[Lembrancas relevantes]` dentro da pergunta), a linha
+  `[cerebro] N lembranca(s) relevante(s) injetada(s)`, e os campos
+  `ChatState.recall_k`/`recall_min_score` (só o recall lia).
+  As frases do system prompt que prometiam lembranças também
+  saíram — o bloco não existe mais, então o prompt mentiria para
+  o modelo. O prompt continua dizendo quem é o modelo e pedindo
+  resposta breve em português.
+- Sessões: viviam dentro do cérebro (`~/.luna/brain/sessions/`)
+  e saíram junto. Não há mais conversa salva em disco.
+- Servidor: `run_http_server()` perdeu os argumentos de cérebro
+  e sessão; as rotas `/api/brain`, `/api/brain/forget` e
+  `/api/session` não existem mais (respondem 404); `/api/identity`
+  perdeu os campos `"session"` e `"brain"` (mantém `"turns"`).
+  A página web perdeu a barra de sessão, os botões "lembrar..." e
+  "memórias" e as funções `remember()`/`searchBrain()`/
+  `switchSession()`. **O histórico do chat web agora vive só na
+  memória do servidor enquanto ele roda: reiniciou, perdeu a
+  conversa.** A linha de status mostra "N turnos (só em memória)".
+- `json::get_float_array()` (`include/luna/jsonlite.h`): só o
+  cérebro usava, para ler os embeddings do `memories.jsonl`.
+- `ChatState` continua com `history` (turnos em memória) e
+  `active_from` (janela). `chat_reply()` agora codifica só a
+  pergunta do usuário + o histórico em memória.
+- O `--help`, o README e os testes foram atualizados (ver abaixo).
+
+Não havia flag `--recall`/`--recall-modo` nem `LUNA_RECALL_MODO` na
+1.8.1 (essas eram da 2.0.0-beta, abandonada) — nada a remover nesse
+ponto.
+
+### O que foi mantido
+
+- `luna embed` e `luna similaridade`: embeddings avulsos, sem
+  armazenamento — calculam o vetor de um texto e comparam dois
+  textos na hora. Nada é guardado.
+- Todos os backends, quantizações, visão/mmproj/JPEG/tiling, scan,
+  famílias, servidor e seus demais endpoints, `run`/`chat`/`serve`
+  no essencial.
+- O bug do `run -m` (ignora `-m` e abre o seletor) **não** foi
+  mexido — fica para depois, se o Sergio pedir.
+
+### Os dados antigos no telefone
+
+O código **não apaga nada**: os arquivos em `~/.luna/brain/`
+(`memories.jsonl`, `sessions/`) continuam lá, mas o luna não lê
+mais esse lugar. Quem quiser apagar, apaga à mão:
+
+```bash
+rm -rf ~/.luna/brain
+```
+
+### Como reverter (se ele mudar de ideia)
+
+O cérebro saiu inteiro, então a volta é restaurar o módulo da
+1.8.1: `src/brain.cpp` + `include/luna/brain.h`, os comandos
+`brain`/`sessions` e os comandos de chat, `attach_brain()` e os
+campos em `ChatState`, a injeção `build_recall_block()` com os
+campos de recall, as rotas e a página do servidor, e os testes
+`teste_brain()` e do cérebro semântico. Tudo está no GitHub no
+commit da 1.8.1 (branch `main`, antes desta versão). Os dados em
+`~/.luna/brain/` continuam válidos se não forem apagados — o
+formato não mudou.
+
+### Testes
+
+- `teste_brain()` saiu inteiro (BM25, `brain_fold`, sessões,
+  `session_sanitize`, persistência em disco) — o módulo não
+  existe mais.
+- O bloco "Cérebro semântico" dentro de `teste_embed` saiu
+  (persistência de `{emb_id:...}` no `memories.jsonl` e busca
+  híbrida no cérebro). O resto de `teste_embed` ficou: round-trip
+  `embed_tokens`/`.emb` e o teste com modelo real.
+- Em `teste_httpserver`: a chamada a `run_http_server()` usa a
+  nova assinatura; as checagens de `/api/brain` e `/api/session`
+  viraram checagens de **404** (as rotas não existem mais).
+
+### Verificação
+
+- Rebuild do zero: 0 erros, 0 warnings; `--version` = `luna-lite 1.8.2`.
+- `./build/luna_testes`: **761 checks, 0 falhas** (antes: 792 na
+  1.8.1 — 31 a menos: 9 de `teste_brain()`, 19 do bloco "Cérebro
+  semântico" em `teste_embed`, 3 líquidos em `teste_httpserver`
+  — 5 checagens de `/api/brain` e `/api/session` saíram, 2
+  checagens de 404 entraram).
+- `run` e `chat` com Qwen2.5-0.5B e mini-gpt-teste: nenhuma linha
+  `[cerebro]`, nenhuma menção a sessão persistida.
+- `validate` OK nos dois modelos; `scan` acha os modelos; `serve`
+  sobe, a página carrega e uma conversa funciona (só em memória).
+- `grep -i brain|cerbero|memories.jsonl|attach_brain|--brain` em
+  `src/` e `include/`: zero ocorrências (dois comentários em
+  backends que dizem "nesta sessão" falam da sessão de inferência
+  do KV cache, não do recurso removido — ficaram).

@@ -94,13 +94,7 @@ std::string identity_report(const ChatState& S) {
     if (d.ctx_train > 0) ctx += "; treinado p/ " + std::to_string(d.ctx_train);
     line("contexto", ctx);
     line("vocabulario", std::to_string(d.vocab) + " tokens");
-    if (S.brain) {
-        std::snprintf(buf, sizeof(buf), "%zu lembrancas, %.1f KB em %s",
-                      S.brain->size(), S.brain->file_bytes() / 1024.0, S.brain->dir().c_str());
-        line("cerebro", buf);
-    } else line("cerebro", "desligado");
-    if (!S.session.empty())
-        line("sessao", S.session + " (" + std::to_string(S.history.size()) + " turnos)");
+    line("conversa", std::to_string(S.history.size()) + " turnos (só em memória)");
     return o;
 }
 
@@ -243,8 +237,7 @@ static std::string sys_text(const ChatState& S) {
         if (std::strcmp(custom, "full") == 0) {
             body = "Voce e " + d.name + ", modelo " + d.arch + " (~" + params_str(d.params) +
                    " parametros, " + d.quant + ") rodando localmente neste aparelho via luna-lite. "
-                   "Responda em portugues, de forma breve. Lembrancas de conversas passadas aparecem em "
-                   "[Lembrancas relevantes]; use-as e nao invente outras.";
+                   "Responda em portugues, de forma breve.";
         } else {
             body = custom;
         }
@@ -252,8 +245,7 @@ static std::string sys_text(const ChatState& S) {
         const std::string sz = d.size_label.empty() ? "~" + params_str(d.params) : d.size_label;
         body = "Voce e " + d.name + ", modelo " + d.arch + " (" + sz + " parametros, " + d.quant +
                ") rodando localmente neste aparelho via luna-lite. "
-               "Responda em portugues, de forma breve. "
-               "Lembrancas passadas vem em [Lembrancas relevantes]; use-as e nao invente outras.";
+               "Responda em portugues, de forma breve.";
     }
     // GPT-2 (ex: MiniGPT) não tem tokens <|im_start|>/<|im_end|>: eles
     // virariam pedaços de BPE / seriam descartados e comeriam o contexto
@@ -290,7 +282,7 @@ static std::string turn_text(const ChatState& S, const Turn& t) {
     return user_chunk_for(S, t.user) + t.assistant + "<|im_end|>\n";
 }
 
-// Tira o raciocínio (<think>...</think>) do que vai pro histórico e pro cérebro.
+// Tira o raciocínio (<think>...</think>) do que vai pro histórico.
 static std::string strip_think(const std::string& s) {
     std::string o = s;
     for (;;) {
@@ -350,46 +342,6 @@ static std::string utf8_cut(const std::string& s, size_t max_bytes) {
     return s.substr(0, n);
 }
 
-static std::string episode_text(const Turn& t) {
-    return "Usuario: " + utf8_cut(t.user, 500) + "\nAssistente: " + utf8_cut(t.assistant, 500);
-}
-
-// Frases que viram "fato" explícito no cérebro.
-static bool extract_user_fact(const std::string& msg, std::string& fact, float& imp) {
-    std::string f = brain_fold(msg);
-    struct Lead { const char* phrase; int words; };
-    static const Lead leads[] = {
-        {"lembre que", 2}, {"lembra que", 2}, {"lembre se que", 3}, {"anote que", 2},
-        {"guarde que", 2}, {"memorize que", 2}, {"nao esqueca que", 3},
-    };
-    for (auto& l : leads) {
-        if (f.rfind(l.phrase, 0) == 0) {
-            size_t p = 0;
-            for (int i = 0; i < l.words && p != std::string::npos; ++i) {
-                p = msg.find(' ', p);
-                if (p != std::string::npos) ++p;
-            }
-            if (p == std::string::npos || p >= msg.size()) return false;
-            fact = msg.substr(p);
-            imp = 2.0f;
-            return true;
-        }
-    }
-    static const char* self[] = {"meu nome e", "me chamo", "eu me chamo", "eu moro", "eu trabalho",
-                                 "eu gosto", "eu odeio", "eu tenho", "meu aniversario", "minha idade"};
-    if (msg.size() < 300 && msg.find('?') == std::string::npos) {
-        for (auto s : self) {
-            if (f.rfind(s, 0) == 0) { fact = msg; imp = 1.5f; return true; }
-        }
-    }
-    return false;
-}
-
-uint64_t remember(ChatState& S, const std::string& text, float importance) {
-    if (!S.brain) return 0;
-    return S.brain->add("fato", text, importance);
-}
-
 // ===========================================================================
 // Janela de contexto
 // ===========================================================================
@@ -402,8 +354,8 @@ static int reserve_for(const ChatState& S, int budget) {
 
 // Reconstrói a janela: system + turnos recentes que cabem (no máximo 40%
 // do espaço livre, pra não recompor a cada mensagem), deixando `incoming`
-// tokens de folga pra mensagem que vai entrar. O resto continua na sessão e
-// no cérebro — sai da janela, não da memória.
+// tokens de folga pra mensagem que vai entrar. O resto sai da janela e é
+// esquecido (não há mais memória de longo prazo).
 static void rebuild_context(ChatState& S, int incoming, bool verbose) {
     const Tokenizer& tok = S.backend->tokenizer();
     int budget = context_budget(S);
@@ -437,7 +389,7 @@ static void rebuild_context(ChatState& S, int incoming, bool verbose) {
     for (auto& k : kept) S.tokens_seen.insert(S.tokens_seen.end(), k.begin(), k.end());
 
     if (verbose && !S.history.empty())
-        std::fprintf(stderr, "[ctx] recompondo janela: %zu tokens a reprocessar (%zu turnos recentes; %zu antigos ficam so no cerebro/sessao) -- pode demorar\n",
+        std::fprintf(stderr, "[ctx] recompondo janela: %zu tokens a reprocessar (%zu turnos recentes; %zu antigos saem da janela) -- pode demorar\n",
                      S.tokens_seen.size(), S.history.size() - from, from);
 
     const bool slow = S.tokens_seen.size() > 48;
@@ -462,54 +414,15 @@ void chat_init(ChatState& S, bool verbose) {
 void reset_conversation(ChatState& S) {
     S.history.clear();
     S.active_from = 0;
-    if (!S.session.empty()) session_clear(S.brain_dir, S.session);
     S.tokens_seen.clear();
     S.cached_pos = 0;
     S.initialized = false;
     if (S.backend) S.backend->reset();
 }
 
-void set_session(ChatState& S, const std::string& name) {
-    S.session = session_sanitize(name);
-    S.history = session_load(S.brain_dir, S.session);
-    S.active_from = 0;
-    S.tokens_seen.clear();
-    S.cached_pos = 0;
-    S.initialized = false;
-}
-
 // ===========================================================================
 // Geração
 // ===========================================================================
-static std::string build_recall_block(ChatState& S, const std::string& user_msg) {
-    // LUNA_RECALL=N limita quantas lembrancas entram na mensagem (0 = nenhuma).
-    // Cada uma custa ~80-90 tokens de prefill (varios segundos num celular) e
-    // fica na janela de contexto; num modelo pequeno lembranca fora de hora
-    // tambem pode atrapalhar a resposta.
-    int k = S.recall_k;
-    if (const char* e = std::getenv("LUNA_RECALL")) k = std::atoi(e);
-    if (!S.brain || k <= 0) return "";
-    auto hits = S.brain->search(user_msg, k + 4, S.recall_min_score);
-    if (hits.empty()) return "";
-
-    // Não repete o que já está dentro da janela (turnos ativos recentes).
-    std::vector<std::string> in_window;
-    for (size_t i = S.active_from; i < S.history.size(); ++i) in_window.push_back(episode_text(S.history[i]));
-
-    std::string block;
-    int n = 0;
-    for (auto& h : hits) {
-        if (n >= k) break;
-        if (std::find(in_window.begin(), in_window.end(), h.text) != in_window.end()) continue;
-        std::string t = h.text;
-        for (auto& c : t) if (c == '\n') c = '|';
-        block += "- " + utf8_cut(t, 280) + "\n";
-        ++n;
-    }
-    if (block.empty()) return "";
-    return "[Lembrancas relevantes]\n" + block + "[Fim das lembrancas]\n";
-}
-
 std::string chat_reply(ChatState& S, const std::string& user_msg_in,
                         bool stream_stdout, bool live_stats,
                         const TokenCallback& on_token) {
@@ -519,28 +432,25 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
     const int reserve = reserve_for(S, budget);
     const int max_in = std::max(16, budget - S.sys_tokens - reserve);
 
-    // 1) lembranças -> mensagem aumentada
+    // 1) só a pergunta do usuário (sem injeção de lembranças: o recall
+    // automático foi removido na 1.8.2 junto com o cérebro inteiro —
+    // a resposta usa só a pergunta e o histórico em memória).
     std::string user_msg = user_msg_in;
-    std::string recall = build_recall_block(S, user_msg);
-    if (live_stats && !recall.empty()) {
-        int n = 0; for (char c : recall) if (c == '\n') ++n;
-        std::fprintf(stderr, "[cerebro] %d lembranca(s) relevante(s) injetada(s)\n", std::max(0, n - 2));
-    }
-    auto encode_user = [&](const std::string& rec, const std::string& msg) {
-        return tok.encode(user_chunk_for(S, rec + msg));
+    auto encode_user = [&](const std::string& msg) {
+        return tok.encode(user_chunk_for(S, msg));
     };
-    auto user_ids = encode_user(recall, user_msg);
+    auto user_ids = encode_user(user_msg);
 
-    // 2) mensagem grande demais pra janela: tira lembranças, depois encurta
+    // 2) mensagem grande demais pra janela: encurta
     const int cap = max_in;
-    if ((int)user_ids.size() > cap && !recall.empty()) { recall.clear(); user_ids = encode_user(recall, user_msg); }
     while ((int)user_ids.size() > cap && user_msg.size() > 32) {
         user_msg = utf8_cut(user_msg, user_msg.size() * 8 / 10) + " [...]";
-        user_ids = encode_user(recall, user_msg);
+        user_ids = encode_user(user_msg);
         if (live_stats) std::fprintf(stderr, "[ctx] mensagem maior que a janela -- encurtada pra caber\n");
     }
 
-    // 3) janela cheia: compacta (turnos antigos saem da janela, ficam no cérebro)
+    // 3) janela cheia: compacta (turnos antigos saem da janela, ficam
+    // só no histórico em memória)
     if ((int)S.tokens_seen.size() + (int)user_ids.size() + reserve > budget)
         rebuild_context(S, (int)user_ids.size(), live_stats);
 
@@ -640,19 +550,10 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
     }
     if (S.think) out = strip_think(out);
 
-    // 4) memória: sessão + cérebro
+    // 4) guarda o turno no histórico (só em memória).
     if (!out.empty()) {
         Turn turn{user_msg_in, out};
         S.history.push_back(turn);
-        if (!S.session.empty()) session_append(S.brain_dir, S.session, turn);
-        if (S.brain) {
-            S.brain->add("episodio", episode_text(turn), 0.8f);
-            std::string fact; float imp = 1.f;
-            if (extract_user_fact(user_msg_in, fact, imp)) {
-                if (S.brain->add("fato", fact, imp) && live_stats)
-                    std::fprintf(stderr, "[cerebro] fato guardado: %s\n", utf8_cut(fact, 80).c_str());
-            }
-        }
     }
     return out;
 }

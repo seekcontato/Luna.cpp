@@ -1,7 +1,6 @@
 #include "luna/httpserver.h"
 #include "luna/engine.h"
 #include "luna/models.h"
-#include "luna/brain.h"
 #include "luna/jsonlite.h"
 #include "luna/quant.h"
 #include <cstdio>
@@ -84,11 +83,11 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
   button.ghost { background: transparent; color: var(--muted); border: 1px solid var(--border); font-weight: 500; padding: 0 10px; min-height: 32px; font-size: 13px; }
   button.danger { background: var(--danger); }
   button.iconbtn { background: transparent; color: var(--text); border: 1px solid var(--border); min-width: 38px; padding: 0 8px; font-size: 16px; }
-  #controls, #sessionbar {
+  #controls {
     display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
     padding: 8px 12px 0; font-size: 13px; color: var(--muted);
   }
-  #controls label, #sessionbar label { display: flex; align-items: center; gap: 6px; }
+  #controls label { display: flex; align-items: center; gap: 6px; }
   select, input[type="number"], input[type="text"] {
     background: var(--input); color: var(--text); border: 1px solid var(--border);
     border-radius: 8px; padding: 6px 8px; font-size: 13.5px; font-family: inherit;
@@ -142,14 +141,8 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
   </label>
   <label>Temperatura <input id="tempInput" type="number" min="0" max="2" step="0.1" value="0.7"></label>
   <label>M&aacute;x. tokens <input id="maxInput" type="number" min="1" max="4096" step="1" value="200"></label>
-</div>
-<div id="sessionbar">
-  <label>Sess&atilde;o <input id="sessionInput" type="text" value="web" spellcheck="false"></label>
-  <button class="ghost" onclick="switchSession()">trocar sess&atilde;o</button>
   <button class="ghost" onclick="clearChat()">nova conversa</button>
   <button class="ghost" onclick="regenerate()">regenerar &uacute;ltima</button>
-  <button class="ghost" onclick="remember()">lembrar...</button>
-  <button class="ghost" onclick="searchBrain()">mem&oacute;rias</button>
   <button class="ghost" onclick="saveLast()">salvar &uacute;ltima</button>
 </div>
 <div id="status" class="hidden"></div>
@@ -282,10 +275,7 @@ function refreshIdentity() {
     const el = document.getElementById('modelName');
     if (!d.loaded) { el.textContent = '(nenhum modelo)'; return; }
     el.textContent = d.name + ' | ' + d.arch + ' ~' + fmtParams(d.params) + ' ' + d.quant +
-      ' | janela ' + d.ctx_active + ' | ' + (d.brain === null ? 'sem cérebro' : d.brain + ' lembranças') +
-      ' | sessão ' + d.session;
-    const sess = document.getElementById('sessionInput');
-    if (sess && d.session) sess.value = d.session;
+      ' | janela ' + d.ctx_active + ' | ' + d.turns + ' turnos (só em memória)';
   }).catch(() => {});
 }
 
@@ -343,20 +333,6 @@ function clearChat() {
   }).catch(() => showStatus('erro de rede ao limpar', true));
 }
 
-function switchSession() {
-  if (generating) return;
-  const name = document.getElementById('sessionInput').value.trim();
-  if (!name) { showStatus('digite um nome de sessão', true); return; }
-  fetch('/api/session', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({name})}).then(r => r.json()).then(d => {
-    if (d.ok) {
-      document.getElementById('log').innerHTML = ''; lastReply = ''; lastUserPrompt = '';
-      loadHistory(); refreshIdentity();
-      showStatus('sessão "' + d.session + '" (' + d.turns + ' turnos)');
-    } else showStatus(d.error || 'não consegui trocar de sessão', true);
-  }).catch(() => showStatus('erro de rede ao trocar de sessão', true));
-}
-
 async function switchModel() {
   if (generating) return;
   const sel = document.getElementById('modelSelect');
@@ -378,25 +354,6 @@ async function switchModel() {
     }
   } catch (e) { showStatus('erro de rede ao trocar de modelo', true); }
   sel.disabled = false;
-}
-
-async function remember() {
-  const t = prompt('o que o modelo deve lembrar?');
-  if (!t) return;
-  const r = await fetch('/api/brain', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({text: t})});
-  const d = await r.json();
-  showStatus(d.ok ? 'lembrado (id ' + d.id + ')' : (d.error || 'erro'), !d.ok);
-  refreshIdentity();
-}
-
-async function searchBrain() {
-  const q = prompt('buscar nas memórias (vazio = mais recentes):', '');
-  if (q === null) return;
-  const r = await fetch('/api/brain?q=' + encodeURIComponent(q));
-  const d = await r.json();
-  if (!d.enabled) { showStatus('cérebro desligado', true); return; }
-  showStatus(d.count + ' lembranças no total — ' + (d.results.map(x => '[' + x.id + '] ' + x.text.replace(/\n/g, ' | ').slice(0, 140)).join(' | ') || '(nada)'));
 }
 
 async function saveLast() {
@@ -747,7 +704,6 @@ static void send_chunked_end(sock_t fd) {
 static ChatState   g_state;
 static std::mutex  g_mutex;
 static std::string g_models_dir;
-static Brain       g_brain;
 
 // Resposta é um stream de linhas JSON (newline-delimited JSON, "ndjson"):
 // uma linha por token assim que ele é gerado — {"type":"token",...} — e
@@ -779,7 +735,7 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
         send_response(fd, 503, "Service Unavailable", "application/json", "{\"error\":\"nenhum modelo carregado\"}");
         return;
     }
-    if (reset) reset_conversation(g_state);   // apaga a conversa; o cerebro fica
+    if (reset) reset_conversation(g_state);   // apaga a conversa em memória
     g_state.sampling.temperature = (float)temp;
     g_state.sampling.repeat_penalty = 1.25f;
     g_state.max_tokens = (int)max_tokens;
@@ -918,25 +874,11 @@ static void handle_model(const HttpRequest& req, sock_t fd) {
     send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
 }
 
-// POST /api/reset — limpa a conversa atual (janela + sessão). O cérebro fica.
+// POST /api/reset — limpa a conversa atual (janela + histórico em memória).
 static void handle_reset(sock_t fd) {
     std::lock_guard<std::mutex> lock(g_mutex);
     reset_conversation(g_state);
     send_response(fd, 200, "OK", "application/json", "{\"ok\":true}");
-}
-
-// POST /api/session {"name": "<nome>"} — troca a sessão e carrega o
-// histórico salvo dela (o conceito já existe no CLI: `luna sessions`).
-static void handle_session(const HttpRequest& req, sock_t fd) {
-    std::string name;
-    if (!json::get_string(req.body, "name", name) || name.empty()) {
-        send_response(fd, 400, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"campo 'name' obrigatorio\"}");
-        return;
-    }
-    std::lock_guard<std::mutex> lock(g_mutex);
-    set_session(g_state, name);
-    std::string body = "{\"ok\":true,\"session\":\"" + json_escape(g_state.session) + "\",\"turns\":" + std::to_string(g_state.history.size()) + "}";
-    send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
 }
 
 static void handle_save(const HttpRequest& req, sock_t fd) {
@@ -954,34 +896,6 @@ static void handle_save(const HttpRequest& req, sock_t fd) {
     send_response(fd, ok ? 200 : 500, ok ? "OK" : "Internal Server Error", "application/json; charset=utf-8", body);
 }
 
-static std::string url_decode(const std::string& s) {
-    std::string o;
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '%' && i + 2 < s.size()) { o += (char)std::strtol(s.substr(i + 1, 2).c_str(), nullptr, 16); i += 2; }
-        else if (s[i] == '+') o += ' ';
-        else o += s[i];
-    }
-    return o;
-}
-
-static std::string query_param(const std::string& query, const std::string& key) {
-    size_t p = 0;
-    while (p < query.size()) {
-        size_t e = query.find('&', p);
-        if (e == std::string::npos) e = query.size();
-        std::string kv = query.substr(p, e - p);
-        size_t eq = kv.find('=');
-        if (eq != std::string::npos && kv.substr(0, eq) == key) return url_decode(kv.substr(eq + 1));
-        p = e + 1;
-    }
-    return "";
-}
-
-static std::string recall_json(const Recall& r) {
-    return "{\"id\":" + std::to_string((unsigned long long)r.id) + ",\"kind\":\"" + json_escape(r.kind) +
-           "\",\"score\":" + std::to_string(r.score) + ",\"text\":\"" + json_escape(r.text) + "\"}";
-}
-
 static void handle_identity(sock_t fd) {
     std::lock_guard<std::mutex> lock(g_mutex);
     const ModelIdentity& d = g_state.identity;
@@ -990,8 +904,7 @@ static void handle_identity(sock_t fd) {
         "\",\"quant\":\"" + json_escape(d.quant) + "\",\"params\":" + std::to_string(d.params) +
         ",\"ctx_train\":" + std::to_string(d.ctx_train) + ",\"ctx_max\":" + std::to_string(d.ctx_max) +
         ",\"ctx_active\":" + std::to_string(g_state.backend ? context_budget(g_state) : 0) +
-        ",\"session\":\"" + json_escape(g_state.session) + "\",\"turns\":" + std::to_string(g_state.history.size()) +
-        ",\"brain\":" + (g_state.brain ? std::to_string(g_state.brain->size()) : std::string("null")) + "}";
+        ",\"turns\":" + std::to_string(g_state.history.size()) + "}";
     send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
 }
 
@@ -1007,47 +920,12 @@ static void handle_history(sock_t fd) {
     send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
 }
 
-static void handle_brain_get(const std::string& query, sock_t fd) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_state.brain) { send_response(fd, 200, "OK", "application/json", "{\"enabled\":false,\"count\":0,\"results\":[]}"); return; }
-    std::string q = query_param(query, "q");
-    auto rs = q.empty() ? g_state.brain->recent(20) : g_state.brain->search(q, 20, 0.f);
-    std::string body = "{\"enabled\":true,\"count\":" + std::to_string(g_state.brain->size()) + ",\"results\":[";
-    for (size_t i = 0; i < rs.size(); ++i) { if (i) body += ","; body += recall_json(rs[i]); }
-    body += "]}";
-    send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
-}
-
-static void handle_brain_add(const HttpRequest& req, sock_t fd) {
-    std::string text;
-    double imp = 2.0;
-    json::get_number(req.body, "importance", imp);
-    if (!json::get_string(req.body, "text", text) || text.empty()) {
-        send_response(fd, 400, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"campo 'text' obrigatorio\"}");
-        return;
-    }
-    std::lock_guard<std::mutex> lock(g_mutex);
-    uint64_t id = g_state.brain ? remember(g_state, text, (float)imp) : 0;
-    std::string body = id ? "{\"ok\":true,\"id\":" + std::to_string((unsigned long long)id) + "}"
-                          : "{\"ok\":false,\"error\":\"nada gravado (cerebro desligado, vazio ou ja existe)\"}";
-    send_response(fd, id ? 200 : 409, id ? "OK" : "Conflict", "application/json; charset=utf-8", body);
-}
-
-static void handle_brain_forget(const HttpRequest& req, sock_t fd) {
-    double id = 0;
-    json::get_number(req.body, "id", id);
-    std::lock_guard<std::mutex> lock(g_mutex);
-    bool ok = g_state.brain && id > 0 && g_state.brain->forget((uint64_t)id);
-    send_response(fd, ok ? 200 : 404, ok ? "OK" : "Not Found", "application/json",
-                  ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"id nao encontrado\"}");
-}
-
 static void handle_connection(sock_t fd) {
     HttpRequest req;
     if (read_request(fd, req)) {
-        std::string path = req.path, query;
+        std::string path = req.path;
         size_t qm = path.find('?');
-        if (qm != std::string::npos) { query = path.substr(qm + 1); path = path.substr(0, qm); }
+        if (qm != std::string::npos) path = path.substr(0, qm);
 
         if (req.method == "GET" && path == "/") {
             send_response(fd, 200, "OK", "text/html; charset=utf-8", HTML_PAGE);
@@ -1057,20 +935,12 @@ static void handle_connection(sock_t fd) {
             handle_identity(fd);
         } else if (req.method == "GET" && path == "/api/history") {
             handle_history(fd);
-        } else if (req.method == "GET" && path == "/api/brain") {
-            handle_brain_get(query, fd);
-        } else if (req.method == "POST" && path == "/api/brain") {
-            handle_brain_add(req, fd);
-        } else if (req.method == "POST" && path == "/api/brain/forget") {
-            handle_brain_forget(req, fd);
         } else if (req.method == "POST" && path == "/api/generate") {
             handle_generate(req, fd);
         } else if (req.method == "POST" && path == "/api/model") {
             handle_model(req, fd);
         } else if (req.method == "POST" && path == "/api/reset") {
             handle_reset(fd);
-        } else if (req.method == "POST" && path == "/api/session") {
-            handle_session(req, fd);
         } else if (req.method == "POST" && path == "/api/save") {
             handle_save(req, fd);
         } else if (req.method == "OPTIONS") {
@@ -1083,15 +953,9 @@ static void handle_connection(sock_t fd) {
 }
 
 int run_http_server(int port, const std::string& initial_model, const std::string& models_dir,
-                     const std::string& brain_dir, const std::string& session,
-                     int ctx, bool use_brain) {
+                     int ctx) {
     g_models_dir = models_dir;
-    g_state.brain_dir = brain_dir;
     g_state.ctx_budget = ctx;
-    if (use_brain) {
-        if (g_brain.open(brain_dir)) g_state.brain = &g_brain;
-        else std::fprintf(stderr, "[cerebro] nao consegui abrir '%s' -- seguindo sem memoria\n", brain_dir.c_str());
-    }
 
 #if defined(_WIN32)
     WSADATA wsa;
@@ -1103,9 +967,7 @@ int run_http_server(int port, const std::string& initial_model, const std::strin
 
     if (!initial_model.empty()) {
         if (load_model_smart(g_state, initial_model, true)) {
-            set_session(g_state, session);
-            std::fprintf(stderr, "[sessao] '%s': %zu turnos | cerebro: %s\n", g_state.session.c_str(), g_state.history.size(),
-                         g_state.brain ? (std::to_string(g_state.brain->size()) + " lembrancas").c_str() : "desligado");
+            std::fprintf(stderr, "[serve] modelo carregado; a conversa vive so em memoria (nada persiste entre reinicios)\n");
         } else {
             std::fprintf(stderr, "nao foi possivel carregar o modelo inicial — servidor sobe sem modelo, use /api/models pra ver as opcoes\n");
         }
