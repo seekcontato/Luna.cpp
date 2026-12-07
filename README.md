@@ -1,11 +1,17 @@
 # luna-lite
 
-> Versão 1.8.2 — o cérebro foi removido do projeto: não há mais
-> memória de longo prazo, sessões salvas nem recall automático — o
-> modelo responde só com a pergunta e a conversa atual, que vive só
-> em memória enquanto o programa roda (ver [MELHORIAS.md](MELHORIAS.md)
-> §23). Os dados antigos em `~/.luna/brain/` não são apagados pelo
-> código: quem quiser, apaga à mão. Nenhuma outra funcionalidade muda.
+> Versão 1.8.4 — ramificações: quando a conversa enche a janela de
+> contexto, o luna abre sozinho uma nova ramificação que herda um resumo
+> de tudo o que veio antes + os últimos turnos inteiros, em vez de
+> descartar o começo da conversa (ver [MELHORIAS.md](MELHORIAS.md) §25).
+> Tudo só em memória, como desde a 1.8.2. A 1.8.3 continua documentada
+> lá (§24): o `<|im_end|>` no meio do pensamento do Qwen3 não corta
+> mais a resposta. A 1.8.2 continua documentada lá (§23): o cérebro
+> foi removido do projeto — não há mais memória de longo prazo, sessões
+> salvas nem recall automático — o modelo responde só com a pergunta e
+> a conversa atual, que vive só em memória enquanto o programa roda. Os
+> dados antigos em `~/.luna/brain/` não são apagados pelo código: quem
+> quiser, apaga à mão. Nenhuma outra funcionalidade muda.
 > A 1.8.1 continua documentada lá (§22): limpeza de código morto.
 > A 1.8.0 continua documentada lá (§21): chat web novo no servidor.
 > A 1.7.0 continua documentada lá (§20): embeddings e busca
@@ -557,7 +563,9 @@ e deixe o melhor fixo (`export LUNA_THREADS=4` no `~/.bashrc`).
 abre com um bloco `<think>` vazio, como o template oficial faz com
 `enable_thinking=false`) — senão ele gasta centenas de tokens "pensando" em
 inglês antes de responder. `--think` (ou `/think on` no chat) liga; o
-raciocínio é mostrado mas não vai pro histórico.
+raciocínio é mostrado mas não vai pro histórico. Desde a 1.8.3, se o
+modelo soltar um `<|im_end|>` no meio do pensamento, o luna ignora e
+continua gerando até o `</think>` fechar (ver MELHORIAS.md §24).
 
 **Prompt do sistema:** o prompt inicial é reprocessado a cada início de
 conversa, então cada token dele é latência. O padrão agora é curto; as
@@ -651,7 +659,23 @@ O KV cache cresce com cada token (Qwen2.5-0.5B: ~24 KB por token, ou seja
 ~24 GB para 1 M) e cada token novo custa mais que o anterior. O luna-lite
 não finge uma janela gigante: usa a janela que o modelo e a RAM aguentam
 (`--ctx N`, padrão 2048, limitada pelo KV cache de cada modelo) e, quando
-ela enche, os turnos mais antigos saem da janela.
+ela enche, abre uma nova **ramificação** que herda um resumo de tudo o que
+veio antes + os últimos turnos inteiros — em vez de descartar o começo da
+conversa, como fazia até a 1.8.3.
+
+**Ramificações (1.8.4).** Quando a conversa está prestes a bater no teto
+da janela, o luna resume o que vai ficar para trás com o próprio modelo
+(em pt-BR, só o essencial: fatos, decisões e o fio da conversa) e abre a
+ramificação 2, depois a 3, a 4... Para você é uma conversa só: o terminal
+mostra uma marca discreta na troca (`[ramificação 2 — resumo + últimos
+turnos herdados]`) e o chat web mostra a mesma marca entre as mensagens.
+`/ramificacoes` lista as ramificações (quantos turnos cada uma tem, se
+herdou resumo) e `/ramificar` força a troca na hora. Os últimos turnos
+herdados são os que cabem em 40% do espaço livre da janela; o resto vive
+no resumo. Tudo só em memória: fechar o programa (ou reiniciar o
+servidor) apaga as ramificações junto com a conversa. Em janela muito
+curta (ex: MiniGPT, 128 tokens) o resumo nem cabe — a ramificação abre
+só com os últimos turnos e avisa. Detalhes em [MELHORIAS.md](MELHORIAS.md) §25.
 
 **O histórico vive só em memória.** Desde a 1.8.2 o projeto não tem mais
 cérebro (memória de longo prazo), sessões salvas nem recall automático:

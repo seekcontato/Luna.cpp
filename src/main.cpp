@@ -599,7 +599,7 @@ static int cmd_auto(int argc, char** argv) {
     if (!load_model_smart(S, path, true)) return 1;
     chat_init(S, true);
     std::printf("\n=== Luna Chat ===\n%s\n", identity_report(S).c_str());
-    std::printf("Comandos: /quem /think on|off /clear /temp F /max N /save arq /exit /help\n\n");
+    std::printf("Comandos: /quem /think on|off /clear /temp F /max N /save arq /ramificacoes /ramificar /exit /help\n\n");
     return chat_loop(S);
 }
 
@@ -618,6 +618,8 @@ static int chat_loop(ChatState& S) {
         if (line == "/help") {
             std::printf("/quem            quem e o modelo carregado\n"
                         "/clear           apaga a conversa atual\n"
+                        "/ramificacoes    lista as ramificacoes da conversa\n"
+                        "/ramificar       força a troca de ramificação agora\n"
                         "/temp F /max N /save arq.txt /exit\n");
             continue;
         }
@@ -633,6 +635,12 @@ static int chat_loop(ChatState& S) {
             continue;
         }
         if (line == "/quem") { std::printf("%s\n", identity_report(S).c_str()); continue; }
+        if (line == "/ramificacoes") { std::printf("%s\n", branches_report(S).c_str()); continue; }
+        if (line == "/ramificar") {
+            if (force_branch(S, true)) std::printf("[%s]\n\n", S.branch_note.c_str());
+            else std::printf("a conversa ainda cabe na janela — nada para ramificar\n\n");
+            continue;
+        }
         if (line == "/clear") {
             reset_conversation(S);
             chat_init(S, true);
@@ -669,6 +677,7 @@ static int chat_loop(ChatState& S) {
         std::printf("\033[32mluna > \033[0m");
         std::fflush(stdout);
         last_reply = chat_reply(S, line, /*stream_stdout=*/true, /*live_stats=*/true);
+        if (!S.branch_note.empty()) std::printf("[%s]\n", S.branch_note.c_str());
         std::printf("\n\n");
     }
 
@@ -695,7 +704,7 @@ static int cmd_chat(int argc, char** argv) {
     chat_init(S, true);
 
     std::printf("\n=== Luna Chat ===\n%s\n", identity_report(S).c_str());
-    std::printf("Comandos: /quem /think on|off /clear /temp F /max N /save arq /exit /help\n\n");
+    std::printf("Comandos: /quem /think on|off /clear /temp F /max N /save arq /ramificacoes /ramificar /exit /help\n\n");
 
     return chat_loop(S);
 }
@@ -1478,7 +1487,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { usage(argv[0]); return 1; }
     std::string cmd = argv[1];
     if (cmd == "--help" || cmd == "-h" || cmd == "help") { usage(argv[0]); return 0; }
-    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.8.2 (C++20, sem dependencias de ML)\n"); return 0; }
+    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.8.4 (C++20, sem dependencias de ML)\n"); return 0; }
     if (cmd == "embed")                 return cmd_embed(argc, argv);
     if (cmd == "similaridade")          return cmd_similaridade(argc, argv);
     if (cmd == "gpu")                   return cmd_gpu(argc, argv);

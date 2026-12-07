@@ -1968,6 +1968,219 @@ static void teste_embed() {
     }
 }
 
+// ---- Pensamento do Qwen3 (1.8.3) ----
+// Backend roteirizado: a cada forward() de geração ele devolve, via
+// logits(), o próximo token de um roteiro fixo. Serve para testar o
+// laço de geração (ex: <|im_end|> no meio do <think>) sem depender
+// de um modelo real — nenhum .gguf reproduz o defeito sob demanda.
+// O prefill (forward_batch) NÃO consome o roteiro: só o forward()
+// de geração avança, e só depois de logits() ter sido chamado (se
+// o prefill rodar token a token, ele não come o roteiro).
+class BackendRoteiro : public IArchBackend {
+public:
+    BackendRoteiro(Tokenizer tok, std::vector<int32_t> roteiro)
+        : tok_(std::move(tok)), roteiro_(std::move(roteiro)),
+          logits_((size_t)tok_.vocab_size(), 0.f) {}
+    bool load(GgufFile&) override { return true; }
+    void forward(int32_t, int) override {
+        if (pronto_ && idx_ < roteiro_.size()) ++idx_;
+        pronto_ = false;
+    }
+    void forward_batch(const int32_t*, int, int) override {}  // prefill não consome o roteiro
+    void reset() override { idx_ = 0; pronto_ = false; }
+    const float* logits() const override {
+        for (auto& x : logits_) x = 0.f;
+        if (idx_ < roteiro_.size()) logits_[roteiro_[idx_]] = 1.f;
+        pronto_ = true;
+        return logits_.data();
+    }
+    int vocab_size() const override { return tok_.vocab_size(); }
+    int max_seq_len() const override { return 512; }
+    const Tokenizer& tokenizer() const override { return tok_; }
+    std::string chat_template() const override { return ""; }
+    std::string model_name() const override { return "roteiro-qwen3"; }
+    bool supports_thinking() const override { return true; }
+    int32_t think_open_id() const override { return tok_.id_of("<think>"); }
+    int32_t think_close_id() const override { return tok_.id_of("</think>"); }
+private:
+    Tokenizer tok_;
+    std::vector<int32_t> roteiro_;
+    size_t idx_ = 0;
+    mutable bool pronto_ = false;
+    mutable std::vector<float> logits_;
+};
+
+// Tokenizer mínimo para o teste do pensamento: ASCII imprimível +
+// os especiais do Qwen3. O merge "z z" existe só para não cair no
+// modo por caractere (que não tem token único para <|im_end|>);
+// "zz" está no vocab, então nenhum merge produz token fora do vocab.
+static Tokenizer tokenizer_roteiro() {
+    std::vector<std::string> tokens;
+    for (int c = 33; c <= 126; ++c) tokens.push_back(std::string(1, (char)c));
+    // Espaço no BPE byte-level: o byte 32 vira U+0120 ("Ġ") na
+    // codificação, então o vocab precisa do "Ġ" — o " " cru nunca
+    // seria emitido pelo bpe() e o espaço sumiria do texto.
+    tokens.push_back("\xC4\xA0");  // U+0120
+    tokens.push_back("zz");
+    tokens.push_back("<think>");
+    tokens.push_back("</think>");
+    tokens.push_back("<|im_start|>");
+    tokens.push_back("<|im_end|>");
+    tokens.push_back("<|endoftext|>");
+    Tokenizer tok;
+    int32_t eos = (int32_t)tokens.size() - 1;  // <|endoftext|>
+    CHECA(tok.load(tokens, {"z z"}, -1, eos));
+    return tok;
+}
+
+static void teste_think_im_end() {
+    Tokenizer tok = tokenizer_roteiro();
+    const int32_t fim = tok.id_of("<|im_end|>");
+    auto junta = [](std::vector<std::vector<int32_t>> partes) {
+        std::vector<int32_t> o;
+        for (auto& p : partes) o.insert(o.end(), p.begin(), p.end());
+        return o;
+    };
+    auto estado = [&](std::vector<int32_t> roteiro, bool think, int max_tokens) {
+        ChatState S;
+        S.backend = std::make_unique<BackendRoteiro>(tok, std::move(roteiro));
+        S.identity = ModelIdentity{"roteiro-qwen3", "roteiro.gguf", "qwen3", "Q4_K", "0.6B", 0, 0, 512, 0};
+        S.think = think;
+        S.max_tokens = max_tokens;
+        S.sampling.temperature = 0.f;  // guloso: o roteiro é determinístico
+        return S;
+    };
+
+    // 1) think ligado: <|im_end|> no meio do <think> NÃO para a
+    // geração — o pensamento fecha e a resposta vem depois.
+    {
+        auto roteiro = junta({tok.encode("<think>"), tok.encode("pensando..."), {fim},
+                              tok.encode(" mais"), tok.encode("</think>"),
+                              tok.encode("resposta final"), {fim}});
+        ChatState S = estado(std::move(roteiro), true, 40);
+        std::string r = chat_reply(S, "oi", false, false);
+        CHECA(r == "resposta final");
+        CHECA(S.history.size() == 1 && S.history[0].assistant == "resposta final");
+    }
+    // 2) think desligado: o mesmo <|im_end|> PARA a geração (nada muda).
+    {
+        auto roteiro = junta({tok.encode("<think>"), tok.encode("pensando..."), {fim},
+                              tok.encode(" mais"), tok.encode("</think>"),
+                              tok.encode("resposta final"), {fim}});
+        ChatState S = estado(std::move(roteiro), false, 40);
+        CHECA(chat_reply(S, "oi", false, false) == "<think>pensando...");
+    }
+    // 3) think ligado, sem bloco <think>: parada normal no fim.
+    {
+        auto roteiro = junta({tok.encode("tudo bem"), {fim}});
+        ChatState S = estado(std::move(roteiro), true, 40);
+        std::string r3 = chat_reply(S, "oi", false, false);
+        CHECA(r3 == "tudo bem");
+    }
+    // 4) think ligado e </think> nunca fecha: max_tokens limita —
+    // a geração termina (não trava) e o pensamento cortado some.
+    {
+        auto roteiro = junta({tok.encode("<think>"), tok.encode("aaaaaaaaaa")});
+        ChatState S = estado(std::move(roteiro), true, 5);
+        CHECA(chat_reply(S, "oi", false, false).empty());
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Ramificações (1.8.4): quando a janela enche, o luna abre uma nova
+// ramificação que herda um resumo + os últimos turnos, em vez de descartar
+// os turnos antigos. Usa o mesmo BackendRoteiro do teste do pensamento:
+// cada geração devolve "resposta" e para no fim de turno. O roteiro é
+// repetido 12 vezes porque as gerações entre dois reset() consomem o
+// roteiro em sequência (só o reset volta ao começo).
+// -----------------------------------------------------------------------------
+static void teste_ramificacoes() {
+    Tokenizer tok = tokenizer_roteiro();
+    auto roteiro_resposta = [&]() {
+        std::vector<int32_t> r;
+        for (int k = 0; k < 12; ++k) {
+            auto p = tok.encode("resposta");
+            r.insert(r.end(), p.begin(), p.end());
+            r.push_back(tok.eos_id());
+        }
+        return r;
+    };
+    auto estado = [&](int ctx_budget) {
+        ChatState S;
+        S.backend = std::make_unique<BackendRoteiro>(tok, roteiro_resposta());
+        S.identity = ModelIdentity{"roteiro-qwen3", "roteiro.gguf", "qwen3", "Q4_K", "0.6B", 0, 0, 512, 0};
+        S.ctx_budget = ctx_budget;
+        S.max_tokens = 20;
+        S.sampling.temperature = 0.f;  // guloso: o roteiro é determinístico
+        return S;
+    };
+
+    // 1) Janela 512: depois de 10 turnos a janela enche e abre a
+    // ramificação 2, com resumo gerado ("resposta", roteirizado) e os
+    // últimos turnos herdados. O histórico continua inteiro: uma conversa só.
+    {
+        ChatState S = estado(512);
+        CHECA(S.branch == 1);
+        for (int i = 0; i < 10; ++i) {
+            std::string r = chat_reply(S, "pergunta " + std::to_string(i), false, false);
+            CHECA(r == "resposta");
+        }
+        CHECA(S.branch == 2);
+        CHECA(S.branch_summary == "resposta");
+        CHECA(S.branch_from == 6);
+        CHECA(S.history.size() == 10);
+        CHECA(S.branch_note.find("ramificação 2") != std::string::npos);
+        CHECA(S.branch_note.find("resumo") != std::string::npos);
+        std::string rep = branches_report(S);
+        CHECA(rep.find("ramificação 1") != std::string::npos);
+        CHECA(rep.find("ramificação 2") != std::string::npos);
+        CHECA(rep.find("atual") != std::string::npos);
+        // A ramificação 2 continua respondendo (a janela nova tem o resumo).
+        CHECA(chat_reply(S, "pergunta 10", false, false) == "resposta");
+        CHECA(S.branch == 2);
+        CHECA(S.history.size() == 11);
+    }
+    // 2) Janela 200 (< 512): o resumo nem é tentado — a ramificação abre
+    // com só os últimos turnos herdados, e a marca avisa o motivo.
+    {
+        ChatState S = estado(200);
+        chat_reply(S, "pergunta 0", false, false);
+        chat_reply(S, "pergunta 1", false, false);
+        CHECA(S.branch == 2);
+        CHECA(S.branch_summary.empty());
+        CHECA(S.branch_note.find("janela curta demais") != std::string::npos);
+        CHECA(S.history.size() == 2);
+    }
+    // 3) /ramificar: com 1 turno tudo cabe — não faz nada; com 4 turnos
+    // já há o que resumir (3 turnos cabem no teto de 40% da janela, o
+    // 4º cai fora) — abre a ramificação 2 com resumo.
+    {
+        ChatState S = estado(512);
+        chat_reply(S, "pergunta 0", false, false);
+        CHECA(force_branch(S, false) == false);
+        CHECA(S.branch == 1);
+        chat_reply(S, "pergunta 1", false, false);
+        chat_reply(S, "pergunta 2", false, false);
+        chat_reply(S, "pergunta 3", false, false);
+        CHECA(force_branch(S, false) == true);
+        CHECA(S.branch == 2);
+        CHECA(S.branch_summary == "resposta");
+    }
+    // 4) /clear (reset_conversation) volta tudo para a ramificação 1.
+    {
+        ChatState S = estado(512);
+        for (int i = 0; i < 10; ++i) chat_reply(S, "pergunta " + std::to_string(i), false, false);
+        CHECA(S.branch == 2);
+        reset_conversation(S);
+        CHECA(S.branch == 1);
+        CHECA(S.branch_summary.empty());
+        CHECA(S.branch_from == 0);
+        CHECA(S.branch_note.empty());
+        CHECA(S.history.empty());
+        CHECA(S.branch_starts.size() == 1 && S.branch_summaries.size() == 1);
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Servidor web (1.8.0): sobe o `serve` de verdade com o modelo de teste
 // (mini-gpt-teste, 41 MB) numa thread e fala HTTP com ele por socket cru.
@@ -2126,6 +2339,8 @@ static void teste_httpserver() {
         CHECA(headers.find("Transfer-Encoding: chunked") != std::string::npos);
         CHECA(http_conta_linhas(b, "{\"type\":\"token\"") >= 1);
         CHECA(b.find("\"type\":\"done\"") != std::string::npos);
+        // O evento done traz a ramificação atual (1.8.4).
+        CHECA(b.find("\"branch\":") != std::string::npos);
         // O prompt com <script> fica guardado no histórico como string
         // JSON (não como HTML): o servidor devolve texto, a página é
         // que escapa antes de renderizar.
@@ -2134,6 +2349,8 @@ static void teste_httpserver() {
     // Prompt vazio é recusado, sem derrubar o servidor.
     CHECA(http_post(porta, "/api/generate", "{\"prompt\":\"\"}", st, body) && st.find("400") != std::string::npos);
     CHECA(http_get(porta, "/api/identity", st, body) && body.find("\"loaded\":true") != std::string::npos);
+    // A identidade traz a ramificação atual (1.8.4).
+    CHECA(body.find("\"branch\":1") != std::string::npos);
 
     // Troca de modelo: ok, e falha que não derruba o modelo atual.
     CHECA(http_post(porta, "/api/model", "{\"model\":\"mini-gpt-teste\"}", st, body) && st.find("200") != std::string::npos);
@@ -2172,6 +2389,8 @@ int main() {
     teste_visao();
     teste_gguf_corrompido();
     teste_embed();
+    teste_think_im_end();
+    teste_ramificacoes();
     teste_httpserver();
     if (falhas) {
         std::printf("\n%d teste(s) FALHARAM\n", falhas);

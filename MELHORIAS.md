@@ -3001,3 +3001,268 @@ formato não mudou.
   `src/` e `include/`: zero ocorrências (dois comentários em
   backends que dizem "nesta sessão" falam da sessão de inferência
   do KV cache, não do recurso removido — ficaram).
+
+## 24. Pensamento do Qwen3 não é mais cortado no meio — versão 1.8.3 (2026-12-07)
+
+### O problema
+
+Com `/think on` no telefone, o Qwen3-0.6B começava o bloco
+`<think>`, gerava poucos tokens e parava sem fechar o `</think>`
+e sem responder. Exemplo real do Sergio: "como desbanir" gerou
+só 12 tokens (`<think>ما bem, como posso ajuda-lo hoje?`) e parou.
+O limite de 200 tokens não era o problema — parou com 12.
+
+### A causa
+
+Em `src/engine.cpp`, o laço de geração de `chat_reply()` trata
+`<|im_end|>` (e o EOS) como fim de turno. O Qwen3-0.6B emite
+`<|im_end|>` no meio do próprio pensamento — o modelo é pequeno
+e solta o token de fim de turno antes da hora — e o luna parava
+ali.
+
+### A correção
+
+Com o pensamento ligado (`S.think`), enquanto o bloco `<think>`
+estiver aberto, o token de fim **não para** a geração: ele é
+ignorado e a amostragem continua até o `</think>` aparecer ou o
+`max_tokens` acabar.
+
+- **Como o luna sabe que o bloco está aberto:** pelos ids dos
+  marcadores (`<think>` / `</think>`), que os backends que pensam
+  (qwen3, lfm2, lfm3) já expõem em `think_open_id()` /
+  `think_close_id()`. O laço acompanha o estado token a token
+  (`think_open`). Nos backends sem esses ids (qwen2, gpt2), o
+  estado nunca liga e o comportamento é o de antes.
+- **Como o fim é suprimido:** pular o token e continuar o laço
+  (`continue`), não banir o id no sampler nem reamostrar. O token
+  já entrou no KV/contexto (o `forward()` dele já rodou antes do
+  teste de parada), então o cache continua consistente com o
+  fluxo de tokens do modelo; ele só não entra no texto exibido,
+  nem no histórico. Banir no sampler mudaria a distribuição do
+  modelo no meio do pensamento, e reamostrar exigiria rebobinar
+  o KV cache, que o motor não suporta.
+- **O bloco do "\n" de fim de turno não roda no caso suprimido:**
+  aquele `for` que alimenta "\n" depois do `<|im_end|>` é
+  contabilidade de separador de turno (prepara o próximo turno)
+  e só faz sentido no fim de turno de verdade — o `continue`
+  pula ele junto com o `break`.
+- **Com `think` desligado, nada muda:** a supressão só existe
+  quando `S.think` é verdadeiro. O bloco vazio pré-preenchido
+  (`<think>\n\n</think>\n\n`) continua igual.
+- **Sem loop infinito:** o laço continua limitado por
+  `max_tokens` (e pelo `hard_limit` da janela). Se o modelo
+  nunca fechar o `</think>`, a geração termina no limite e o
+  `strip_think()` apaga o pensamento cortado, como já fazia.
+
+O `serve` e o `run` usam o mesmo `chat_reply()`, então herdam a
+correção sem nenhuma mudança própria. O bug do `run -m` não foi
+mexido.
+
+### Testes
+
+Novo `teste_think_im_end()` com um backend roteirizado
+(`BackendRoteiro`): a cada `forward()` de geração ele devolve,
+via `logits()`, o próximo token de um roteiro fixo — nenhum .gguf
+reproduz o defeito sob demanda. O prefill (`forward_batch`) não
+consome o roteiro. Quatro casos:
+
+1. think ligado, `<|im_end|>` no meio do `<think>` → a geração
+   continua, o pensamento fecha e a resposta vem depois
+   (`"resposta final"`, também no histórico).
+2. think desligado, o mesmo roteiro → a geração PARA no
+   `<|im_end|>` (`"<think>pensando..."`).
+3. think ligado, sem bloco `<think>` → parada normal no fim
+   (`"tudo bem"`).
+4. think ligado e `</think>` nunca fecha → `max_tokens` limita
+   (termina, não trava) e o pensamento cortado some (resposta
+   vazia).
+
+Nenhum teste antigo cobre parada por EOS, então nenhum precisou
+mudar. Detalhe do teste: o tokenizer roteirizado precisa do token
+"Ġ" (U+0120) para o espaço — no BPE byte-level o byte 32 vira
+U+0120, e o " " cru nunca seria emitido pelo `bpe()` (o espaço
+sumia do texto e as checagens falharam até isso ser corrigido).
+
+### Verificação
+
+- Rebuild do zero: 0 erros, 0 warnings; `--version` =
+  `luna-lite 1.8.3`.
+- `./build/luna_testes`: **767 checks, 0 falhas** (antes: 761 na
+  1.8.2 — 6 a mais, todas do `teste_think_im_end()`).
+- `chat -m` com Qwen2.5-0.5B e `/think on`: "oi" respondido
+  completo ("Olá! Como posso ajudar você hoje?", 11 tokens).
+  O Qwen2.5 não emite blocos `<think>` nem com o pedido explícito
+  na pergunta (respondeu "10" para 2+2, sem bloco) — o caminho do
+  pensamento com modelo real só existe no Qwen3, que não há
+  neste ambiente.
+- `chat -m` com Qwen2.5 e think desligado: igual a antes.
+- `chat -m` com mini-gpt-teste e `/think on`: gera normal (115
+  tokens, texto aleatório esperado — pesos aleatórios); o MiniGPT
+  não tem ids de think, então nada muda para ele.
+- `run` com Qwen2.5-0.5B: funciona ("Olá! Como posso ajudar
+  você hoje?").
+- `validate` OK nos dois modelos.
+
+### Limites (o que a 1.8.3 NÃO resolve)
+
+- **A língua do pensamento continua sendo escolha do modelo.**
+  O Qwen3-0.6B pensa em chinês/árabe às vezes — isso é o modelo,
+  não o luna, e a correção não muda a língua.
+- **A qualidade do pensamento continua sendo do modelo.** A
+  correção só garante que ele não pare no meio: depois de um
+  `<|im_end|>` espúrio, o modelo continua condicionado naquele
+  token no contexto — ele pode divagar, e o 0.6B continua sendo
+  um modelo pequeno. Se ele pensar besteira, é o modelo pensando
+  besteira até o fim, não mais cortado.
+- **O teste com Qwen3 de verdade ficou para o telefone do
+  Sergio** (não há modelo Qwen3 neste ambiente). Comando:
+  `git pull`, rebuild do zero (`rm -rf build`, `cmake -B build
+  -DCMAKE_BUILD_TYPE=Release`, `cmake --build build -j$(nproc)`)
+  e, no chat, `/think on` e depois "como desbanir" — o esperado
+  é o bloco `<think>...</think>` completo, fechado, e a resposta
+  depois dele.
+
+## 25. Ramificações: a conversa não perde mais o começo — versão 1.8.4 (2026-12-07)
+
+### O problema
+
+Quando a conversa enchia a janela de contexto, o luna recompunha a
+janela e os turnos mais antigos simplesmente saíam ("0 antigos saem da
+janela"). O modelo perdia o começo da conversa sem avisar. O Sergio
+pediu o comportamento do ChatGPT: quando o limite bate no teto, abrir
+outra sessão que fica com o mesmo conteúdo da anterior — ramificações
+1, 2, 3, 4... ligadas, como uma conversa só.
+
+### Decisão do usuário
+
+Primeiro ele escolheu herdar só os últimos turnos; depois perguntou se
+o modelo veria todas as mensagens — e trocou para **resumo de tudo +
+últimos turnos**: a ramificação nova herda um resumo de toda a conversa
+anterior (gerado pelo próprio modelo) e os últimos turnos inteiros.
+
+### Como funciona
+
+- **Gatilho automático.** Em `chat_reply()`, quando a janela está cheia,
+  `maybe_branch()` recompõe a janela e, se há turnos da ramificação atual
+  fora dela, abre uma nova ramificação em vez de descartá-los. A troca
+  vale para o terminal (`chat`/`auto`) e para o chat web (`serve`), que
+  usam o mesmo `chat_reply()`.
+- **O resumo.** Antes de trocar, o luna pede ao próprio modelo um resumo
+  em pt-BR ("só o essencial: fatos, decisões e o fio do assunto") dos
+  turnos que vão ficar para trás, mais o resumo anterior — então o resumo
+  é acumulativo: a ramificação 3 resume o resumo da 2 + os turnos da 2.
+  O resumo é gerado numa chamada extra (`generate_once`, sem stream, até
+  128 tokens, menos em janela pequena) e entra na janela como bloco de
+  sistema, logo depois do prompt de sistema. Ele nunca aparece no
+  histórico exibido como fala de ninguém: é contexto interno.
+- **Os últimos turnos.** São os turnos mais recentes que cabem em 40%
+  do espaço livre da janela (o mesmo teto da recomposição de antes) —
+  com Qwen2.5-0.5B e `--ctx 2048`, uns 10 turnos; com `--ctx 512`, uns
+  3. O resto vive no resumo.
+- **Uma conversa só.** O `history` guarda todos os turnos de todas as
+  ramificações; a janela é que muda. O terminal mostra a marca da troca
+  (`[ramificação 2 — resumo + últimos turnos herdados]`, também no
+  stderr como `[ramificacao] ...` em tempo real) e o chat web mostra a
+  mesma marca entre as mensagens (o evento `done` traz `branch` e
+  `branch_note`; `/api/identity` traz `branch`/`branches` e o cabeçalho
+  mostra "ramificação N" quando passa de 1).
+- **Comandos novos.** `/ramificacoes` lista as ramificações (turnos de
+  cada uma, se herdou resumo, qual é a atual); `/ramificar` força a
+  troca agora — se tudo ainda cabe na janela, avisa e não faz nada.
+- **Só em memória.** Nada vai para disco: fechar o programa (ou
+  reiniciar o servidor) apaga as ramificações junto com a conversa.
+  `/clear` volta tudo para a ramificação 1.
+- **Fallbacks.** Se o resumo falhar (o modelo não devolve nada), a
+  ramificação abre do mesmo jeito com o resumo anterior + os últimos
+  turnos, e a marca avisa ("resumo falhou"). Em janela curta demais para
+  o prompt do resumo caber (menos de 512 tokens — ex: MiniGPT, 128), o
+  resumo nem é tentado e a marca avisa ("janela curta demais para
+  resumir").
+
+### Arquivos
+
+- `include/luna/engine.h`: estado da ramificação no `ChatState`
+  (`branch`, `branch_summary`, `branch_from`, `branch_starts`,
+  `branch_summaries`, `branch_note`) e as funções `maybe_branch()`,
+  `force_branch()`, `branches_report()`.
+- `src/engine.cpp`: `branch_block_text()`, `generate_once()`,
+  `dropped_turns_text()`, `summarize_turns()`, `open_branch()`,
+  `maybe_branch()`, `force_branch()`, `branches_report()`; o
+  `rebuild_context()` inclui o resumo na janela; o passo 3 do
+  `chat_reply()` chama `maybe_branch()`; `reset_conversation()`
+  zera as ramificações; o `identity_report()` mostra a ramificação
+  atual quando passa de 1. O caminho do pensamento da 1.8.3 não foi
+  tocado: o `generate_once()` do resumo tem loop próprio e o fim de
+  turno sempre para nele.
+- `src/main.cpp`: `--version` 1.8.4; `/ramificacoes`, `/ramificar` e a
+  marca após a resposta no `chat_loop()`; `/help` atualizado.
+- `src/httpserver.cpp`: `branch`/`branch_note` no evento `done`,
+  `branch`/`branches` no `/api/identity`, marca `.branch-note` na
+  página.
+- `tests/teste_unidade.cpp`: `teste_ramificacoes()` (roteiro) + 2
+  checagens no `teste_httpserver()`.
+
+### Verificação
+
+- Rebuild do zero: 0 erros, 0 warnings; `--version` =
+  `luna-lite 1.8.4`.
+- `./build/luna_testes`: **832 checks, 0 falhas** (antes: 767 na
+  1.8.3 — 65 a mais: 63 do `teste_ramificacoes()` e 2 do
+  `teste_httpserver()`). Detalhe do teste: o `BackendRoteiro` consome
+  o roteiro em sequência entre dois `reset()`, então o roteiro
+  ("resposta" + fim) é repetido 12 vezes para as gerações seguidas
+  devolverem sempre o mesmo texto; e o `branch_from` esperado (6, não
+  7) veio da contagem real da janela (sys 154 tokens, turno ~37).
+- `chat` com Qwen2.5-0.5B e `--ctx 512 --max 30` (13 mensagens com
+  fatos distintos: gato Mingau, café, Flamengo, celular, São Paulo,
+  cor azul...): a ramificação 2 abriu na 10ª mensagem —
+  "[ramificacao] resumindo 6 turno(s) da ramificacao 1 com o modelo..."
+  e "ramificação 2 — resumo + últimos turnos herdados (6 turno(s) da
+  ramificacao anterior fora da janela)"; `/ramificacoes` listou 1: 6
+  turnos (sem resumo), 2: 7 turnos (com resumo herdado, atual);
+  `/quem` mostrou "13 turnos (só em memória, ramificação 2)". O
+  resumo foi gerado de verdade (visto num teste com impressão
+  temporária): numa das 3 rodadas de ajuste do prompt ele manteve
+  "Mingau" ("...confirmarmos que o gato é Mingau"), nas outras cobriu
+  só parte dos fatos — ver Limites.
+- `chat` com MiniGPT e `--ctx 128 --max 20`: ramificação 2 abriu na
+  5ª mensagem com a marca "janela curta demais para resumir; só os
+  últimos turnos foram herdados"; `/ramificacoes` listou 1: 3 turnos,
+  2: 2 turnos (atual); `/quem` mostrou "5 turnos (só em memória,
+  ramificação 2)".
+- `run` com Qwen2.5-0.5B: funciona ("Olá! Como posso ajudar você
+  hoje?").
+- `validate` OK nos dois modelos.
+
+### Limites (o que a 1.8.4 NÃO resolve)
+
+- **O resumo é do modelo e pode perder detalhe.** Ele é um resumo, não
+  a conversa: nomes, números e decisões podem sair trocados ou sumir,
+  e modelos pequenos resumem pior. Os últimos turnos inteiros seguram o
+  detalhe recente; o começo antigo vive só no resumo. Medido com o
+  Qwen2.5-0.5B (`--ctx 512`, 6 turnos resumidos): em 3 rodadas de ajuste
+  do prompt de resumo, uma manteve "Mingau", outra cobriu só café e
+  celular ("Usuário gosta de café sem acucação..."), outra listou um
+  item só e parou — e, perguntado depois "qual e o nome do meu gato",
+  o modelo respondeu com uma alucinação ("criado por Anthropic") em vez
+  de usar o resumo. Ou seja: o mecanismo funciona (resumo gerado,
+  ramificação aberta, histórico intacto), mas com o 0.5B o conteúdo do
+  resumo é fraco e variável — modelos maiores (1.5B, LFM 1.2B) devem
+  resumir e usar o resumo melhor. O prompt atual (instrução em prosa +
+  "Resumo:" como abertura + geração gulosa + teto de 85 tokens em
+  janela 512) foi o melhor dos 3 testados: fica no modo resumo e
+  termina a frase.
+- **A ramificação custa uma geração extra.** Cada troca roda o resumo
+  (até 128 tokens) e recompõe a janela duas vezes — no celular, alguns
+  segundos a mais na mensagem que abre a ramificação.
+- **A janela continua tendo teto.** Ramificar não aumenta a janela: o
+  modelo vê resumo + últimos turnos, nunca a conversa inteira de uma
+  vez. Conversa muito longa vira resumo de resumo — o fio se mantém,
+  o detalhe antigo não.
+- **O teste com Qwen3 de verdade ficou para o telefone do Sergio**
+  (não há modelo Qwen3 neste ambiente). Comando: `git pull`, rebuild
+  do zero (`rm -rf build`, `cmake -B build -DCMAKE_BUILD_TYPE=Release`,
+  `cmake --build build -j$(nproc)`) e, no chat, conversar bastante
+  com `--ctx 512` até aparecer `[ramificação 2 — resumo + últimos
+  turnos herdados]` — depois perguntar uma coisa do começo da conversa
+  para confirmar que o resumo segurou o fato.

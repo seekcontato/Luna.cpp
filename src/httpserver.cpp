@@ -112,6 +112,7 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
   .actions { display: flex; gap: 6px; margin-top: 8px; }
   .actions button { min-height: 26px; padding: 0 9px; font-size: 12px; border-radius: 7px; background: transparent; color: var(--muted); border: 1px solid var(--border); font-weight: 500; }
   .stats { font-size: 11px; color: var(--muted); margin-top: 6px; }
+  .branch-note { font-size: 12px; color: var(--muted); text-align: center; margin: 10px 0 2px; }
   .typing { display: inline-flex; gap: 4px; padding: 6px 2px; }
   .typing span { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); animation: blink 1.2s infinite; }
   .typing span:nth-child(2) { animation-delay: .2s; }
@@ -275,7 +276,8 @@ function refreshIdentity() {
     const el = document.getElementById('modelName');
     if (!d.loaded) { el.textContent = '(nenhum modelo)'; return; }
     el.textContent = d.name + ' | ' + d.arch + ' ~' + fmtParams(d.params) + ' ' + d.quant +
-      ' | janela ' + d.ctx_active + ' | ' + d.turns + ' turnos (só em memória)';
+      ' | janela ' + d.ctx_active + ' | ' + d.turns + ' turnos (só em memória)' +
+      (d.branch > 1 ? ' | ramificação ' + d.branch : '');
   }).catch(() => {});
 }
 
@@ -459,6 +461,12 @@ async function send(promptOverride, skipUserBubble) {
           body.innerHTML = renderMarkdown(ev.text);  // fim: texto escapado + markdown
           statSpan.textContent = ev.tokens + ' tokens em ' + ev.elapsed_s.toFixed(1) + 's (' + ev.tok_per_s.toFixed(1) + ' tok/s média)' +
                                   (ev.saved_to ? ' — salvo em ' + ev.saved_to : '');
+          if (ev.branch_note) {
+            const m = document.createElement('div');
+            m.className = 'branch-note';
+            m.textContent = '[' + ev.branch_note + ']';
+            aiDiv.parentNode.insertBefore(m, aiDiv);
+          }
           const actions = document.createElement('div');
           actions.className = 'actions';
           const copyBtn = document.createElement('button');
@@ -773,11 +781,16 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
     // Antes, "tokens" era uma estimativa (tamanho/3): a contagem real
     // já vem do callback, token a token.
     int approx_tokens = generated_tokens;
+    // Ramificação (1.8.4): a página mostra a marca quando o turno trocou
+    // de ramificação (o resumo + últimos turnos foram herdados).
+    std::string branch_field = ",\"branch\":" + std::to_string(g_state.branch);
+    if (!g_state.branch_note.empty())
+        branch_field += ",\"branch_note\":\"" + json_escape(g_state.branch_note) + "\"";
     std::string done_line = "{\"type\":\"done\",\"text\":\"" + json_escape(text) + "\","
                              "\"tokens\":" + std::to_string(approx_tokens) + ","
                              "\"elapsed_s\":" + std::to_string(el) + ","
                              "\"tok_per_s\":" + std::to_string(el > 0 ? approx_tokens/el : 0.0) +
-                             saved_field + "}\n";
+                             branch_field + saved_field + "}\n";
     if (conn_alive) send_chunk(fd, done_line);
     send_chunked_end(fd);
 }
@@ -904,7 +917,9 @@ static void handle_identity(sock_t fd) {
         "\",\"quant\":\"" + json_escape(d.quant) + "\",\"params\":" + std::to_string(d.params) +
         ",\"ctx_train\":" + std::to_string(d.ctx_train) + ",\"ctx_max\":" + std::to_string(d.ctx_max) +
         ",\"ctx_active\":" + std::to_string(g_state.backend ? context_budget(g_state) : 0) +
-        ",\"turns\":" + std::to_string(g_state.history.size()) + "}";
+        ",\"turns\":" + std::to_string(g_state.history.size()) +
+        ",\"branch\":" + std::to_string(g_state.branch) +
+        ",\"branches\":" + std::to_string(g_state.branch_starts.size()) + "}";
     send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
 }
 
