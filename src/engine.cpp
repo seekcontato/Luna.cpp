@@ -1,8 +1,10 @@
 #include <map>
 #include "luna/engine.h"
+#include "luna/embed.h"
 #include "luna/gpu.h"
 #include "luna/sysinfo.h"
 #include "luna/quant.h"
+#include "luna/jsonval.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -481,15 +483,93 @@ void set_session(ChatState& S, const std::string& name) {
 // ===========================================================================
 // Geração
 // ===========================================================================
+
+// "lexico"|"semantico"|"hibrido" -> SearchMode (2.0.0). Usado pela flag
+// --recall (main.cpp) e por LUNA_RECALL_MODO (aqui).
+bool recall_mode_from_string(const std::string& s, SearchMode& out) {
+    if (s == "lexico")    { out = SearchMode::Lexical;  return true; }
+    if (s == "semantico") { out = SearchMode::Semantic; return true; }
+    if (s == "hibrido")   { out = SearchMode::Hybrid;   return true; }
+    return false;
+}
+
+static const char* recall_mode_name(SearchMode m) {
+    switch (m) {
+        case SearchMode::Semantic: return "semantico";
+        case SearchMode::Hybrid:   return "hibrido";
+        default:                   return "lexico";
+    }
+}
+
+// Modo efetivo do recall neste turno. Precedência: flag --recall (já
+// resolvida em S.recall_mode com recall_mode_explicit) > LUNA_RECALL_MODO
+// > padrão do ChatState (híbrido). Valor inválido na env é ignorado.
+static SearchMode effective_recall_mode(const ChatState& S) {
+    if (S.recall_mode_explicit) return S.recall_mode;
+    if (const char* e = std::getenv("LUNA_RECALL_MODO")) {
+        SearchMode m;
+        if (recall_mode_from_string(e, m)) return m;
+    }
+    return S.recall_mode;
+}
+
 static std::string build_recall_block(ChatState& S, const std::string& user_msg) {
     // LUNA_RECALL=N limita quantas lembrancas entram na mensagem (0 = nenhuma).
     // Cada uma custa ~80-90 tokens de prefill (varios segundos num celular) e
     // fica na janela de contexto; num modelo pequeno lembranca fora de hora
     // tambem pode atrapalhar a resposta.
+    S.last_recalls.clear();
+    S.last_recall_mode = SearchMode::Lexical;
     int k = S.recall_k;
     if (const char* e = std::getenv("LUNA_RECALL")) k = std::atoi(e);
-    if (!S.brain || k <= 0) return "";
-    auto hits = S.brain->search(user_msg, k + 4, S.recall_min_score);
+    // Cérebro vazio ou recall desligado: zero custo — nem o embedding da
+    // pergunta é calculado (o comportamento de antes, sem forward extra).
+    if (!S.brain || k <= 0 || S.brain->size() == 0) return "";
+
+    const SearchMode mode = effective_recall_mode(S);
+    const bool want_semantic = mode != SearchMode::Lexical;
+    const bool has_emb = S.brain->embedding_count() > 0;
+
+    std::vector<Recall> hits;
+    if (want_semantic && has_emb && S.backend) {
+        // Um forward por turno (sem LM head): o embedding da pergunta.
+        // ATENÇÃO — embed_tokens dá reset() no backend e processa a
+        // pergunta nas posições 0..n-1 do KV cache, por cima do que o
+        // chat_init já tinha pré-preenchido (prompt do sistema +
+        // histórico). Por isso o prefill deste turno reprocessa a janela
+        // inteira (cached_pos = 0): sem isso a geração leria K/V da
+        // pergunta no lugar do prompt do sistema. Custa um prefill a
+        // mais por turno; só acontece quando o recall semântico/híbrido
+        // realmente roda (cérebro com embeddings e recall ligado).
+        Embedding q;
+        std::string err;
+        const bool ok = embed_text(*S.backend, user_msg, 128, "last", q, &err);
+        S.cached_pos = 0;
+        if (ok) {
+            // O score combinado do híbrido é 0..1 (o do léxico é BM25
+            // bruto, sem teto): o limiar do léxico (0.6) barraria até
+            // um acerto semântico forte (cos 0.85, sem palavra em comum,
+            // dá ~0.46). No híbrido usa-se metade do limiar; no
+            // semântico puro o limiar é o cosseno mínimo, direto.
+            const float min_score = (mode == SearchMode::Hybrid)
+                                        ? S.recall_min_score * 0.5f
+                                        : S.recall_min_score;
+            hits = S.brain->search_mode(user_msg, k + 4, min_score, mode, &q.vec);
+            S.last_recall_mode = mode;
+        } else {
+            std::fprintf(stderr, "[cerebro] nao consegui embutir a pergunta (%s) -- recall lexico\n",
+                         err.c_str());
+            hits = S.brain->search(user_msg, k + 4, S.recall_min_score);
+        }
+    } else {
+        // Sem embeddings (cérebro antigo, sem `reindexar`) ou sem modelo:
+        // o híbrido/semântico cai para o léxico, sem erro. O semântico
+        // puro avisa, porque nele o léxico muda o que a busca significa;
+        // no híbrido (padrão) o aviso seria ruído a cada turno.
+        if (want_semantic && !has_emb && mode == SearchMode::Semantic)
+            std::fprintf(stderr, "[cerebro] modo semantico pedido, mas nenhuma lembranca tem embedding -- recall lexico (rode 'luna brain reindexar -m <modelo>')\n");
+        hits = S.brain->search(user_msg, k + 4, S.recall_min_score);
+    }
     if (hits.empty()) return "";
 
     // Não repete o que já está dentro da janela (turnos ativos recentes).
@@ -504,9 +584,10 @@ static std::string build_recall_block(ChatState& S, const std::string& user_msg)
         std::string t = h.text;
         for (auto& c : t) if (c == '\n') c = '|';
         block += "- " + utf8_cut(t, 280) + "\n";
+        S.last_recalls.push_back(h);   // as que de fato foram injetadas
         ++n;
     }
-    if (block.empty()) return "";
+    if (block.empty()) { S.last_recalls.clear(); return ""; }
     return "[Lembrancas relevantes]\n" + block + "[Fim das lembrancas]\n";
 }
 
@@ -523,8 +604,12 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
     std::string user_msg = user_msg_in;
     std::string recall = build_recall_block(S, user_msg);
     if (live_stats && !recall.empty()) {
-        int n = 0; for (char c : recall) if (c == '\n') ++n;
-        std::fprintf(stderr, "[cerebro] %d lembranca(s) relevante(s) injetada(s)\n", std::max(0, n - 2));
+        // Modo efetivo: só mostra quando não foi o léxico de sempre.
+        std::fprintf(stderr, "[cerebro] %d lembranca(s) relevante(s) injetada(s)%s\n",
+                     (int)S.last_recalls.size(),
+                     S.last_recall_mode != SearchMode::Lexical
+                         ? (std::string(" (") + recall_mode_name(S.last_recall_mode) + ")").c_str()
+                         : "");
     }
     auto encode_user = [&](const std::string& rec, const std::string& msg) {
         return tok.encode(user_chunk_for(S, rec + msg));
@@ -533,7 +618,11 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
 
     // 2) mensagem grande demais pra janela: tira lembranças, depois encurta
     const int cap = max_in;
-    if ((int)user_ids.size() > cap && !recall.empty()) { recall.clear(); user_ids = encode_user(recall, user_msg); }
+    if ((int)user_ids.size() > cap && !recall.empty()) {
+        recall.clear();
+        S.last_recalls.clear();   // não foram injetadas, não são "usadas"
+        user_ids = encode_user(recall, user_msg);
+    }
     while ((int)user_ids.size() > cap && user_msg.size() > 32) {
         user_msg = utf8_cut(user_msg, user_msg.size() * 8 / 10) + " [...]";
         user_ids = encode_user(recall, user_msg);
@@ -561,6 +650,14 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
     sampler.set_special_ids(tok.bos_id(), tok.eos_id());
     std::vector<float> logits(S.backend->vocab_size());
     std::string out;
+    // Modo JSON (2.0.0, frente 3): o rastreador acompanha o texto
+    // gerado e a geração para no primeiro objeto que fechar; `raw`
+    // guarda tudo que o modelo gerou (inclusive o preâmbulo antes do
+    // '{') para depuração quando o JSON não se forma. json_ok é
+    // reescrito a cada turno — fora do modo JSON não tem sentido.
+    S.json_ok = false;
+    JsonTracker json_tracker;
+    std::string raw;
     const int32_t eos_id = tok.eos_id();
     const int32_t im_end_id = tok.id_of("<|im_end|>");
     const int hard_limit = std::min(budget, S.backend->max_seq_len()) - 2;
@@ -596,16 +693,38 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
         }
 
         std::string piece = tok.decode({nx}, false);
-        out += piece;
         ++gen;
-        pending += piece;
-        size_t cut = utf8_complete_prefix(pending);
-        std::string emit = pending.substr(0, cut);
-        pending.erase(0, cut);
+        raw += piece;
 
         auto now = std::chrono::steady_clock::now();
         double dt_ms = std::chrono::duration<double, std::milli>(now - t_prev).count();
         t_prev = now;
+
+        if (S.json_mode) {
+            json_tracker.feed(piece);
+            if (!json_tracker.started()) {
+                // Preâmbulo antes do primeiro '{' (ex: "Aqui está o
+                // JSON:"): descartado — não vai para a saída, para o
+                // stream nem para o callback. O on_token vazio mantém
+                // a contagem de tokens gerados (usage) correta.
+                if (on_token) on_token("", gen, dt_ms);
+                continue;
+            }
+            // Só os bytes novos DO OBJETO seguem adiante: nada depois
+            // do '}' final vaza para a saída ou para o stream.
+            piece = json_tracker.take_new();
+            if (piece.empty()) {
+                if (on_token) on_token("", gen, dt_ms);
+                if (json_tracker.complete()) break;
+                continue;
+            }
+        }
+
+        out += piece;
+        pending += piece;
+        size_t cut = utf8_complete_prefix(pending);
+        std::string emit = pending.substr(0, cut);
+        pending.erase(0, cut);
 
         if (stream_stdout && !emit.empty()) { std::fputs(emit.c_str(), stdout); std::fflush(stdout); }
         if (on_token) on_token(emit, gen, dt_ms);
@@ -631,6 +750,11 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
             std::fprintf(stderr, "  [%3d] %-18s %6.0fms   (media ate aqui: %.1f tok/s)\n",
                          gen, shown.c_str(), dt_ms, avg > 0 ? gen / avg : 0);
         }
+
+        // JSON completo: para aqui — o resto que o modelo diria não
+        // interessa (e o rastreador já ignoraria o que viesse depois
+        // do '}').
+        if (S.json_mode && json_tracker.complete()) break;
     }
     if (!pending.empty() && stream_stdout) { std::fputs(pending.c_str(), stdout); std::fflush(stdout); }
     if (live_stats) {
@@ -638,7 +762,23 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
         if (stream_stdout) { std::fputc('\n', stdout); std::fflush(stdout); }  // resumo em linha propria
         std::fprintf(stderr, "[inf] %d tokens em %.2fs = %.2f tok/s\n", gen, el, el > 0 ? gen / el : 0);
     }
-    if (S.think) out = strip_think(out);
+    // Modo JSON: o rastreador para no primeiro fechamento que zera o
+    // saldo, mas só o validador diz se o texto é JSON de verdade (ex:
+    // {"a":]} zera o saldo e é inválido). Sem JSON válido, a resposta
+    // é o texto parcial cru (para depuração) e json_ok fica false —
+    // o chamador avisa, em vez de entregar JSON quebrado como válido.
+    if (S.json_mode) {
+        if (json_tracker.complete() && json_is_valid(json_tracker.json())) {
+            out = json_tracker.json();
+            S.json_ok = true;
+        } else {
+            out = raw;
+        }
+    }
+    // Sem o guarda, um "<think>...</think>" dentro de um VALOR string
+    // do JSON seria apagado; no modo JSON o preâmbulo (onde o
+    // pensamento mora) já foi descartado pelo rastreador.
+    if (S.think && !S.json_mode) out = strip_think(out);
 
     // 4) memória: sessão + cérebro
     if (!out.empty()) {

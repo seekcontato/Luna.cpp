@@ -708,6 +708,17 @@ void VisionEncoder::layernorm_vec(float* o, const float* x, const float* w,
 
 bool VisionEncoder::load(GgufFile& g, const MmprojInfo& info, std::string& err) {
     if (info.projector_type != "lfm2") {
+        if (info.projector_type == "qwen2vl_merger" || info.projector_type == "qwen2vl" ||
+            info.projector_type == "qwen3vl_merger" || info.projector_type == "qwen3vl") {
+            err = "encoder de visao so implementado para projetor 'lfm2' neste build; "
+                  "visao Qwen2/3-VL nao implementada (projetor '" + info.projector_type +
+                  "'): falta o encoder ViT Qwen-VL — atencao com RoPE 2D (sem position_embd "
+                  "aprendido), FFN com gate (Qwen2.5-VL) ou fc1/fc2 (Qwen2-VL), e o projetor "
+                  "merger (mm.0/mm.2 + mm.input_norm, merge espacial 2x2) — e o LLM de um "
+                  "modelo VL de verdade e arch 'qwen2vl'/'qwen3vl' (mRoPE), nao 'qwen2'/'qwen3'. "
+                  "Ver MELHORIAS.md §22.5 para a lista completa do que falta.";
+            return false;
+        }
         err = "encoder de visao so implementado para projetor 'lfm2' (SigLIP2 + MLP GELU); "
               "este mmproj e do tipo '" + info.projector_type + "'.";
         return false;

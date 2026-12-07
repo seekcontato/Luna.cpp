@@ -47,7 +47,33 @@ struct ChatState {
     bool              think = false;     // Qwen3: deixa o modelo "pensar" (lento); padrao: desligado
     int               recall_k = 3;
     float             recall_min_score = 0.6f;
+    // ---- saída estruturada (JSON) — 2.0.0, frente 3 ----
+    // json_mode: a geração para no primeiro objeto JSON completo e
+    // devolve SÓ ele (o texto antes do primeiro '{' é descartado).
+    // json_ok: só tem sentido quando json_mode está ligado — o
+    // chat_reply o escreve a cada turno: true quando o objeto fechou
+    // e passou no validador, false quando a geração acabou (max_tokens
+    // ou parada do modelo) sem um JSON válido. Nesse caso o retorno do
+    // chat_reply é o texto parcial, para depuração — nunca um JSON
+    // quebrado apresentado como válido.
+    bool              json_mode = false;
+    bool              json_ok = false;
+    // ---- recall semântico no chat (2.0.0) ----
+    // Modo de recall do chat. Padrão: híbrido (0.5 BM25 + 0.5 cosseno);
+    // sem embeddings no cérebro, cai para o léxico. A flag --recall (ou
+    // LUNA_RECALL_MODO) muda isto — ver effective_recall_mode em engine.cpp.
+    SearchMode        recall_mode = SearchMode::Hybrid;
+    // true quando --recall foi passado: a flag vence LUNA_RECALL_MODO.
+    bool              recall_mode_explicit = false;
+    // Lembranças injetadas no último turno (para mostrar no terminal e
+    // no /api/generate do serve). Vazio = nenhuma foi injetada.
+    std::vector<Recall> last_recalls;
+    // Modo que produziu last_recalls (Lexical quando caiu para o léxico).
+    SearchMode        last_recall_mode = SearchMode::Lexical;
 };
+
+// Converte "lexico"|"semantico"|"hibrido" para SearchMode (false = inválido).
+bool recall_mode_from_string(const std::string& s, SearchMode& out);
 
 // Checagem de RAM + carrega o modelo + lê a identidade dele.
 bool load_model_smart(ChatState& S, const std::string& path, bool verbose);

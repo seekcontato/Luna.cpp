@@ -109,6 +109,13 @@ bool Tokenizer::load(const std::vector<std::string>& tokens,
         // <|image_end|> cercam a imagem; <|img_thumbnail|> marca o
         // thumbnail e <|img_row_R_col_C|> cada tile do tiling.
         "<image>", "<|image_start|>", "<|image_end|>", "<|img_thumbnail|>",
+        // Marcadores de imagem do Qwen2/3-VL (2.0.0, frente 6): o vocab
+        // do Qwen2.5 já os traz (ids reservados 151652-151654), mas o
+        // tokenizador não os agrupava — "<|vision_start|>" quebrava
+        // em pedaços no encode(). Agora agrupam num token só. Não muda
+        // nada nos modelos atuais; é o gancho para o dia em que o
+        // encoder Qwen-VL existir (ver MELHORIAS.md §22.5).
+        "<|vision_start|>", "<|vision_end|>", "<|image_pad|>",
     };
     // <|img_row_R_col_C|> para R,C em 1..10 (grade máxima 10 tiles).
     for (int r = 1; r <= 10; ++r)

@@ -1,6 +1,13 @@
 # luna-lite
 
-> Versão 1.8.0 — chat web novo no servidor: seletor de modelo,
+> **Versão 2.0.0-beta — BETA, não é a estável.** A versão estável
+> continua sendo a 1.8.0 (branch `main`). Esta beta traz a mega
+> atualização: API compatível com OpenAI
+> (§22.6), busca semântica dentro do chat (§22.1), saída
+> estruturada em JSON (§22.7) e autenticação por token no servidor
+> (§22.8). Ver [MELHORIAS.md](MELHORIAS.md) §22. A visão Qwen2-VL
+> NÃO entrou (§22.5) e o servidor continua sem HTTPS.
+> A 1.8.0 continua documentada lá (§21): chat web novo no servidor: seletor de modelo,
 > temperatura e máximo de tokens, parar/regenerar/copiar, markdown
 > com blocos de código, troca de sessão e tema claro/escuro, tudo
 > embutido e sem internet. Ver [MELHORIAS.md](MELHORIAS.md) §21.
@@ -344,10 +351,37 @@ pelo nome, indicador "digitando..." e tema claro/escuro (escuro é o
 padrão). Tudo o que o usuário e o modelo escrevem é escapado antes de
 virar HTML na página — uma mensagem com `<script>` não executa nada.
 
-> ⚠️ **O servidor continua sem autenticação** (como antes): qualquer
-> pessoa na mesma rede local pode abrir a página e usar o modelo. Só
-> rode em rede que você confia, ou atrás de um proxy com senha. A
-> página mostra esse aviso no rodapé.
+> ⚠️ **Sem token, o servidor continua sem autenticação** (como
+> antes): qualquer pessoa na mesma rede local pode abrir a página e
+> usar o modelo. Proteja com `--token` (abaixo) ou só rode em rede
+> que você confia. A página mostra esse aviso no rodapé.
+
+### Autenticação por token (2.0.0)
+
+```bash
+./build/luna serve -m qwen2.5 --port 8080 --token meu-segredo
+# ou: LUNA_TOKEN=meu-segredo ./build/luna serve -m qwen2.5 --port 8080
+```
+
+Com token, toda requisição precisa de `Authorization: Bearer
+meu-segredo` — a página pede o token no topo (guardado só no
+`sessionStorage` do navegador, some ao fechar a aba) e o `curl`
+precisa do header:
+
+```bash
+curl http://localhost:8080/api/models -H "Authorization: Bearer meu-segredo"
+curl -N -X POST http://localhost:8080/api/generate \
+  -H "Authorization: Bearer meu-segredo" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"ola", "max_tokens":30}'
+```
+
+Sem o header ou com o token errado, o servidor responde `401
+{"error":"token invalido ou ausente"}`. A flag vence `LUNA_TOKEN`;
+`--token ""` desliga a autenticação (com aviso). **Limite honesto:**
+sem HTTPS, o token viaja em texto puro na rede local — protege
+contra uso casual, não contra interceptação. Detalhes em
+[MELHORIAS.md](MELHORIAS.md) §22.8.
 
 O texto aparece token a token conforme é gerado (HTTP chunked transfer
 encoding de verdade, não um JSON único no final) — junto com o tempo real
@@ -383,6 +417,56 @@ O `POST /api/generate` também aceita `"temp"` e `"max_tokens"` no
 corpo (a página manda os valores dos controles). Os endpoints antigos
 (`/api/identity`, `/api/history`, `/api/brain`, `/api/save`) não
 mudaram.
+
+### API compatível com OpenAI (2.0.0)
+
+O servidor também fala o protocolo da OpenAI — dá pra apontar
+qualquer cliente OpenAI (SDK, `curl`, ferramentas de chat) para
+`http://localhost:8080/v1` e usar o modelo local. O `id` do modelo é
+o nome do arquivo `.gguf`:
+
+```bash
+curl http://localhost:8080/v1/models
+
+# chat sem stream (resposta única, com usage):
+curl -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"Qwen2.5-0.5B-Instruct-Q4_K_M.gguf","messages":[{"role":"system","content":"Responda em portugues."},{"role":"user","content":"o que e recursao?"}],"temperature":0.7,"max_tokens":200}'
+# {"id":"chatcmpl-...","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"..."},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":67,"total_tokens":109}}
+
+# chat com stream (SSE, um chunk por token + data: [DONE]):
+curl -N -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"diga apenas: ola mundo"}],"stream":true}'
+# data: {"object":"chat.completion.chunk","choices":[{"delta":{"role":"assistant"},"finish_reason":null}]}
+# data: {"object":"chat.completion.chunk","choices":[{"delta":{"content":"Ol"},"finish_reason":null}]}
+# ...
+# data: [DONE]
+
+# embeddings (string ou array; no máximo 128 tokens por texto):
+curl -X POST http://localhost:8080/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -d '{"input":["o gato dorme no sofa","o cachorro dorme na cama"]}'
+# {"object":"list","data":[{"object":"embedding","index":0,"embedding":[...]}],"usage":{"prompt_tokens":15,"total_tokens":15}}
+
+# o mesmo embedding no formato simples do luna:
+curl -X POST http://localhost:8080/api/embed \
+  -H "Content-Type: application/json" -d '{"text":"o gato dorme no sofa"}'
+# {"ok":true,"dim":896,"model":"Qwen2.5-0.5B-Instruct-Q4_K_M.gguf","embedding":[...]}
+```
+
+Regras que valem saber: a API OpenAI é **stateless** — cada
+requisição monta o contexto a partir do `messages` enviado, sem tocar
+na conversa da página web (nem no cérebro: sem recall e sem gravar
+episódio). O `system` do cliente vira um prefixo `"[Sistema]"` na
+primeira mensagem de usuário (o motor não troca o system prompt por
+requisição). Trocar de modelo pela API limpa a conversa web, como o
+`/api/model` faz. Erros no formato OpenAI: `messages` vazio → 400,
+modelo inexistente → 404 `model_not_found`, sem modelo carregado →
+503 `model_not_loaded`. E, como o resto do servidor, **sem
+HTTPS** — só em rede confiável. Com `--token` / `LUNA_TOKEN`, os
+endpoints OpenAI também exigem `Authorization: Bearer <token>`
+(ver a seção do servidor acima).
 
 `save_as` (ou o botão "salvar última resposta" na página) grava a
 resposta em `outputs/<nome>` — nome sanitizado, sem `/` nem `\`, então
@@ -760,7 +844,9 @@ cmake --build build -j
                       # de dequantização por tipo), tokenizer por
                       # caractere e BPE, sampler, cérebro/BM25 e GGUF
                       # corrompido, embeddings e busca semântica/híbrida
-                      # (cosseno, .emb, reindexação, modelo real opcional)
+                      # (cosseno, .emb, reindexação, modelo real opcional),
+                      # servidor HTTP (página, /api/*, /v1/*, streaming,
+                      # autenticação por token) e CLI (--json, --token)
 ```
 
 ## Estrutura

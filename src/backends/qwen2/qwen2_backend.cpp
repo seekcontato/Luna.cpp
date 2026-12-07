@@ -458,12 +458,15 @@ void Qwen2Backend::forward_chunk(const int32_t* tokens, int B, int start, bool w
     matmul(logits_.data(), x_.data(), *lmh, H, cfg_.vocab_size);
 }
 
+void Qwen2Backend::forward_embd(const float* emb, int pos) {
+    int H = cfg_.hidden_size;
+    if (!emb || pos < 0 || pos >= cfg_.max_seq_len) return;
+    std::memcpy(x_.data(), emb, (size_t)H * sizeof(float));
+    forward_from_hidden(pos, true);
+}
+
 void Qwen2Backend::forward_impl(int32_t tid, int pos, bool want_logits) {
     int H = cfg_.hidden_size;
-    int Q = cfg_.n_heads * cfg_.head_dim;
-    int KV = cfg_.n_kv_heads * cfg_.head_dim;
-    int hd = cfg_.head_dim;
-    int FF = cfg_.intermediate_size;
 
     // 1) Embedding lookup
     if (tid < 0 || tid >= cfg_.vocab_size || pos < 0 || pos >= cfg_.max_seq_len) return;
@@ -471,6 +474,16 @@ void Qwen2Backend::forward_impl(int32_t tid, int pos, bool want_logits) {
     if (!deq_emb) return;
     size_t epr = ggml_row_bytes(emb_->type, H);
     deq_emb((const uint8_t*)emb_->data + (size_t)tid * epr, x_.data(), H);
+
+    forward_from_hidden(pos, want_logits);
+}
+
+void Qwen2Backend::forward_from_hidden(int pos, bool want_logits) {
+    int H = cfg_.hidden_size;
+    int Q = cfg_.n_heads * cfg_.head_dim;
+    int KV = cfg_.n_kv_heads * cfg_.head_dim;
+    int hd = cfg_.head_dim;
+    int FF = cfg_.intermediate_size;
 
     float* w = norm_w_.data();
 

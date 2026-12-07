@@ -42,7 +42,7 @@ static void usage(const char* p) {
         "             sem -m: lista os .gguf achados e deixa voce escolher pelo numero\n"
         "  %s scan    [pasta...]           (procura .gguf nas pastas de modelo)\n"
         "  %s procurar [pasta...]          (mesmo que 'scan')\n"
-        "  %s serve   [-m <modelo>] [--port N] [--dir <pasta-de-modelos>] [--session NOME]\n"
+        "  %s serve   [-m <modelo>] [--port N] [--dir <pasta-de-modelos>] [--session NOME] [--json] [--token VALOR]\n"
         "  %s bench   <modelo>             (mede tok/s; use com LUNA_THREADS=N pra achar o melhor N)\n"
         "  %s verify  <modelo> [--text T]  (confere: caminho em lote == caminho antigo?)\n"
         "  %s about   <modelo>             (quem e o modelo: nome, parametros, quantizacao, contexto)\n"
@@ -82,6 +82,20 @@ static void usage(const char* p) {
         "  --session NOME conversa salva com esse nome (chat usa 'padrao' se omitido)\n"
         "  --ctx N        janela de contexto em tokens (padrao 2048, limitada pelo modelo)\n"
         "  --think        Qwen3: deixa o modelo pensar antes de responder (mais lento; padrao: desligado)\n"
+        "  --recall MODO  modo do recall no chat: hibrido (padrao), lexico ou semantico\n"
+        "                 (alias: --recall-modo; tambem vale LUNA_RECALL_MODO com os mesmos valores;\n"
+        "                  sem embeddings no cerebro, cai para o lexico — ver MELHORIAS.md §22)\n"
+        "  --json         saida estruturada (run/chat/serve): a resposta e SO um objeto JSON\n"
+        "                 valido — a geracao para no primeiro objeto que fechar e o texto\n"
+        "                 antes do primeiro '{' e descartado. Sem JSON valido dentro de\n"
+        "                 --max, o run falha (saida 1) e a API avisa (ver MELHORIAS.md §22.7).\n"
+        "                 No chat, /json on|off liga/desliga no meio da conversa; no serve,\n"
+        "                 vira o padrao do servidor (a requisicao pode desligar).\n"
+        "  --token VALOR  serve: exige 'Authorization: Bearer VALOR' em toda requisicao\n"
+        "                 (pagina, /api/*, /v1/*; OPTIONS nao exige). Vale tambem LUNA_TOKEN;\n"
+        "                 a flag vence a env; --token \"\" desliga (sem autenticacao, com aviso).\n"
+        "                 Sem HTTPS, o token viaja em texto puro na rede local — protege\n"
+        "                 contra uso casual, nao contra interceptacao (ver MELHORIAS.md §22.8).\n"
         "\n"
         "<modelo> pode ser um caminho completo OU um pedaco do nome do arquivo\n"
         "(ex: \"qwen2.5-0.5b\") -- procura em ./models/ e na pasta atual.\n"
@@ -91,11 +105,14 @@ static void usage(const char* p) {
         "      LUNA_BATCH=N tokens por lote no prefill (padrao 32; 1 = modo antigo).\n"
         "      LUNA_KV_F16=0 guarda o KV cache em f32 em vez de f16.\n"
         "      LUNA_SYS_PROMPT=full | \"texto\" troca o prompt de sistema.\n"
+        "      LUNA_RECALL=N quantas lembrancas entram no chat (0 = nenhuma).\n"
+        "      LUNA_RECALL_MODO=hibrido|lexico|semantico muda o modo do recall (padrao: hibrido).\n"
         "      LUNA_GPU=auto | 0 | 1 liga/desliga/exige a GPU Vulkan (padrao: auto;\n"
         "      sem GPU, cai para a CPU em silencio). LUNA_GPU_CACHE=0 desliga o\n"
         "      cache de pesos da GPU (sobe o peso a cada matmul — mais lento).\n"
         "      LUNA_GPU_MIN_MACS=N muda o limiar de offload (padrao 8M MACs);\n"
-        "      LUNA_GPU_GEMV=1 reativa o offload do decode (lote 1).\n",
+        "      LUNA_GPU_GEMV=1 reativa o offload do decode (lote 1).\n"
+        "      LUNA_TOKEN=<valor> token do serve (mesmo que --token; a flag vence).\n",
         p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p);
 }
 
@@ -482,8 +499,12 @@ struct Opts {
     std::string session;
     std::string out;
     std::string models_dir = "models";
+    std::string recall;          // --recall MODO (vazio = nao passado)
+    std::string token;           // --token VALOR (serve; vazio = nao passado ou "")
+    bool  token_given = false;   // distingue "--token ''" de "sem --token"
     bool  use_brain = true;
     bool  think = false;
+    bool  json = false;      // --json: saida estruturada (so um objeto JSON valido)
     int   ctx = 0;
     float temp = 0.7f;
     int   max_tokens = 200;
@@ -510,6 +531,9 @@ static void parse_opts(int argc, char** argv, int start, Opts& o) {
         else if (a == "--ctx")      { const char* v = next(); if (*v) { o.ctx = std::atoi(v); if (o.ctx < 0) o.ctx = 0; if (o.ctx > 32768) o.ctx = 32768; } }
         else if (a == "--no-brain") o.use_brain = false;
         else if (a == "--think")    o.think = true;
+        else if (a == "--json")     o.json = true;
+        else if (a == "--token")    { o.token = next(); o.token_given = true; }
+        else if (a == "--recall" || a == "--recall-modo") o.recall = next();
         else if (a == "--help" || a == "-h") { /* tratado no main */ }
     }
 }
@@ -520,9 +544,22 @@ static void attach_brain(ChatState& S, const Opts& o) {
     S.brain_dir = o.brain_dir;
     S.ctx_budget = o.ctx;
     S.think = o.think;
+    S.json_mode = o.json;
     S.sampling.temperature = o.temp;
     S.sampling.repeat_penalty = 1.25f;
     S.max_tokens = o.max_tokens;
+    // Modo de recall do chat (2.0.0): a flag vence LUNA_RECALL_MODO; sem
+    // flag, o modo vem da env (ou do padrão híbrido) — ver engine.cpp.
+    if (!o.recall.empty()) {
+        SearchMode m;
+        if (recall_mode_from_string(o.recall, m)) {
+            S.recall_mode = m;
+            S.recall_mode_explicit = true;
+        } else {
+            std::fprintf(stderr, "[aviso] --recall '%s' desconhecido (use lexico, semantico ou hibrido) -- usando hibrido\n",
+                         o.recall.c_str());
+        }
+    }
     if (o.use_brain) {
         if (g_brain.open(o.brain_dir)) S.brain = &g_brain;
         else std::fprintf(stderr, "[cerebro] nao consegui abrir '%s' -- seguindo sem memoria\n", o.brain_dir.c_str());
@@ -562,8 +599,19 @@ static int run_with_model(const std::string& path, Opts& o, const std::string& p
     if (!o.session.empty()) set_session(S, o.session);
     chat_init(S, false);
 
-    std::string text = chat_reply(S, prompt, to_stdout, /*live_stats=*/true);
-    if (to_stdout) std::printf("\n");
+    std::string text = chat_reply(S, prompt, to_stdout && !o.json, /*live_stats=*/true);
+    // Modo JSON: sem stream no stdout — a saída é só o JSON final (ou
+    // o erro, no stderr, com saída 1). Com --out, o JSON vai para o
+    // arquivo; sem JSON válido, nada é escrito.
+    if (o.json && !S.json_ok) {
+        std::fprintf(stderr, "[erro] o modelo nao formou um JSON valido dentro de %d tokens -- "
+                             "tente aumentar --max ou reformular o pedido (ex: 'responda apenas com um JSON'). "
+                             "O modo JSON depende do modelo cooperar; o modelo de teste (pesos aleatorios) nunca forma JSON.\n",
+                     o.max_tokens);
+        return 1;
+    }
+    if (o.json && to_stdout) std::printf("%s\n", text.c_str());
+    else if (to_stdout) std::printf("\n");
 
     if (!o.out.empty()) {
         if (save_text_to_file(o.out, text))
@@ -641,7 +689,7 @@ static int cmd_auto(int argc, char** argv) {
     if (!S.history.empty())
         std::printf("Sessao '%s' retomada: %zu turnos anteriores.\n", S.session.c_str(), S.history.size());
     std::printf("Comandos: /quem /lembrar txt /memorias [termo] /esquecer id /cerebro /sessao nome /sessoes\n"
-                "          /think on|off /clear /temp F /max N /save arq /exit /help\n\n");
+                "          /think on|off /json on|off /clear /temp F /max N /save arq /exit /help\n\n");
     return chat_loop(S);
 }
 
@@ -666,6 +714,7 @@ static int chat_loop(ChatState& S) {
                         "/sessao nome     troca/abre uma conversa salva\n"
                         "/sessoes         lista conversas salvas\n"
                         "/clear           apaga a conversa atual (o cerebro fica)\n"
+                        "/json on|off     saida estruturada: so um objeto JSON valido\n"
                         "/temp F /max N /save arq.txt /exit\n");
             continue;
         }
@@ -678,6 +727,13 @@ static int chat_loop(ChatState& S) {
                 chat_init(S, true);
             }
             std::printf("pensamento (<think>): %s\n\n", S.think ? "ligado" : "desligado");
+            continue;
+        }
+        if (line.rfind("/json", 0) == 0) {
+            std::string v = line.size() > 6 ? line.substr(6) : "";
+            if (v == "on" || v == "off") S.json_mode = (v == "on");
+            std::printf("modo JSON: %s (a resposta para no primeiro objeto JSON completo; o texto antes do '{' e descartado)\n\n",
+                        S.json_mode ? "ligado" : "desligado");
             continue;
         }
         if (line == "/quem") { std::printf("%s\n", identity_report(S).c_str()); continue; }
@@ -757,6 +813,8 @@ static int chat_loop(ChatState& S) {
         std::printf("\033[32mluna > \033[0m");
         std::fflush(stdout);
         last_reply = chat_reply(S, line, /*stream_stdout=*/true, /*live_stats=*/true);
+        if (S.json_mode && !S.json_ok)
+            std::printf("[aviso] a resposta nao formou um JSON valido dentro do limite de tokens\n");
         std::printf("\n\n");
     }
 
@@ -788,7 +846,7 @@ static int cmd_chat(int argc, char** argv) {
     if (!S.history.empty())
         std::printf("Sessao '%s' retomada: %zu turnos anteriores.\n", S.session.c_str(), S.history.size());
     std::printf("Comandos: /quem /lembrar txt /memorias [termo] /esquecer id /cerebro /sessao nome /sessoes\n"
-                "          /think on|off /clear /temp F /max N /save arq /exit /help\n\n");
+                "          /think on|off /json on|off /clear /temp F /max N /save arq /exit /help\n\n");
 
     return chat_loop(S);
 }
@@ -1683,6 +1741,36 @@ static int cmd_serve(int argc, char** argv) {
     parse_opts(argc, argv, 2, o);
     if (o.session.empty()) o.session = "web";
 
+    // O servidor usa um ChatState global (g_state) que o main não alcança:
+    // o modo vai pela variável de ambiente, que o recall lê a cada turno
+    // (a flag vence LUNA_RECALL_MODO — ver engine.cpp).
+    if (!o.recall.empty()) {
+        SearchMode m;
+        if (recall_mode_from_string(o.recall, m)) {
+#ifdef _WIN32
+            _putenv_s("LUNA_RECALL_MODO", o.recall.c_str());
+#else
+            setenv("LUNA_RECALL_MODO", o.recall.c_str(), 1);
+#endif
+        } else {
+            std::fprintf(stderr, "[aviso] --recall '%s' desconhecido (use lexico, semantico ou hibrido) -- usando hibrido\n",
+                         o.recall.c_str());
+        }
+    }
+
+    // Token de autenticação (2.0.0, frente 4): flag > LUNA_TOKEN.
+    // --token "" explícito desliga a autenticação (a env não é
+    // consultada) e avisa. Sem nenhum dos dois, sem autenticação.
+    std::string token;
+    if (o.token_given) {
+        token = o.token;
+        if (token.empty())
+            std::fprintf(stderr, "[aviso] --token vazio: servidor sobe sem autenticacao\n");
+    } else {
+        const char* env = std::getenv("LUNA_TOKEN");
+        if (env) token = env;
+    }
+
     std::string path;
     if (!o.model.empty()) {
         if (!resolve_or_report(o.model, path)) return 1;
@@ -1696,7 +1784,7 @@ static int cmd_serve(int argc, char** argv) {
             return 1;
         }
     }
-    return run_http_server(o.port, path, o.models_dir, o.brain_dir, o.session, o.ctx, o.use_brain);
+    return run_http_server(o.port, path, o.models_dir, o.brain_dir, o.session, o.ctx, o.use_brain, o.json, token);
 }
 
 int main(int argc, char** argv) {
@@ -1705,7 +1793,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { usage(argv[0]); return 1; }
     std::string cmd = argv[1];
     if (cmd == "--help" || cmd == "-h" || cmd == "help") { usage(argv[0]); return 0; }
-    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.8.0 (C++20, sem dependencias de ML)\n"); return 0; }
+    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 2.0.0-beta (C++20, sem dependencias de ML)\n"); return 0; }
     if (cmd == "embed")                 return cmd_embed(argc, argv);
     if (cmd == "similaridade")          return cmd_similaridade(argc, argv);
     if (cmd == "gpu")                   return cmd_gpu(argc, argv);

@@ -22,6 +22,8 @@
 #include "luna/embed.h"
 #include "luna/engine.h"
 #include "luna/httpserver.h"
+#include "luna/jsonlite.h"
+#include "luna/jsonval.h"
 #include "jpeg_fixtures.h"
 #include <array>
 #include <cmath>
@@ -36,6 +38,9 @@
 #include <vector>
 #ifndef _WIN32
 #include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <signal.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
@@ -1564,6 +1569,129 @@ static void teste_visao() {
     fs::remove_all(base, ec);
 }
 
+// -----------------------------------------------------------------------------
+// Visão Qwen2-VL (2.0.0, frente 6): NÃO VIÁVEL nesta frente — ver
+// MELHORIAS.md §22.5. O que estes testes travam:
+//   - o validador continua aceitando o mmproj qwen2vl_merger sintético
+//     e recusando o inválido (o resto está em teste_mmproj);
+//   - o encoder recusa qwen2vl_merger com a mensagem ESPECÍFICA do
+//     que falta (RoPE 2D + merger), não com erro genérico;
+//   - o backend Qwen2 GANHOU forward_embd (a peça do LLM que faltava):
+//     alimentar o embedding de um token tem que dar os mesmos logits
+//     que processar o token (teste de equivalência com o modelo real,
+//     só quando ele está em models/ — pula sem falhar no Termux);
+//   - o Qwen2.5-0.5B de TEXTO já traz os marcadores de visão no vocab
+//     (<|vision_start|> etc. agrupam num token só) — o lado dos tokens
+//     não é o bloqueio; o bloqueio é o encoder + o mRoPE do LLM VL.
+// -----------------------------------------------------------------------------
+static void teste_qwen2vl() {
+    const std::string base = "/tmp/luna_testes_qwen2vl";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base);
+    std::string err;
+
+    // Backend Qwen2 anuncia injeção de embeddings (sem carregar modelo:
+    // é capacidade da classe, não do arquivo).
+    {
+        auto b = create_backend("qwen2");
+        CHECA(b && b->supports_forward_embd());
+    }
+
+    // Encoder recusa qwen2vl_merger com o motivo específico — e o
+    // validador continua aceitando o arquivo sintético (o par é
+    // "compatível no papel", mas sem encoder não há visão).
+    {
+        escreve_mmproj_minimo(base + "/qwen.gguf", "qwen2vl_merger", false);
+        GgufFile gq;
+        CHECA(gq.load(base + "/qwen.gguf"));
+        MmprojInfo iq;
+        CHECA(load_mmproj(gq, base + "/qwen.gguf", iq, err));
+        CHECA(iq.valid && iq.llm_family == "qwen2");
+        CHECA(mmproj_compat(iq, "qwen2", 64).empty());
+        VisionEncoder encq;
+        CHECA(!encq.load(gq, iq, err));
+        CHECA(err.find("Qwen2/3-VL") != std::string::npos);
+        CHECA(err.find("RoPE 2D") != std::string::npos);
+        CHECA(err.find("merger") != std::string::npos);
+        CHECA(err.find("22.5") != std::string::npos);
+    }
+    // O inválido continua recusado pelo validador.
+    {
+        escreve_mmproj_minimo(base + "/ruim.gguf", "qwen2vl_merger", true);
+        MmprojInfo ir;
+        CHECA(load_mmproj(base + "/ruim.gguf", ir, err));
+        CHECA(!ir.valid);
+        CHECA(!mmproj_compat(ir, "qwen2", 64).empty());
+    }
+
+    // Modelo real (opcional): equivalência forward(token) ==
+    // forward_embd(embedding do token), e os marcadores de visão
+    // ausentes no vocab do modelo de texto.
+    const std::string modelo = "models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf";
+    if (!fs::exists(modelo)) {
+        std::printf("[qwen2vl] pulando equivalencia (sem %s)\n", modelo.c_str());
+        fs::remove_all(base, ec);
+        return;
+    }
+    ChatState S;
+    CHECA(load_model_smart(S, modelo, false));
+    CHECA(S.backend && S.backend->supports_forward_embd());
+    const Tokenizer& tok = S.backend->tokenizer();
+    // Os marcadores de visão EXISTEM no vocab do Qwen2.5 (ids
+    // reservados 151652-151654) e o encode() os agrupa num token só
+    // (estão na lista de especiais desde esta frente) — o lado dos
+    // tokens não é o bloqueio. O bloqueio é o encoder + o mRoPE.
+    CHECA(tok.id_of("<|vision_start|>") >= 0);
+    CHECA(tok.id_of("<|vision_end|>") >= 0);
+    CHECA(tok.id_of("<|image_pad|>") >= 0);
+    {
+        auto v1 = tok.encode("<|vision_start|>");
+        CHECA(v1.size() == 1 && v1[0] == tok.id_of("<|vision_start|>"));
+        auto v2 = tok.encode("<|vision_end|>");
+        CHECA(v2.size() == 1 && v2[0] == tok.id_of("<|vision_end|>"));
+        auto v3 = tok.encode("<|image_pad|>");
+        CHECA(v3.size() == 1 && v3[0] == tok.id_of("<|image_pad|>"));
+    }
+    auto ids = tok.encode("gato");
+    CHECA(!ids.empty());
+    int32_t tid = ids[0];
+    int H = S.backend->hidden_size();
+    CHECA(H == 896);
+    // Embedding do token: a mesma dequantização que o forward() usa.
+    const TensorInfo* emb_t = S.gguf.tensor("token_embd.weight");
+    CHECA(emb_t != nullptr);
+    std::vector<float> emb((size_t)H, 0.f);
+    {
+        auto dq = get_dequant(emb_t->type);
+        CHECA(dq != nullptr);
+        size_t epr = ggml_row_bytes(emb_t->type, H);
+        dq((const uint8_t*)emb_t->data + (size_t)tid * epr, emb.data(), H);
+    }
+    S.backend->reset();
+    S.backend->forward(tid, 0);
+    std::vector<float> logits_a(S.backend->logits(), S.backend->logits() + S.backend->vocab_size());
+    S.backend->reset();
+    S.backend->forward_embd(emb.data(), 0);
+    std::vector<float> logits_b(S.backend->logits(), S.backend->logits() + S.backend->vocab_size());
+    CHECA(logits_a.size() == logits_b.size());
+    float diff = 0.f;
+    for (size_t i = 0; i < logits_a.size(); ++i) diff = std::max(diff, std::fabs(logits_a[i] - logits_b[i]));
+    std::printf("[qwen2vl] forward x forward_embd: max |dlogit| = %.6g\n", (double)diff);
+    CHECA(diff < 1e-3f);
+    // Guardas: nulo e posição fora da janela não quebram nada, e o
+    // backend continua usável depois.
+    S.backend->reset();
+    S.backend->forward_embd(nullptr, 0);
+    S.backend->forward_embd(emb.data(), -1);
+    S.backend->forward_embd(emb.data(), S.backend->max_seq_len());
+    S.backend->forward(tid, 0);
+    std::vector<float> logits_c(S.backend->logits(), S.backend->logits() + S.backend->vocab_size());
+    CHECA(todos_finitos(logits_c));
+
+    fs::remove_all(base, ec);
+}
+
 static void teste_gpu() {
     // A GPU é opcional: estes testes valem com e sem Vulkan no build e
     // com e sem dispositivo. O LUNA_GPU=0 aqui garante o desligamento
@@ -2030,6 +2158,391 @@ static void teste_embed() {
 }
 
 // -----------------------------------------------------------------------------
+// Recall semântico dentro do chat (2.0.0): o chat_reply recupera em modo
+// híbrido quando o cérebro tem embeddings; sem eles, cai para o léxico.
+// Modelo real (Qwen2.5-0.5B): só roda quando ele está em models/ — no
+// Termux depois do git pull ele não está, e o teste pula sem falhar.
+// -----------------------------------------------------------------------------
+#ifndef _WIN32
+static void teste_set_env(const char* k, const char* v) { setenv(k, v, 1); }
+static void teste_unset_env(const char* k) { unsetenv(k); }
+#else
+static void teste_set_env(const char* k, const char* v) { _putenv_s(k, v); }
+static void teste_unset_env(const char* k) { _putenv_s(k, ""); }
+#endif
+
+static void teste_recall_chat() {
+    const std::string modelo = "models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf";
+    if (!fs::exists(modelo)) {
+        std::printf("[recall chat] pulando (sem %s)\n", modelo.c_str());
+        return;
+    }
+    ChatState S;
+    CHECA(load_model_smart(S, modelo, false));
+    S.sampling.temperature = 0.f;   // guloso: resposta determinística
+    S.max_tokens = 8;               // pouco texto: o teste é o recall, não a prosa
+    std::string err;
+    auto reset_chat = [&]() {
+        S.history.clear();
+        S.active_from = 0;
+        S.tokens_seen.clear();
+        S.cached_pos = 0;
+        S.initialized = false;
+        S.last_recalls.clear();
+        S.last_recall_mode = SearchMode::Lexical;
+    };
+
+    // --- Híbrido: pergunta sem palavra em comum com a lembrança certa ---
+    {
+        Brain br;
+        std::string dir = "/tmp/luna_testes_recall_hibrido";
+        if (std::system("rm -rf /tmp/luna_testes_recall_hibrido") != 0) { /* diretorio pode nao existir */ }
+        CHECA(br.open(dir));
+        uint64_t ia = br.add("fato", "o meu gato Mingau dorme no sofá da sala", 1.0f);
+        uint64_t ib = br.add("fato", "a receita do bolo de chocolate leva três ovos", 1.0f);
+        CHECA(ia != 0 && ib != 0);
+        Embedding ea, eb;
+        CHECA(embed_text(*S.backend, "o meu gato Mingau dorme no sofá da sala", 128, "last", ea, &err));
+        CHECA(embed_text(*S.backend, "a receita do bolo de chocolate leva três ovos", 128, "last", eb, &err));
+        CHECA(br.set_embedding(ia, ea.vec, "Qwen2.5-0.5B"));
+        CHECA(br.set_embedding(ib, eb.vec, "Qwen2.5-0.5B"));
+        CHECA(br.embedding_count() == 2);
+
+        // "bichano"/"descansa" não aparecem em nenhuma lembrança: o léxico
+        // sozinho não traz nada (termos: descan, bichan, estima).
+        const std::string pergunta = "onde descansa o meu bichano de estimação?";
+        CHECA(br.search(pergunta, 7, 0.6f).empty());
+        Embedding q;
+        CHECA(embed_text(*S.backend, pergunta, 128, "last", q, &err));
+        float cos_a = cosine_similarity(q.vec, ea.vec);
+        float cos_b = cosine_similarity(q.vec, eb.vec);
+        std::printf("[recall hibrido] cos pergunta x gato = %.3f | x bolo = %.3f\n", cos_a, cos_b);
+        CHECA(cos_a > cos_b + 0.03f);
+
+        S.brain = &br;
+        S.brain_dir = dir;
+        S.session.clear();   // sem sessão: nada é gravado em disco
+        reset_chat();
+        std::string resp = chat_reply(S, pergunta, false, false);
+        CHECA(!resp.empty());
+        CHECA(S.last_recall_mode == SearchMode::Hybrid);
+        CHECA(!S.last_recalls.empty());
+        CHECA(S.last_recalls[0].id == ia);
+        S.brain = nullptr;
+    }
+
+    // --- Fallback: sem embeddings no cérebro, o recall continua léxico ---
+    {
+        Brain br;
+        std::string dir = "/tmp/luna_testes_recall_lexico";
+        if (std::system("rm -rf /tmp/luna_testes_recall_lexico") != 0) { /* diretorio pode nao existir */ }
+        CHECA(br.open(dir));
+        uint64_t ia = br.add("fato", "o meu gato Mingau dorme no sofá da sala", 1.0f);
+        CHECA(br.add("fato", "a receita do bolo de chocolate leva três ovos", 1.0f) != 0);
+        CHECA(br.embedding_count() == 0);
+        S.brain = &br;
+        S.brain_dir = dir;
+        S.session.clear();
+        reset_chat();
+        std::string resp = chat_reply(S, "onde dorme o meu gato Mingau?", false, false);
+        CHECA(!resp.empty());
+        CHECA(S.last_recall_mode == SearchMode::Lexical);
+        CHECA(!S.last_recalls.empty() && S.last_recalls[0].id == ia);
+        S.brain = nullptr;
+    }
+
+    // --- Semântico puro sem embeddings: avisa e cai para o léxico ---
+    {
+        Brain br;
+        std::string dir = "/tmp/luna_testes_recall_sem";
+        if (std::system("rm -rf /tmp/luna_testes_recall_sem") != 0) { /* diretorio pode nao existir */ }
+        CHECA(br.open(dir));
+        uint64_t ia = br.add("fato", "o meu gato Mingau dorme no sofá da sala", 1.0f);
+        CHECA(br.add("fato", "a receita do bolo de chocolate leva três ovos", 1.0f) != 0);
+        S.brain = &br;
+        S.brain_dir = dir;
+        S.session.clear();
+        S.recall_mode = SearchMode::Semantic;
+        S.recall_mode_explicit = true;
+        reset_chat();
+        std::string resp = chat_reply(S, "onde dorme o meu gato Mingau?", false, false);
+        CHECA(!resp.empty());
+        CHECA(S.last_recall_mode == SearchMode::Lexical);
+        CHECA(!S.last_recalls.empty() && S.last_recalls[0].id == ia);
+        S.recall_mode = SearchMode::Hybrid;
+        S.recall_mode_explicit = false;
+        S.brain = nullptr;
+    }
+
+    // --- LUNA_RECALL=0: não injeta nada (e não há recall para calcular) ---
+    {
+        Brain br;
+        std::string dir = "/tmp/luna_testes_recall_zero";
+        if (std::system("rm -rf /tmp/luna_testes_recall_zero") != 0) { /* diretorio pode nao existir */ }
+        CHECA(br.open(dir));
+        uint64_t ia = br.add("fato", "o meu gato Mingau dorme no sofá da sala", 1.0f);
+        Embedding ea;
+        CHECA(embed_text(*S.backend, "o meu gato Mingau dorme no sofá da sala", 128, "last", ea, &err));
+        CHECA(br.set_embedding(ia, ea.vec, "Qwen2.5-0.5B"));
+        S.brain = &br;
+        S.brain_dir = dir;
+        S.session.clear();
+        reset_chat();
+        const char* antigo = std::getenv("LUNA_RECALL");
+        const std::string salvo = antigo ? antigo : "";
+        teste_set_env("LUNA_RECALL", "0");
+        std::string resp = chat_reply(S, "onde descansa o meu bichano de estimação?", false, false);
+        if (antigo) teste_set_env("LUNA_RECALL", salvo.c_str());
+        else teste_unset_env("LUNA_RECALL");
+        CHECA(!resp.empty());
+        CHECA(S.last_recalls.empty());
+        S.brain = nullptr;
+    }
+
+    // --- LUNA_RECALL_MODO: lexico via env; valor inválido é ignorado ---
+    {
+        Brain br;
+        std::string dir = "/tmp/luna_testes_recall_env";
+        if (std::system("rm -rf /tmp/luna_testes_recall_env") != 0) { /* diretorio pode nao existir */ }
+        CHECA(br.open(dir));
+        uint64_t ia = br.add("fato", "o meu gato Mingau dorme no sofá da sala", 1.0f);
+        Embedding ea;
+        CHECA(embed_text(*S.backend, "o meu gato Mingau dorme no sofá da sala", 128, "last", ea, &err));
+        CHECA(br.set_embedding(ia, ea.vec, "Qwen2.5-0.5B"));
+        S.brain = &br;
+        S.brain_dir = dir;
+        S.session.clear();
+        const char* antigo = std::getenv("LUNA_RECALL_MODO");
+        const std::string salvo = antigo ? antigo : "";
+        teste_set_env("LUNA_RECALL_MODO", "lexico");
+        reset_chat();
+        std::string resp = chat_reply(S, "onde dorme o meu gato Mingau?", false, false);
+        CHECA(!resp.empty());
+        CHECA(S.last_recall_mode == SearchMode::Lexical);
+        CHECA(!S.last_recalls.empty() && S.last_recalls[0].id == ia);
+        // Valor inválido: ignora a env e volta ao padrão (híbrido).
+        teste_set_env("LUNA_RECALL_MODO", "invalido");
+        reset_chat();
+        resp = chat_reply(S, "onde descansa o meu bichano de estimação?", false, false);
+        CHECA(!resp.empty());
+        CHECA(S.last_recall_mode == SearchMode::Hybrid);
+        CHECA(!S.last_recalls.empty() && S.last_recalls[0].id == ia);
+        if (antigo) teste_set_env("LUNA_RECALL_MODO", salvo.c_str());
+        else teste_unset_env("LUNA_RECALL_MODO");
+        S.brain = nullptr;
+    }
+
+    // --- Nomes de modo: conversão direta (usada pela flag --recall) ---
+    {
+        SearchMode m;
+        CHECA(recall_mode_from_string("lexico", m) && m == SearchMode::Lexical);
+        CHECA(recall_mode_from_string("semantico", m) && m == SearchMode::Semantic);
+        CHECA(recall_mode_from_string("hibrido", m) && m == SearchMode::Hybrid);
+        CHECA(!recall_mode_from_string("", m));
+        CHECA(!recall_mode_from_string("HIBRIDO", m));
+        CHECA(!recall_mode_from_string("semantic", m));
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Parser OpenAI do jsonlite (2.0.0, frente 1): get_messages e
+// get_string_array, sem modelo e sem rede.
+// -----------------------------------------------------------------------------
+static void teste_jsonlite_openai() {
+    std::vector<std::pair<std::string, std::string>> m;
+    CHECA(json::get_messages("{\"model\":\"x\",\"messages\":[{\"role\":\"system\",\"content\":\"seja breve\"},{\"role\":\"user\",\"content\":\"oi\"}]}", m));
+    CHECA(m.size() == 2 && m[0].first == "system" && m[0].second == "seja breve" && m[1].first == "user" && m[1].second == "oi");
+    // Escapes, \u e surrogate pair (😀 = U+1F600) dentro do conteúdo.
+    CHECA(json::get_messages("{\"messages\":[{\"role\":\"user\",\"content\":\"diga \\\"caf\\u00e9\\\" \\ud83d\\ude00\\nna linha\"}]}", m));
+    CHECA(m.size() == 1 && m[0].second == "diga \"café\" \xF0\x9F\x98\x80\nna linha");
+    // Content como array de partes: só type=text conta; o resto é ignorado.
+    CHECA(json::get_messages("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"ola \"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"x\"}},{\"type\":\"text\",\"text\":\"mundo\"}]}]}", m));
+    CHECA(m.size() == 1 && m[0].second == "ola mundo");
+    // Uma chave "messages" dentro do texto de um campo anterior não
+    // confunde o parser (o scanner anda no objeto de nível 0).
+    CHECA(json::get_messages("{\"model\":\"o tal \\\"messages\\\": x\",\"messages\":[{\"role\":\"user\",\"content\":\"oi\"}]}", m));
+    CHECA(m.size() == 1 && m[0].second == "oi");
+    // Campos desconhecidos ignorados; content null vira vazio; mensagem
+    // sem role é ignorada; objeto aninhado não quebra o parse.
+    CHECA(json::get_messages("{\"messages\":[{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[]},{\"content\":\"sem role\"},{\"role\":\"user\",\"content\":\"fim\",\"extra\":{\"a\":[1,2]}}]}", m));
+    CHECA(m.size() == 2 && m[0].first == "assistant" && m[0].second.empty() && m[1].first == "user" && m[1].second == "fim");
+    // Malformado/truncado -> false; array vazio -> true com 0 mensagens.
+    CHECA(!json::get_messages("{\"messages\":[{\"role\":\"user\",\"content\":\"oi\"", m));
+    CHECA(!json::get_messages("{\"model\":\"x\"}", m));
+    CHECA(!json::get_messages("{\"messages\":\"nao-e-array\"}", m));
+    CHECA(json::get_messages("{\"messages\":[]}", m) && m.empty());
+    // get_string_array: string única ou array; elemento não-string -> false.
+    std::vector<std::string> v;
+    CHECA(json::get_string_array("{\"input\":\"um texto\"}", "input", v) && v.size() == 1 && v[0] == "um texto");
+    CHECA(json::get_string_array("{\"input\":[\"a\",\"b c\"]}", "input", v) && v.size() == 2 && v[1] == "b c");
+    CHECA(json::get_string_array("{\"input\":[]}", "input", v) && v.empty());
+    CHECA(!json::get_string_array("{\"input\":[\"a\",3]}", "input", v));
+    CHECA(!json::get_string_array("{\"input\":42}", "input", v));
+    CHECA(!json::get_string_array("{\"outro\":1}", "input", v));
+    // get_number/get_bool no nível 0: "temperature"/"stream" dentro do
+    // texto da mensagem não viram parâmetro.
+    double d = 0; bool b = false;
+    CHECA(json::get_number("{\"messages\":[{\"role\":\"user\",\"content\":\"fale de \\\"temperature\\\": 99\"}],\"temperature\":0.7}", "temperature", d) && d == 0.7);
+    CHECA(json::get_bool("{\"messages\":[{\"role\":\"user\",\"content\":\"\\\"stream\\\": true\"}],\"stream\":false}", "stream", b) && !b);
+    CHECA(!json::get_number("{\"a\":1}", "temperature", d));
+    // get_string também não se confunde com chave dentro de string.
+    std::string s;
+    CHECA(json::get_string("{\"messages\":[{\"role\":\"user\",\"content\":\"o campo \\\"model\\\": \\\"gpt-4\\\"\"}],\"model\":\"mini\"}", "model", s) && s == "mini");
+}
+
+// ---------------------------------------------------------------------------
+// Validador de JSON + rastreador de objeto (2.0.0, frente 3 — saída
+// estruturada). Puro, sem modelo: o validador decide o que é JSON
+// válido e o rastreador acompanha a geração token a token.
+// ---------------------------------------------------------------------------
+static void teste_jsonval() {
+    // Válidos: objetos, aninhados, arrays, escapes, \u, espaços.
+    CHECA(json_is_valid("{}"));
+    CHECA(json_is_valid("{\"a\":1}"));
+    CHECA(json_is_valid("{\"a\":[1,2.5,-3e2,true,false,null]}"));
+    CHECA(json_is_valid("{\"a\":{\"b\":{\"c\":[]}}}"));
+    CHECA(json_is_valid("{\"s\":\"olá \\\"x\\\" \\\\ \\n \\u00e9\"}"));
+    CHECA(json_is_valid("  { \"a\" : 1 , \"b\" : \"x\" }  "));
+    CHECA(json_is_valid("[1,2,3]"));
+    CHECA(json_is_valid("\"str\""));
+    CHECA(json_is_valid("123"));
+    CHECA(json_is_valid("true"));
+    CHECA(json_is_valid("-0.5e-2"));
+    CHECA(json_is_valid("{\"a\":\"linha1\\nlinha2\"}"));
+    // Inválidos: sem fechar, vírgula a mais, texto fora, número ruim.
+    CHECA(!json_is_valid(""));
+    CHECA(!json_is_valid("   "));
+    CHECA(!json_is_valid("{\"a\":1"));
+    CHECA(!json_is_valid("{\"a\":\"x}"));
+    CHECA(!json_is_valid("{\"a\":1,}"));
+    CHECA(!json_is_valid("{\"a\" 1}"));
+    CHECA(!json_is_valid("{\"a\":}"));
+    CHECA(!json_is_valid("{a:1}"));
+    CHECA(!json_is_valid("{'a':1}"));
+    CHECA(!json_is_valid("{\"a\":01}"));
+    CHECA(!json_is_valid("{\"a\":1} x"));
+    CHECA(!json_is_valid("x {\"a\":1}"));
+    CHECA(!json_is_valid("{\"a\":1,, \"b\":2}"));
+    CHECA(!json_is_valid("{\"a\": tru}"));
+    CHECA(!json_is_valid("{\"a\": 1.2.3}"));
+    CHECA(!json_is_valid("[1,2"));
+    CHECA(!json_is_valid("{\"a\": \"bad \\q escape\"}"));
+    CHECA(!json_is_valid("{\"a\": \"\\u12\"}"));
+    CHECA(!json_is_valid("{\"a\":1} {\"b\":2}"));
+    CHECA(!json_is_valid("{\"a\":1. }"));
+    CHECA(!json_is_valid("{\"a\": \"\\u00\"}"));
+
+    // Rastreador: objeto simples, completo de uma vez.
+    {
+        JsonTracker t;
+        CHECA(!t.started() && !t.complete());
+        t.feed("{\"a\":1}");
+        CHECA(t.started() && t.complete());
+        CHECA(t.json() == "{\"a\":1}");
+        CHECA(json_is_valid(t.json()));
+    }
+    // Preâmbulo descartado: take_new só devolve o JSON, a partir do '{'.
+    {
+        JsonTracker t;
+        t.feed("Aqui está o JSON: ");
+        CHECA(!t.started() && !t.complete());
+        CHECA(t.take_new().empty());
+        t.feed("{\"a\": ");
+        CHECA(t.started() && !t.complete());
+        CHECA(t.take_new() == "{\"a\": ");
+        t.feed("1}");
+        CHECA(t.complete());
+        CHECA(t.take_new() == "1}");
+        CHECA(t.json() == "{\"a\": 1}");
+        // Depois de completo, o resto é ignorado.
+        t.feed(" e mais texto");
+        CHECA(t.json() == "{\"a\": 1}");
+        CHECA(t.take_new().empty());
+    }
+    // '{' e '}' dentro de string não contam para o saldo.
+    {
+        JsonTracker t;
+        t.feed("{\"a\": \"x{y} z\", \"b\": [1, {\"c\": 2}]}");
+        CHECA(t.complete());
+        CHECA(t.json() == "{\"a\": \"x{y} z\", \"b\": [1, {\"c\": 2}]}");
+        CHECA(json_is_valid(t.json()));
+    }
+    // Escape não fecha a string: o '}' depois de \" ainda é string.
+    {
+        JsonTracker t;
+        t.feed("{\"a\": \"fechou \\\" aqui } ainda string\"}");
+        CHECA(t.complete());
+        CHECA(t.json() == "{\"a\": \"fechou \\\" aqui } ainda string\"}");
+        CHECA(json_is_valid(t.json()));
+    }
+    // Objeto incompleto não completa; fecha no '}' certo.
+    {
+        JsonTracker t;
+        t.feed("{\"a\":1");
+        CHECA(t.started() && !t.complete());
+        CHECA(t.json() == "{\"a\":1");
+        t.feed(", \"b\":2}");
+        CHECA(t.complete());
+        CHECA(json_is_valid(t.json()));
+    }
+    // Saldo zerado por texto inválido: o rastreador para, mas é o
+    // validador quem reprova — o motor nunca afirma JSON válido aí.
+    {
+        JsonTracker t;
+        t.feed("{\"a\":]}");
+        CHECA(t.complete());
+        CHECA(!json_is_valid(t.json()));
+    }
+    // Array no nível 0 não é objeto: o rastreador só começa no '{'.
+    {
+        JsonTracker t;
+        t.feed("[1, 2]");
+        CHECA(!t.started() && !t.complete());
+    }
+}
+#ifndef _WIN32
+// Helpers só do teste do servidor: extraem campos ANINHADOS da resposta
+// OpenAI (o jsonlite só busca no nível 0, de propósito).
+static bool test_extrair_content(const std::string& body, std::string& out) {
+    size_t p = body.find("\"content\":\"");
+    if (p == std::string::npos) return false;
+    p += 10;  // aspa de abertura do valor
+    return json::parse_string(body, p, out);
+}
+
+static bool test_numero(const std::string& body, const std::string& key, double& out) {
+    std::string pat = "\"" + key + "\"";
+    size_t p = body.find(pat);
+    if (p == std::string::npos) return false;
+    p = body.find(':', p);
+    if (p == std::string::npos) return false;
+    ++p;
+    while (p < body.size() && (body[p] == ' ' || body[p] == '\t')) ++p;
+    char* end = nullptr;
+    out = std::strtod(body.c_str() + p, &end);
+    return end != body.c_str() + p;
+}
+
+static bool test_extrair_float_array(const std::string& body, const std::string& key, std::vector<float>& out) {
+    std::string pat = "\"" + key + "\":[";
+    size_t p = body.find(pat);
+    if (p == std::string::npos) return false;
+    p += pat.size();
+    out.clear();
+    while (p < body.size()) {
+        while (p < body.size() && (body[p] == ' ' || body[p] == '\t' || body[p] == ',')) ++p;
+        if (p >= body.size()) return false;
+        if (body[p] == ']') return true;
+        char* end = nullptr;
+        double v = std::strtod(body.c_str() + p, &end);
+        if (end == body.c_str() + p) return false;
+        out.push_back((float)v);
+        p = (size_t)(end - body.c_str());
+    }
+    return false;
+}
+#endif
+// -----------------------------------------------------------------------------
 // Servidor web (1.8.0): sobe o `serve` de verdade com o modelo de teste
 // (mini-gpt-teste, 41 MB) numa thread e fala HTTP com ele por socket cru.
 // Sem o modelo, pula sem falhar (no Termux, igual ao teste com o modelo
@@ -2102,6 +2615,26 @@ static bool http_post(int port, const std::string& path, const std::string& json
     return http_split(resp, status, headers, body);
 }
 
+static bool http_get_h(int port, const std::string& path, const std::string& extra, std::string& status, std::string& headers, std::string& body) {
+    std::string resp;
+    if (!http_raw("GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + extra + "Connection: close\r\n\r\n", port, resp)) return false;
+    return http_split(resp, status, headers, body);
+}
+
+static bool http_post_h(int port, const std::string& path, const std::string& json, const std::string& extra, std::string& status, std::string& headers, std::string& body) {
+    std::string req = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n" + extra +
+                      "Content-Length: " + std::to_string(json.size()) + "\r\nConnection: close\r\n\r\n" + json;
+    std::string resp;
+    if (!http_raw(req, port, resp, 30000)) return false;  // generate pode demorar
+    return http_split(resp, status, headers, body);
+}
+
+static bool http_options(int port, const std::string& path, std::string& status, std::string& body) {
+    std::string resp, headers;
+    if (!http_raw("OPTIONS " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", port, resp)) return false;
+    return http_split(resp, status, headers, body);
+}
+
 static int http_conta_linhas(const std::string& body, const std::string& prefixo) {
     int n = 0;
     size_t p = 0;
@@ -2126,9 +2659,126 @@ static void teste_httpserver() {
         return;
     }
     int porta = 0;
+    // Cérebro do teste (2.0.0): duas lembranças SEM embedding — o recall
+    // do chat cai para o léxico e o done do /api/generate tem que trazer
+    // a lembrança usada no campo "recall".
+    std::string brain_dir = "/tmp/luna_testes_http_brain";
+    if (std::system("rm -rf /tmp/luna_testes_http_brain") != 0) { /* diretorio pode nao existir */ }
+    uint64_t id_gato = 0;
+    {
+        Brain br;
+        CHECA(br.open(brain_dir));
+        id_gato = br.add("fato", "o meu gato Mingau dorme no sofá da sala", 1.0f);
+        CHECA(id_gato != 0);
+        CHECA(br.add("fato", "a receita do bolo de chocolate leva três ovos", 1.0f) != 0);
+    }
+    // Servidor sem modelo (2.0.0, frente 1): o g_state é global do
+    // processo, então um segundo servidor na mesma thread veria o
+    // modelo carregado — o teste usa fork() ANTES de subir o servidor
+    // principal, e o filho sobe sem modelo numa porta separada.
+    pid_t pid_sem_modelo = fork();
+    if (pid_sem_modelo == 0) {
+        // Filho: nunca volta — o servidor bloqueia até o pai matá-lo.
+        run_http_server(18781, "", "models", "/tmp/luna_testes_http_brain", "web", 0, false);
+        _exit(0);
+    }
+    CHECA(pid_sem_modelo > 0);
+    if (pid_sem_modelo > 0) {
+        int porta_sem = 0;
+        for (int i = 0; i < 50 && !porta_sem; ++i) {
+            std::string st2, body2;
+            if (http_get(18781, "/v1/models", st2, body2) && st2.find("200") != std::string::npos) porta_sem = 18781;
+            else std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        CHECA(porta_sem != 0);
+        if (porta_sem) {
+            std::string st2, body2;
+            // Sem modelo carregado, a lista ainda funciona.
+            CHECA(http_get(porta_sem, "/v1/models", st2, body2) && st2.find("200") != std::string::npos);
+            CHECA(body2.find("\"object\":\"list\"") != std::string::npos);
+            CHECA(body2.find("mini-gpt-teste.gguf") != std::string::npos);
+            // Chat e embeddings sem modelo -> 503 no formato OpenAI.
+            CHECA(http_post(porta_sem, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"oi\"}]}", st2, body2) && st2.find("503") != std::string::npos);
+            CHECA(body2.find("\"error\"") != std::string::npos);
+            CHECA(body2.find("model_not_loaded") != std::string::npos);
+            CHECA(http_post(porta_sem, "/v1/embeddings", "{\"input\":\"oi\"}", st2, body2) && st2.find("503") != std::string::npos);
+            CHECA(body2.find("model_not_loaded") != std::string::npos);
+            CHECA(http_post(porta_sem, "/api/embed", "{\"text\":\"oi\"}", st2, body2) && st2.find("503") != std::string::npos);
+            CHECA(body2.find("\"ok\":false") != std::string::npos);
+        }
+        kill(pid_sem_modelo, SIGTERM);
+        int wstatus = 0;
+        waitpid(pid_sem_modelo, &wstatus, 0);
+    }
+    // Autenticação por token (2.0.0, frente 4): o servidor com token
+    // roda numa thread, como os servidores principais abaixo — NÃO
+    // num fork: o filho herdaria o pool global de threads do motor
+    // sem as trabalhadoras (o fork só copia a thread que chama), e o
+    // primeiro forward travaria para sempre esperando por elas
+    // (reproduzido em /tmp/repro_fork.cpp: curl no generate dá
+    // timeout 28). A thread fica no ar até o fim do teste (como as
+    // principais); os servidores principais, que sobem depois, repõem
+    // g_auth_token em "" — os checks de auth já terminaram aí. A
+    // sessão é "web-auth" para não tocar na sessão "web" dos testes
+    // principais.
+    const std::string kToken = "segredo-teste-123";
+    std::thread([](const std::string& tok) {
+        run_http_server(18782, "models/mini-gpt-teste.gguf", "models", "/tmp/luna_testes_http_brain", "web-auth", 0, false, false, tok);
+    }, kToken).detach();
+    int porta_auth = 0;
+    for (int i = 0; i < 50 && !porta_auth; ++i) {
+        std::string st2, hd2, body2;
+        if (http_get_h(18782, "/v1/models", "", st2, hd2, body2) && st2.find("401") != std::string::npos) porta_auth = 18782;
+        else std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    CHECA(porta_auth != 0);
+    if (porta_auth) {
+        std::string st2, hd2, body2;
+        const std::string kBom = "Authorization: Bearer " + kToken + "\r\n";
+        const std::string kRuim = "Authorization: Bearer token-errado\r\n";
+        // Sem header -> 401, corpo fixo, sem o token, com WWW-Authenticate.
+        CHECA(http_get_h(porta_auth, "/", "", st2, hd2, body2) && st2.find("401") != std::string::npos);
+        CHECA(body2.find("\"error\":\"token invalido ou ausente\"") != std::string::npos);
+        CHECA(body2.find(kToken) == std::string::npos);
+        CHECA(hd2.find("WWW-Authenticate: Bearer") != std::string::npos);
+        // Header errado -> 401 (e o corpo não vaza o token certo);
+        // header certo -> 200.
+        CHECA(http_get_h(porta_auth, "/", kRuim, st2, hd2, body2) && st2.find("401") != std::string::npos);
+        CHECA(body2.find(kToken) == std::string::npos);
+        CHECA(http_get_h(porta_auth, "/", kBom, st2, hd2, body2) && st2.find("200") != std::string::npos);
+        // A página com token traz o campo de token (sessionStorage,
+        // nunca localStorage) e o rodapé protegido — e não o aviso
+        // de "sem autenticação".
+        CHECA(body2.find("id=\"tokenInput\"") != std::string::npos);
+        CHECA(body2.find("protegido por token") != std::string::npos);
+        CHECA(body2.find("sem autentica") == std::string::npos);
+        CHECA(body2.find("sessionStorage") != std::string::npos);
+        CHECA(body2.find("localStorage.getItem('luna-token')") == std::string::npos);
+        // /api/* e /v1/* também exigem o token.
+        CHECA(http_get_h(porta_auth, "/api/identity", "", st2, hd2, body2) && st2.find("401") != std::string::npos);
+        CHECA(http_get_h(porta_auth, "/api/identity", kBom, st2, hd2, body2) && st2.find("200") != std::string::npos);
+        CHECA(body2.find("\"loaded\":true") != std::string::npos);
+        CHECA(http_get_h(porta_auth, "/v1/models", "", st2, hd2, body2) && st2.find("401") != std::string::npos);
+        CHECA(http_get_h(porta_auth, "/v1/models", kBom, st2, hd2, body2) && st2.find("200") != std::string::npos);
+        CHECA(body2.find("mini-gpt-teste.gguf") != std::string::npos);
+        // OPTIONS não exige token.
+        CHECA(http_options(porta_auth, "/api/generate", st2, body2) && st2.find("204") != std::string::npos);
+        // Regressão: com o token certo, gerar / trocar de modelo /
+        // reset / chat OpenAI funcionam como antes.
+        CHECA(http_post_h(porta_auth, "/api/generate", "{\"prompt\":\"ola\",\"max_tokens\":4,\"temp\":0}", kBom, st2, hd2, body2) && st2.find("200") != std::string::npos);
+        CHECA(body2.find("\"type\":\"done\"") != std::string::npos);
+        CHECA(http_post_h(porta_auth, "/api/reset", "{}", kBom, st2, hd2, body2) && st2.find("200") != std::string::npos);
+        CHECA(body2.find("\"ok\":true") != std::string::npos);
+        CHECA(http_post_h(porta_auth, "/api/model", "{\"model\":\"mini-gpt-teste\"}", kBom, st2, hd2, body2) && st2.find("200") != std::string::npos);
+        CHECA(body2.find("\"ok\":true") != std::string::npos);
+        CHECA(http_post_h(porta_auth, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"oi\"}],\"max_tokens\":4}", kBom, st2, hd2, body2) && st2.find("200") != std::string::npos);
+        CHECA(body2.find("\"choices\"") != std::string::npos);
+        // Sem token, até o /api/generate é 401 (não gera nada).
+        CHECA(http_post_h(porta_auth, "/api/generate", "{\"prompt\":\"ola\",\"max_tokens\":4}", "", st2, hd2, body2) && st2.find("401") != std::string::npos);
+    }
     for (int p : {18777, 18778, 18779}) {
         std::thread([](int port) {
-            run_http_server(port, "models/mini-gpt-teste.gguf", "models", "", "web", 0, false);
+            run_http_server(port, "models/mini-gpt-teste.gguf", "models", "/tmp/luna_testes_http_brain", "web", 0, true);
         }, p).detach();
         for (int i = 0; i < 50 && !porta; ++i) {
             std::string st, body;
@@ -2149,8 +2799,12 @@ static void teste_httpserver() {
     CHECA(body.find("id=\"modelSelect\"") != std::string::npos);
     CHECA(body.find("id=\"tempInput\"") != std::string::npos);
     CHECA(body.find("id=\"maxInput\"") != std::string::npos);
+    CHECA(body.find("id=\"jsonCheck\"") != std::string::npos);  // controle JSON (2.0.0, frente 3)
     CHECA(body.find("id=\"stopBtn\"") != std::string::npos);
     CHECA(body.find("data-theme=\"dark\"") != std::string::npos);
+    // Seção "lembranças usadas" (2.0.0): estilos + código que a monta.
+    CHECA(body.find("lembranças usadas") != std::string::npos);
+    CHECA(body.find("recall-list") != std::string::npos);
     // Escape antes do markdown: a página tem o escapador e o renderizador
     // que o usa; e não tem o padrão antigo (texto cru jogado em innerHTML).
     CHECA(body.find("escapeHtml") != std::string::npos);
@@ -2171,7 +2825,8 @@ static void teste_httpserver() {
     CHECA(http_get(porta, "/api/history", st, body) && st.find("200") != std::string::npos);
     CHECA(body.find("\"turns\"") != std::string::npos);
     CHECA(http_get(porta, "/api/brain", st, body) && st.find("200") != std::string::npos);
-    CHECA(body.find("\"enabled\":false") != std::string::npos);
+    CHECA(body.find("\"enabled\":true") != std::string::npos);
+    CHECA(body.find("\"count\":2") != std::string::npos);
     CHECA(http_get(porta, "/rota-inexistente", st, body) && st.find("404") != std::string::npos);
 
     // Streaming de verdade: chunked, linhas de token chegando antes do done.
@@ -2186,10 +2841,23 @@ static void teste_httpserver() {
         CHECA(headers.find("Transfer-Encoding: chunked") != std::string::npos);
         CHECA(http_conta_linhas(b, "{\"type\":\"token\"") >= 1);
         CHECA(b.find("\"type\":\"done\"") != std::string::npos);
+        // O done sempre traz o campo "recall" (2.0.0): vazio aqui, porque
+        // o prompt não casa com nenhuma lembrança.
+        CHECA(b.find("\"recall\":[]") != std::string::npos);
         // O prompt com <script> fica guardado no histórico como string
         // JSON (não como HTML): o servidor devolve texto, a página é
         // que escapa antes de renderizar.
         CHECA(http_get(porta, "/api/history", st, body) && body.find("alert(1)") != std::string::npos);
+    }
+    // Recall no done (2.0.0): a pergunta casa com a lembrança do gato e
+    // o done traz o campo "recall" com ela (id, kind, score, texto).
+    {
+        std::string payload = "{\"prompt\":\"onde dorme o meu gato Mingau?\",\"max_tokens\":8,\"temp\":0}";
+        CHECA(http_post(porta, "/api/generate", payload, st, body) && st.find("200") != std::string::npos);
+        CHECA(body.find("\"type\":\"done\"") != std::string::npos);
+        CHECA(body.find("\"recall\":[") != std::string::npos);
+        CHECA(body.find("\"id\":" + std::to_string((unsigned long long)id_gato)) != std::string::npos);
+        CHECA(body.find("Mingau") != std::string::npos);
     }
     // Prompt vazio é recusado, sem derrubar o servidor.
     CHECA(http_post(porta, "/api/generate", "{\"prompt\":\"\"}", st, body) && st.find("400") != std::string::npos);
@@ -2215,6 +2883,325 @@ static void teste_httpserver() {
     CHECA(fs::exists("outputs/evil.txt"));
     CHECA(!fs::exists("../evil.txt"));
     fs::remove("outputs/evil.txt");
+
+    // ---- API compatível com OpenAI (2.0.0, frente 1) ----
+    // GET /v1/models: formato OpenAI, só os rodáveis.
+    CHECA(http_get(porta, "/v1/models", st, body) && st.find("200") != std::string::npos);
+    CHECA(body.find("\"object\":\"list\"") != std::string::npos);
+    CHECA(body.find("\"id\":\"mini-gpt-teste.gguf\"") != std::string::npos);
+    CHECA(body.find("\"owned_by\":\"luna-lite\"") != std::string::npos);
+
+    // POST /v1/chat/completions sem stream (temp 0 = determinístico).
+    std::string chat_req = "{\"model\":\"mini-gpt-teste.gguf\",\"messages\":[{\"role\":\"user\",\"content\":\"ola, tudo bem?\"}],\"temperature\":0,\"max_tokens\":16}";
+    CHECA(http_post(porta, "/v1/chat/completions", chat_req, st, body) && st.find("200") != std::string::npos);
+    std::string conteudo;
+    CHECA(test_extrair_content(body, conteudo));
+    CHECA(!conteudo.empty());
+    CHECA(body.find("\"object\":\"chat.completion\"") != std::string::npos);
+    CHECA(body.find("\"id\":\"chatcmpl-") != std::string::npos);
+    CHECA(body.find("\"finish_reason\":\"stop\"") != std::string::npos);
+    double prompt_tokens = 0, completion_tokens = 0, total_tokens = 0;
+    CHECA(test_numero(body, "prompt_tokens", prompt_tokens) && prompt_tokens > 0);
+    CHECA(test_numero(body, "completion_tokens", completion_tokens) && completion_tokens >= 0);
+    CHECA(test_numero(body, "total_tokens", total_tokens) && total_tokens == prompt_tokens + completion_tokens);
+
+    // Com stream (SSE): mesmos prompt/temp 0 -> mesmo conteúdo que sem
+    // stream, em chunks data: {...} com delta.content + data: [DONE].
+    {
+        std::string payload = "{\"model\":\"mini-gpt-teste.gguf\",\"messages\":[{\"role\":\"user\",\"content\":\"ola, tudo bem?\"}],\"temperature\":0,\"max_tokens\":16,\"stream\":true}";
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n";
+        req += "Content-Length: " + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload;
+        std::string resp, headers, b;
+        CHECA(http_raw(req, porta, resp, 30000));
+        CHECA(http_split(resp, st, headers, b));
+        CHECA(st.find("200") != std::string::npos);
+        CHECA(headers.find("text/event-stream") != std::string::npos);
+        CHECA(b.find("data: [DONE]") != std::string::npos);
+        CHECA(b.find("\"finish_reason\":\"stop\"") != std::string::npos);
+        std::string concatenado;
+        int chunks = 0;
+        size_t p = 0;
+        while ((p = b.find("data: {", p)) != std::string::npos) {
+            size_t e = b.find('\n', p);
+            std::string linha = b.substr(p + 6, e - p - 6);
+            std::string c;
+            if (test_extrair_content(linha, c)) { concatenado += c; ++chunks; }
+            p = e + 1;
+        }
+        CHECA(chunks >= 1);
+        CHECA(conteudo == concatenado);
+    }
+
+    // Stateless de verdade: a conversa OpenAI não entrou na sessão web.
+    CHECA(http_get(porta, "/api/history", st, body) && body.find("ola, tudo bem?") == std::string::npos);
+
+    // Erros no formato OpenAI: messages vazio, sem user, modelo inexistente.
+    CHECA(http_post(porta, "/v1/chat/completions", "{\"messages\":[]}", st, body) && st.find("400") != std::string::npos);
+    CHECA(body.find("\"error\"") != std::string::npos);
+    CHECA(http_post(porta, "/v1/chat/completions", "{\"messages\":[{\"role\":\"assistant\",\"content\":\"oi\"}]}", st, body) && st.find("400") != std::string::npos);
+    CHECA(http_post(porta, "/v1/chat/completions", "{\"model\":\"modelo-que-nao-existe.gguf\",\"messages\":[{\"role\":\"user\",\"content\":\"oi\"}]}", st, body) && st.find("404") != std::string::npos);
+    CHECA(body.find("model_not_found") != std::string::npos);
+    CHECA(body.find("\"error\"") != std::string::npos);
+    // System vira prefixo da primeira mensagem de usuário (não quebra).
+    CHECA(http_post(porta, "/v1/chat/completions", "{\"messages\":[{\"role\":\"system\",\"content\":\"responda curto\"},{\"role\":\"user\",\"content\":\"ola\"}],\"temperature\":0,\"max_tokens\":8}", st, body) && st.find("200") != std::string::npos);
+    // Modelo vazio usa o carregado.
+    CHECA(http_post(porta, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"ola\"}],\"temperature\":0,\"max_tokens\":4}", st, body) && st.find("200") != std::string::npos);
+    CHECA(body.find("\"model\":\"mini-gpt-teste.gguf\"") != std::string::npos);
+
+    // ---- Saída estruturada (JSON) — 2.0.0, frente 3 ----
+    // /v1/chat/completions com response_format json_object e o modelo
+    // de teste (pesos aleatórios, temp 0): "ola" gera 16 tokens de
+    // lixo sem fechar JSON -> finish_reason "length" + warning claro,
+    // e o conteúdo parcial NÃO é JSON válido.
+    {
+        std::string payload = "{\"model\":\"mini-gpt-teste.gguf\",\"messages\":[{\"role\":\"user\",\"content\":\"ola\"}],\"temperature\":0,\"max_tokens\":16,\"response_format\":{\"type\":\"json_object\"}}";
+        CHECA(http_post(porta, "/v1/chat/completions", payload, st, body) && st.find("200") != std::string::npos);
+        CHECA(body.find("\"finish_reason\":\"length\"") != std::string::npos);
+        CHECA(body.find("\"warning\"") != std::string::npos);
+        CHECA(body.find("nao formou um JSON valido") != std::string::npos);
+        std::string conteudo_json;
+        CHECA(test_extrair_content(body, conteudo_json));
+        CHECA(!json_is_valid(conteudo_json));
+    }
+    // response_format {"type":"text"} = comportamento atual: sem
+    // warning, finish_reason "stop" (o de antes).
+    {
+        std::string payload = "{\"model\":\"mini-gpt-teste.gguf\",\"messages\":[{\"role\":\"user\",\"content\":\"ola\"}],\"temperature\":0,\"max_tokens\":16,\"response_format\":{\"type\":\"text\"}}";
+        CHECA(http_post(porta, "/v1/chat/completions", payload, st, body) && st.find("200") != std::string::npos);
+        CHECA(body.find("\"finish_reason\":\"stop\"") != std::string::npos);
+        CHECA(body.find("\"warning\"") == std::string::npos);
+    }
+    // Type desconhecido é 400, não ignorado em silêncio.
+    CHECA(http_post(porta, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"ola\"}],\"response_format\":{\"type\":\"json_schema\"}}", st, body) && st.find("400") != std::string::npos);
+    CHECA(body.find("json_schema") != std::string::npos);
+    // Stream com json_object: o chunk final traz finish_reason
+    // "length" + warning; os deltas não trazem preâmbulo (o modelo
+    // nunca emitiu '{', então não há delta de conteúdo).
+    {
+        std::string payload = "{\"model\":\"mini-gpt-teste.gguf\",\"messages\":[{\"role\":\"user\",\"content\":\"ola\"}],\"temperature\":0,\"max_tokens\":16,\"stream\":true,\"response_format\":{\"type\":\"json_object\"}}";
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n";
+        req += "Content-Length: " + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload;
+        std::string resp, headers, b;
+        CHECA(http_raw(req, porta, resp, 30000));
+        CHECA(http_split(resp, st, headers, b));
+        CHECA(st.find("200") != std::string::npos);
+        CHECA(b.find("data: [DONE]") != std::string::npos);
+        CHECA(b.find("\"finish_reason\":\"length\"") != std::string::npos);
+        CHECA(b.find("\"warning\"") != std::string::npos);
+    }
+    // /api/generate com "json":true e o modelo de teste: json_ok:false
+    // + erro claro no done; o texto parcial vai em "text".
+    CHECA(http_post(porta, "/api/reset", "{}", st, body) && st.find("200") != std::string::npos);
+    {
+        std::string payload = "{\"prompt\":\"ola\",\"max_tokens\":16,\"temp\":0,\"json\":true}";
+        CHECA(http_post(porta, "/api/generate", payload, st, body) && st.find("200") != std::string::npos);
+        CHECA(body.find("\"type\":\"done\"") != std::string::npos);
+        CHECA(body.find("\"json_ok\":false") != std::string::npos);
+        CHECA(body.find("\"error\":\"resposta nao e um JSON valido") != std::string::npos);
+    }
+    // Regressão: sem "json", o done não traz json_ok (formato de antes).
+    {
+        std::string payload = "{\"prompt\":\"ola\",\"max_tokens\":4,\"temp\":0}";
+        CHECA(http_post(porta, "/api/generate", payload, st, body) && st.find("200") != std::string::npos);
+        CHECA(body.find("\"type\":\"done\"") != std::string::npos);
+        CHECA(body.find("\"json_ok\"") == std::string::npos);
+    }
+
+    // Troca de modelo pela API OpenAI (só quando o Qwen2.5 está em
+    // models/): gera com ele e volta para o mini-gpt-teste.
+    if (fs::exists("models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf")) {
+        CHECA(http_post(porta, "/v1/chat/completions", "{\"model\":\"Qwen2.5-0.5B\",\"messages\":[{\"role\":\"user\",\"content\":\"ola\"}],\"temperature\":0,\"max_tokens\":4}", st, body) && st.find("200") != std::string::npos);
+        CHECA(body.find("\"model\":\"Qwen2.5-0.5B-Instruct-Q4_K_M.gguf\"") != std::string::npos);
+        CHECA(body.find("\"finish_reason\":\"stop\"") != std::string::npos);
+        // JSON positivo de verdade (só com modelo instruct): o Qwen
+        // responde só o objeto pedido, finish_reason "stop", sem
+        // warning, e o conteúdo passa no validador.
+        {
+            std::string payload = "{\"model\":\"Qwen2.5-0.5B-Instruct-Q4_K_M.gguf\",\"messages\":[{\"role\":\"user\",\"content\":\"Responda apenas com um JSON, sem nenhum outro texto, com os campos nome e idade: {\\\"nome\\\": \\\"Ana\\\", \\\"idade\\\": 30}\"}],\"temperature\":0,\"max_tokens\":64,\"response_format\":{\"type\":\"json_object\"}}";
+            CHECA(http_post(porta, "/v1/chat/completions", payload, st, body) && st.find("200") != std::string::npos);
+            CHECA(body.find("\"finish_reason\":\"stop\"") != std::string::npos);
+            CHECA(body.find("\"warning\"") == std::string::npos);
+            std::string cjson;
+            CHECA(test_extrair_content(body, cjson));
+            CHECA(json_is_valid(cjson));
+            CHECA(cjson.find("\"nome\"") != std::string::npos);
+        }
+        // /api/generate com "json":true no Qwen: json_ok:true e o
+        // texto do done é JSON válido (conversa zerada antes, para o
+        // contexto não depender do histórico acumulado do teste).
+        CHECA(http_post(porta, "/api/reset", "{}", st, body) && st.find("200") != std::string::npos);
+        {
+            std::string payload = "{\"prompt\":\"Responda apenas com um JSON, sem nenhum outro texto, com os campos nome e idade: {\\\"nome\\\": \\\"Ana\\\", \\\"idade\\\": 30}\",\"max_tokens\":64,\"temp\":0,\"json\":true}";
+            CHECA(http_post(porta, "/api/generate", payload, st, body) && st.find("200") != std::string::npos);
+            CHECA(body.find("\"json_ok\":true") != std::string::npos);
+            size_t dp = body.rfind("\"type\":\"done\"");
+            CHECA(dp != std::string::npos);
+            size_t tp = body.find("\"text\":\"", dp);
+            CHECA(tp != std::string::npos);
+            tp += 7;  // aponta para a aspa de abertura do valor (como test_extrair_content: +10 para "content":" de 11)
+            std::string done_text;
+            CHECA(json::parse_string(body, tp, done_text));
+            CHECA(json_is_valid(done_text));
+        }
+        CHECA(http_post(porta, "/api/model", "{\"model\":\"mini-gpt-teste\"}", st, body) && st.find("200") != std::string::npos);
+        CHECA(body.find("\"ok\":true") != std::string::npos);
+    } else {
+        std::printf("(pulando troca de modelo OpenAI: sem models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf)\n");
+    }
+
+    // POST /v1/embeddings: string e array; dim = hidden do MiniGPT (384).
+    std::vector<float> vec;
+    CHECA(http_post(porta, "/v1/embeddings", "{\"model\":\"mini-gpt-teste.gguf\",\"input\":\"o gato dorme no sofa\"}", st, body) && st.find("200") != std::string::npos);
+    CHECA(body.find("\"object\":\"list\"") != std::string::npos);
+    CHECA(test_extrair_float_array(body, "embedding", vec) && vec.size() == 384);
+    double pt = 0;
+    CHECA(test_numero(body, "prompt_tokens", pt) && pt > 0);
+    CHECA(http_post(porta, "/v1/embeddings", "{\"input\":[\"gato\",\"cachorro\"]}", st, body) && st.find("200") != std::string::npos);
+    size_t n_emb = 0, q = 0;
+    while ((q = body.find("\"object\":\"embedding\"", q)) != std::string::npos) { ++n_emb; ++q; }
+    CHECA(n_emb == 2);
+    CHECA(body.find("\"index\":1") != std::string::npos);
+    CHECA(http_post(porta, "/v1/embeddings", "{\"input\":\"\"}", st, body) && st.find("400") != std::string::npos);
+
+    // POST /api/embed: formato simples do luna, mesmo vetor (dim 384).
+    CHECA(http_post(porta, "/api/embed", "{\"text\":\"o gato dorme no sofa\"}", st, body) && st.find("200") != std::string::npos);
+    CHECA(body.find("\"ok\":true") != std::string::npos);
+    CHECA(body.find("\"dim\":384") != std::string::npos);
+    CHECA(test_extrair_float_array(body, "embedding", vec) && vec.size() == 384);
+    CHECA(http_post(porta, "/api/embed", "{\"text\":\"\"}", st, body) && st.find("400") != std::string::npos);
+    // O embedding invalida o contexto do chat: o /api/generate seguinte
+    // tem que continuar funcionando (reprocessa a janela).
+    CHECA(http_post(porta, "/api/generate", "{\"prompt\":\"ola\",\"max_tokens\":4,\"temp\":0}", st, body) && st.find("200") != std::string::npos);
+    CHECA(body.find("\"type\":\"done\"") != std::string::npos);
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// CLI --json (2.0.0, frente 3): roda o binário de verdade. O modelo de
+// teste (pesos aleatórios, temp 0) nunca forma JSON: o run --json
+// falha com saída 1, stdout vazio e o erro no stderr. Sem --json, o
+// mesmo run funciona como antes (regressão).
+// ---------------------------------------------------------------------------
+static void teste_cli_json() {
+#if defined(_WIN32)
+    std::printf("(pulando teste_cli_json no Windows)\n");
+    return;
+#else
+    const std::string modelo = "models/mini-gpt-teste.gguf";
+    const std::string bin = "./build/luna";
+    if (!fs::exists(modelo) || !fs::exists(bin)) {
+        std::printf("(pulando teste_cli_json: sem %s ou %s)\n", modelo.c_str(), bin.c_str());
+        return;
+    }
+    auto rodar = [](const std::string& args, const std::string& out_path, const std::string& err_path) {
+        std::string cmd = "./build/luna " + args + " > " + out_path + " 2> " + err_path;
+        int rc = std::system(cmd.c_str());
+        if (rc == -1) return -1;
+        if (WIFEXITED(rc)) return WEXITSTATUS(rc);
+        return -2;
+    };
+    auto ler = [](const std::string& path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return std::string();
+        return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    };
+
+    int rc = rodar("run " + modelo + " \"ola\" --json --max 16 --temp 0 --no-brain",
+                   "/tmp/luna_cli_json_out.txt", "/tmp/luna_cli_json_err.txt");
+    CHECA(rc == 1);
+    CHECA(ler("/tmp/luna_cli_json_out.txt").empty());
+    CHECA(ler("/tmp/luna_cli_json_err.txt").find("nao formou um JSON valido") != std::string::npos);
+
+    // Regressão: sem --json, o run funciona como antes.
+    rc = rodar("run " + modelo + " \"ola\" --max 4 --temp 0 --no-brain",
+               "/tmp/luna_cli_reg_out.txt", "/tmp/luna_cli_reg_err.txt");
+    CHECA(rc == 0);
+    CHECA(!ler("/tmp/luna_cli_reg_out.txt").empty());
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Autenticação por token no CLI (2.0.0, frente 4): sobe o `serve` de
+// verdade em background, fala HTTP com ele e confere que o token
+// nunca aparece no stderr/stdout do servidor. Precedência: --token
+// vence LUNA_TOKEN; --token "" = sem autenticação.
+// ---------------------------------------------------------------------------
+static void teste_cli_auth() {
+#if defined(_WIN32)
+    std::printf("(pulando teste_cli_auth no Windows)\n");
+    return;
+#else
+    const std::string modelo = "models/mini-gpt-teste.gguf";
+    const std::string bin = "./build/luna";
+    if (!fs::exists(modelo) || !fs::exists(bin)) {
+        std::printf("(pulando teste_cli_auth: sem %s ou %s)\n", modelo.c_str(), bin.c_str());
+        return;
+    }
+    auto ler = [](const std::string& path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return std::string();
+        return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    };
+    // Sobe o serve em background (stdout/stderr em arquivos); o
+    // chamador sempre mata no fim (mesmo se um CHECA falhar).
+    auto subir = [&](int porta, const std::string& args, const std::string& env, const std::string& tag) {
+        std::string cmd = env + " ./build/luna serve -m models/mini-gpt-teste.gguf --port " + std::to_string(porta) +
+                          " --no-brain " + args + " > /tmp/luna_auth_" + tag + "_out.txt 2> /tmp/luna_auth_" + tag + "_err.txt & echo $! > /tmp/luna_auth_" + tag + "_pid.txt";
+        int rc = std::system(cmd.c_str());
+        (void)rc;  // o poll em esperar() é quem decide se o serve subiu
+    };
+    auto matar = [&](const std::string& tag) {
+        std::string pid = ler("/tmp/luna_auth_" + tag + "_pid.txt");
+        if (!pid.empty()) {
+            int rc = std::system(("kill " + pid + " 2>/dev/null").c_str());
+            (void)rc;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    };
+    // Espera a porta responder com o status esperado (401 = servidor
+    // com token no ar; 200 = sem token).
+    auto esperar = [&](int porta, const std::string& status_esperado) {
+        for (int i = 0; i < 100; ++i) {
+            std::string st, body;
+            if (http_get(porta, "/", st, body) && st.find(status_esperado) != std::string::npos) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        return false;
+    };
+    std::string st, hd, body;
+
+    // 1) --token: sem header 401, errado 401, certo 200; o token não
+    //    aparece nem no stdout nem no stderr do servidor.
+    subir(18783, "--token token-certo", "", "flag");
+    CHECA(esperar(18783, "401"));
+    CHECA(http_get_h(18783, "/", "", st, hd, body) && st.find("401") != std::string::npos);
+    CHECA(http_get_h(18783, "/", "Authorization: Bearer token-errado\r\n", st, hd, body) && st.find("401") != std::string::npos);
+    CHECA(http_get_h(18783, "/", "Authorization: Bearer token-certo\r\n", st, hd, body) && st.find("200") != std::string::npos);
+    CHECA(ler("/tmp/luna_auth_flag_err.txt").find("token-certo") == std::string::npos);
+    CHECA(ler("/tmp/luna_auth_flag_out.txt").find("token-certo") == std::string::npos);
+    matar("flag");
+
+    // 2) LUNA_TOKEN (sem flag): o token da env vale.
+    subir(18784, "", "LUNA_TOKEN=token-env", "env");
+    CHECA(esperar(18784, "401"));
+    CHECA(http_get_h(18784, "/", "Authorization: Bearer token-env\r\n", st, hd, body) && st.find("200") != std::string::npos);
+    CHECA(http_get_h(18784, "/", "", st, hd, body) && st.find("401") != std::string::npos);
+    CHECA(ler("/tmp/luna_auth_env_err.txt").find("token-env") == std::string::npos);
+    matar("env");
+
+    // 3) Precedência: a flag vence a env.
+    subir(18785, "--token token-certo", "LUNA_TOKEN=token-errado", "prec");
+    CHECA(esperar(18785, "401"));
+    CHECA(http_get_h(18785, "/", "Authorization: Bearer token-certo\r\n", st, hd, body) && st.find("200") != std::string::npos);
+    CHECA(http_get_h(18785, "/", "Authorization: Bearer token-errado\r\n", st, hd, body) && st.find("401") != std::string::npos);
+    matar("prec");
+
+    // 4) --token "" explícito = sem autenticação (comportamento atual).
+    subir(18786, "--token \"\"", "", "vazio");
+    CHECA(esperar(18786, "200"));
+    CHECA(http_get(18786, "/", st, body) && st.find("200") != std::string::npos);
+    CHECA(body.find("sem autentica") != std::string::npos);
+    matar("vazio");
 #endif
 }
 
@@ -2234,9 +3221,15 @@ int main() {
     teste_jpeg();
     teste_tiling();
     teste_visao();
+    teste_qwen2vl();
     teste_gguf_corrompido();
     teste_embed();
+    teste_recall_chat();
+    teste_jsonlite_openai();
+    teste_jsonval();
     teste_httpserver();
+    teste_cli_json();
+    teste_cli_auth();
     if (falhas) {
         std::printf("\n%d teste(s) FALHARAM\n", falhas);
         return 1;

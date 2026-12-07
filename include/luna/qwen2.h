@@ -10,6 +10,15 @@ public:
     void forward(int32_t token, int pos) override;
     // Prefill: so o ULTIMO token do lote calcula o LM head (151936 linhas).
     void forward_batch(const int32_t* tokens, int n, int start_pos) override;
+    // Injecao de embeddings (2.0.0, frente 6): alimenta um vetor de
+    // embedding ja pronto (ex: de imagem) em vez do embedding de um
+    // token. E o mesmo caminho do forward() a partir do hidden — ver
+    // forward_from_hidden(). Sozinho NAO habilita a visao Qwen2-VL:
+    // o encoder ViT Qwen2-VL (RoPE 2D + merger) nao existe neste
+    // build (ver MELHORIAS.md §22.5), e o describe continua recusando
+    // o par Qwen2-VL no encoder.
+    void forward_embd(const float* emb, int pos) override;
+    bool supports_forward_embd() const override { return true; }
     void reset() override;
 
     // Embeddings (1.7.0): hidden final em x_, sem LM head.
@@ -78,6 +87,11 @@ private:
     void matmul(float* o, const float* x, const TensorInfo& t, int n_in, int n_out);
     void rope(float* q, float* k, int pos);
     void forward_impl(int32_t token, int pos, bool want_logits);
+    // Corpo do forward a partir do hidden ja em x_ (o forward_impl faz
+    // o lookup do embedding do token e cai aqui; o forward_embd copia
+    // o vetor dado para x_ e cai aqui). O texto nao muda: e o mesmo
+    // codigo, so dividido para nao duplicar as 24 camadas.
+    void forward_from_hidden(int pos, bool want_logits);
 
     // ---- Prefill em lote: cada linha de peso e lida UMA vez para ate
     // MAX_BATCH tokens (antes: modelo inteiro relido a cada token do prompt).

@@ -2673,3 +2673,782 @@ Aí abre `http://localhost:8080` no navegador do celular: troca o
 modelo pelo seletor, ajusta temperatura e máximo de tokens, testa
 parar no meio da geração, regenerar e copiar a resposta. De outro
 aparelho na mesma Wi-Fi, usa `http://<ip-do-celular>:8080`.
+
+## 22. Mega atualização — versão 2.0.0 (beta)
+
+**BETA:** esta versão foi publicada primeiro no branch `beta`
+(`luna-lite 2.0.0-beta`) para teste, antes de virar a estável 2.0.0
+no `main`. A estável continua sendo a 1.8.0 até a beta ser aprovada.
+
+A 2.0.0 é a soma de quatro frentes (mais uma investigação), cada uma
+documentada na sua seção — leia a seção da frente para o detalhe, e
+esta introdução para o mapa:
+
+- **Frente 1 (§22.6): API compatível com OpenAI + embeddings via
+  HTTP** — `/v1/models`, `/v1/chat/completions` (com e sem stream
+  SSE), `/v1/embeddings` e `/api/embed`.
+- **Frente 2 (§22.1–22.4): busca semântica DENTRO do chat** — recall
+  híbrido (BM25 + cosseno) no `chat_reply`, com `--recall` /
+  `LUNA_RECALL_MODO` e o campo `"recall"` no `done` do
+  `/api/generate` (a página mostra as "lembranças usadas").
+- **Frente 3 (§22.7): saída estruturada (JSON)** — `--json` no
+  `run`/`chat`/`serve`, `response_format` no `/v1/chat/completions`
+  e `"json"` no `/api/generate`, com validador e rastreador de JSON.
+- **Frente 4 (§22.8): autenticação por token no servidor** —
+  `--token` / `LUNA_TOKEN`, `Authorization: Bearer` em toda
+  requisição, e o carimbo da versão 2.0.0.
+- **Frente 6 (§22.5): visão Qwen2-VL — investigação: NÃO VIÁVEL
+  nesta versão.** O `describe` continua recusando o par Qwen2-VL,
+  agora dizendo exatamente o que falta; a seção é o mapa para quem
+  for implementar.
+
+### Limites honestos da 2.0.0 (o resumo; o detalhe está em cada seção)
+
+- **Sem HTTPS.** O servidor continua HTTP puro — inclusive com
+  token (§22.8), o token viaja em texto puro na rede local. O token
+  protege contra uso casual, não contra interceptação.
+- **O modo JSON depende do modelo cooperar (§22.7).** O validador
+  garante FORMA, não conteúdo: o modelo pode devolver JSON válido
+  com o tipo errado, ou não fechar o objeto dentro de `max_tokens`.
+- **A GPU continua com CPU como padrão (§19).** A Vulkan existe e
+  perde para a CPU no decode neste hardware; `LUNA_GPU=1` reativa
+  o offload só para experimento.
+- **A visão Qwen2-VL NÃO entrou (§22.5).** Falta o encoder ViT com
+  RoPE 2D, o merger/projetor e o `forward_embd` no Qwen2 — e tudo
+  isso só se confirma contra um mmproj real, que não está nesta
+  máquina.
+- **Os cossenos do embedding são inflados (§20, §22.3).** Com
+  modelo generativo (Qwen2.5-0.5B), até "presidente × bolo" dá
+  0.708: a ordem vale mais que o valor absoluto, e o modo híbrido
+  é o recomendado.
+- **O modelo pode ignorar a lembrança (§22.3).** O recall entrega
+  a memória certa; usar bem depende do modelo (0.5B erra).
+- **Sem token, o servidor continua aberto (§22.8).** Quem sobe
+  `serve` sem `--token` nem `LUNA_TOKEN` tem o comportamento de
+  antes — qualquer pessoa na rede usa — com o aviso no rodapé da
+  página e no stderr da subida.
+
+### 22.1 O que mudou
+
+- **Recall híbrido no `chat_reply` (`src/engine.cpp`,
+  `include/luna/engine.h`).** Antes do prefill, o chat embute a
+  pergunta com o modelo carregado (`embed_text`, pooling `last`) e
+  chama `Brain::search_mode` em modo híbrido. `ChatState` ganhou
+  `recall_mode` (padrão `Hybrid`), `recall_mode_explicit`,
+  `last_recalls` (as lembranças injetadas no último turno) e
+  `last_recall_mode` (o modo efetivo — `Lexical` quando caiu para o
+  léxico). O helper `recall_mode_from_string()` converte
+  `"lexico"|"semantico"|"hibrido"`.
+- **Modo configurável.** Flag `--recall hibrido|lexico|semantico`
+  (alias `--recall-modo`) no `run`/`chat`/`serve` + variável de
+  ambiente `LUNA_RECALL_MODO` com os mesmos valores; padrão =
+  híbrido. Precedência: flag > env > padrão. Valor inválido é
+  ignorado com aviso em stderr (flag) ou em silêncio (env). O
+  `serve` usa um `ChatState` global que o `main` não alcança, então
+  a flag do `serve` chega ao recall pela env (o `cmd_serve` faz
+  `setenv` antes de subir o servidor) — sem mudar a assinatura do
+  `run_http_server`.
+- **Fallbacks.** Sem embeddings no cérebro (`reindexar` nunca rodou),
+  o híbrido/semântico cai para o léxico; o semântico puro avisa em
+  stderr (nele o léxico muda o que a busca significa), o híbrido
+  não (o aviso seria ruído a cada turno, e híbrido é o padrão). Se
+  o embedding da pergunta falhar, cai para o léxico com aviso.
+  Cérebro vazio ou `LUNA_RECALL=0`: nenhum embedding é calculado
+  (zero custo, comportamento de antes).
+- **Limiar por modo.** O score combinado do híbrido é 0..1, enquanto
+  o `recall_min_score` (0.6) é BM25 bruto, sem teto: com 0.6 o
+  híbrido barraria até um acerto semântico forte (cos 0.85, sem
+  palavra em comum, dá ~0.46). No híbrido usa-se metade do limiar
+  (0.3 com o padrão); no semântico puro o limiar é o cosseno mínimo,
+  direto. O léxico continua com 0.6, como antes.
+- **Terminal.** A linha `[cerebro]` passou a mostrar o modo quando
+  não é o léxico: `[cerebro] 2 lembranca(s) relevante(s)
+  injetada(s) (hibrido)`. A contagem agora vem de `last_recalls`
+  (antes contava `\n` do bloco). Se a mensagem for grande demais e
+  o recall for descartado para caber na janela, `last_recalls`
+  também é limpo — o que é mostrado é o que foi de fato injetado.
+- **Web (`src/httpserver.cpp`).** O evento `done` do
+  `/api/generate` ganhou o campo `"recall":[{"id","kind","score",
+  "text"}, ...]` — sempre presente (lista vazia quando nenhuma
+  lembrança foi usada), sem mudar o formato ndjson. A página mostra
+  as lembranças abaixo da resposta, numa seção discreta "lembranças
+  usadas" com id e texto curto (120 caracteres), montada com
+  `textContent` (nunca `innerHTML`: o texto da lembrança pode conter
+  HTML).
+
+### 22.2 O detalhe que quase quebrou o chat: o embedding suja o KV cache
+
+`embed_tokens` dá `reset()` no backend e processa a pergunta nas
+posições 0..n-1 do KV cache — por cima do que o `chat_init` já tinha
+pré-preenchido (prompt do sistema + histórico). Sem correção, o
+prefill do turno só reprocessaria os tokens novos e a geração leria
+K/V da pergunta no lugar do prompt do sistema. Por isso, depois de
+embutir a pergunta, o recall zera `S.cached_pos`: o prefill do turno
+reprocessa a janela inteira com os tokens certos. Isso vale para
+todos os backends (no Qwen/GPT-2 o `reset()` não zera o cache, mas
+o embedding sobrescreve as primeiras posições do mesmo jeito; no
+LFM2/LFM3 o `reset()` zera o cache e o estado da convolução, e o
+re-prefill também reconstrói os dois). Custo honesto: um forward da
+pergunta (sem LM head) + um prefill da janela inteira por turno, só
+quando o recall semântico/híbrido realmente roda.
+
+### 22.3 Limites honestos
+
+- **Cossenos de modelo generativo são inflados** (ver §20): com o
+  Qwen2.5-0.5B, pergunta x gato deu 0.80 e pergunta x bolo de
+  chocolate deu 0.76 — a ordem vale mais que o valor absoluto, e o
+  piso do híbrido (0.3) deixa passar as duas lembranças; o que o
+  ranking decide é a ordem, não o corte. Num cérebro grande, várias
+  lembranças passam do piso e só as top-k entram.
+- **O modelo pode ignorar a lembrança.** No teste real via `run`,
+  o recall injetou as 2 lembranças e o Qwen2.5-0.5B respondeu
+  "O seu \"bicho\" está na cozinha, onde é servido." — recall certo,
+  geração do modelo de 0.5B errada. Via `serve` (mesma pergunta,
+  `temp 0`), o mesmo modelo respondeu certo: "O seu bichano, que
+  você chamou \"Mingau\", dorme no sofá da sala." O recall entrega
+  a memória; usar bem depende do modelo.
+- **Um forward por turno.** O embedding da pergunta custa um
+  forward sem LM head a cada mensagem do chat (não por token
+  gerado). Com o cérebro vazio ou `LUNA_RECALL=0`, custo zero.
+- **Semântico puro sem embeddings não é semântico:** cai para o
+  léxico com aviso. Rode `luna brain reindexar -m <modelo>` depois
+  de adicionar lembranças — lembranças novas (inclusive os
+  episódios que o chat grava) entram sem embedding até o próximo
+  `reindexar`.
+
+### 22.4 Verificação (2026-12-06, neste VM)
+
+- Build: `cmake --build build` — 0 erros, 0 warnings.
+- Testes: `./build/luna_testes` — **850 checks, 0 falhas** (eram
+  792; +58 no novo `teste_recall_chat` e na extensão do
+  `teste_httpserver`).
+- Real (`luna brain add` + `reindexar` com Qwen2.5-0.5B, cérebro em
+  `/tmp/luna_verif_*`, 2 lembranças):
+  - `luna brain buscar --modo hibrido "onde descansa o meu bichano
+    de estimação?"` → `[1] gato 0.56 (cos 0.80)` na frente de
+    `[2] bolo 0.55 (cos 0.76)`; o léxico sozinho não traz nada.
+  - `luna run ... "onde descansa o meu bichano de estimação?"` →
+    `[cerebro] 2 lembranca(s) relevante(s) injetada(s) (hibrido)`;
+    com `--recall lexico` e com `LUNA_RECALL=0`, nenhuma linha
+    `[cerebro]` (nada injetado).
+  - `luna serve` + `POST /api/generate` com a mesma pergunta →
+    `done` com `"recall":[{"id":1,...,"text":"o meu gato Mingau
+    dorme no sofá da sala"},{"id":2,...}]` e resposta certa usando
+    a lembrança.
+- Não publicado no GitHub; versão 2.0.0 carimbada (frente 4).
+
+### 22.5 Visão Qwen2-VL — investigação da frente 6: NÃO VIÁVEL nesta frente
+
+**Veredito: o encoder Qwen2-VL completo não foi implementado — e não
+foi por falta de tentativa de encaixe: o que existe hoje no luna não
+cobre nem metade do que um Qwen2-VL real precisa, e as metades que
+faltam só se confirmam contra um mmproj real, que não está nesta
+máquina.** O `describe` continua recusando o par Qwen2-VL, agora com
+a mensagem exata do que falta (em vez do antigo "backend sem
+forward_embd"). Isso é um resultado, não um adiamento vazio: a
+análise abaixo é o mapa para quem for implementar — cada item tem o
+arquivo, os tensores e o passo.
+
+#### 22.5.1 O que foi investigado (fontes)
+
+- O código do luna: `VisionEncoder` (`src/vision.cpp`, só SigLIP2 +
+  projetor LFM2 `mm.1/mm.2`), o validador (`src/mmproj.cpp`, tabela
+  `projector_defs`: `qwen2vl_merger` → família `qwen2`, "ViT
+  Qwen2-VL (patch 14, merge 2x2)"), o backend Qwen2
+  (`src/backends/qwen2/`, sem `forward_embd`), o `cmd_describe`
+  (`src/main.cpp`) e o gerador sintético
+  (`tools/gerar_mmproj_teste.py`).
+- O llama.cpp (`tools/mtmd/clip.cpp` / `clip-impl.h`, PR #13141 "mtmd:
+  add qwen2vl and qwen2.5vl" e PR #12402 "clip: Add Qwen2.5VL
+  support"): chaves `clip.use_glu_mlp` / `clip.use_rms_norm` (só
+  Qwen2.5-VL), `clip.vision.spatial_merge_size`, tensores
+  `v.patch_embd.weight` (+ `.1`, o segundo kernel da Conv3D
+  temporal), `v.blk.N.attn_qkv` (fundido, no HF) desdobrado em
+  `attn_q/k/v`, `v.blk.N.ffn_gate` (só Qwen2.5-VL), `mm.input_norm`
+  (o `ln_q` do merger) e `mm.0/mm.2` (a MLP do merger).
+
+#### 22.5.2 O que falta — (a) o encoder ViT Qwen2-VL
+
+O `VisionEncoder` atual é SigLIP2 e não serve, ponto a ponto:
+
+1. **Posição: RoPE 2D, não embedding aprendido.** O ViT Qwen2-VL
+   não tem `v.position_embd.weight`: a posição de cada patch é um
+   par (linha, coluna) da grade, codificado com rotary embeddings
+   2D (metade das dimensões gira com a linha, metade com a
+   coluna). O luna nem lê `clip.vision.rope_theta` (a chave nem
+   existe no validador) e o `preprocess_image` do LFM2 interpola
+   um `position_embd` que no Qwen2-VL não existe. Sem isso, o
+   encoder não sabe onde cada patch está na foto.
+2. **FFN diferente por geração.** Qwen2-VL: MLP `fc1/fc2` com GELU
+   (o `ffn_up/down` que o validador já exige). Qwen2.5-VL: SwiGLU
+   com gate (`v.blk.N.ffn_gate/up/down`) + RMSNorm em vez de
+   LayerNorm (`clip.use_glu_mlp`, `clip.use_rms_norm`). O validador
+   não lê essas duas chaves: hoje ele aceitaria um mmproj
+   Qwen2.5-VL sem perceber que o encoder precisaria do gate — e um
+   encoder que ignorasse o gate geraria embeddings errados em
+   silêncio.
+3. **Atenção com janela.** O ViT Qwen2-VL usa atenção por janela
+   (window attention) em parte das camadas, não atenção global em
+   todas como o SigLIP2 do luna. Implementar como atenção global
+   mudaria os embeddings — e o padrão de janelas só se confirma no
+   mmproj/config real.
+4. **Pré-processamento próprio, sem tiling LFM2.** Qwen2-VL usa
+   smart resize com fator total 28 (patch 14 x merge 2x2),
+   `min_pixels`/`max_pixels` próprios e média/desvio CLIP
+   ([0.481, 0.458, 0.408] / [0.269, 0.261, 0.276], vindos do
+   metadata quando presentes) — não o smart resize 32 / tiling 512
+   + thumbnail do LFM2.5-VL. O `describe` hoje calcula o plano de
+   tiling LFM2 antes mesmo de carregar o encoder (a linha "64
+   tokens de imagem" aparece antes da recusa): para Qwen2-VL esse
+   plano nem se aplica.
+5. **O gerador sintético NÃO é fiel ao Qwen2-VL.** O
+   `tools/gerar_mmproj_teste.py --projetor qwen2vl_merger` gera os
+   MESMOS tensores do LFM2 (`v.position_embd`, `ffn_up/down`,
+   `mm.1/mm.2`) e só troca o rótulo do tipo. Ele serve para testar
+   o VALIDADOR, não o encoder: um encoder escrito contra ele
+   estaria validado contra um formato inventado. Antes de
+   implementar, o gerador precisa gerar o layout real (sem
+   `position_embd`, com `ffn_gate` quando for 2.5, `mm.0/mm.2`) —
+   e esse layout só se fecha lendo um mmproj real.
+
+#### 22.5.3 O que falta — (b) o merger/projetor
+
+- **Nomes e índices diferentes do LFM2.** O merger Qwen-VL é
+  `mm.input_norm` (o `ln_q`, LayerNorm sobre os canais
+  concatenados) + `mm.0` + GELU + `mm.2` — NÃO `mm.1/mm.2` como o
+  LFM2. O `VisionEncoder::load()` exige `mm.1.weight` e
+  `mm.2.weight`: num mmproj real ele nem carregaria. O validador
+  (`src/mmproj.cpp`) pega o maior `mm.N` como saída, então um
+  `mm.2` real passa na validação — mas o encoder não o usaria.
+- **Merge espacial 2x2 antes do MLP.** O pixel-unshuffle do LFM2
+  (`pixel_unshuffle`, scale 2) tem a mesma ideia, mas a ordem dos
+  canais do merge Qwen2-VL e a normalização `ln_q` são próprias;
+  reutilizar o do LFM2 sem conferir é chutar.
+- **Saída = hidden do LLM, conferida.** O `mmproj_compat()` já
+  confere `projection_dim` com o hidden do LLM — essa parte está
+  pronta.
+
+#### 22.5.4 O que falta — (c) o LLM Qwen2
+
+- **O LLM de um VL de verdade não é `qwen2`.** No llama.cpp, o
+  texto do Qwen2.5-VL é arch **`qwen2vl`** (e do Qwen3-VL,
+  `qwen3vl`), porque os tokens de imagem usam **mRoPE** — três
+  posições por token (tempo, altura, largura) — e o backend
+  Qwen2 do luna só tem RoPE 1D (`rope()` em
+  `src/backends/qwen2/qwen2_backend.cpp`). Alimentar embeddings
+  de imagem em posições 1D sequenciais perderia a geometria da
+  foto. É preciso um backend `qwen2vl` (ou o mRoPE no `qwen2`),
+  com posições 3D para os tokens de imagem e 1D para o texto —
+  e a tabela de famílias (`include/luna/backend.h`) registra
+  `qwen2vl` como reconhecida sem backend, com razão.
+- **Template de prompt.** Qwen2-VL usa
+  `<|vision_start|><|image_pad|>×N<|vision_end|>` no ChatML
+  (o `<|image_pad|>` repetido é substituído pelos embeddings, como
+  o `<image>` do LFM2). O `cmd_describe` hoje monta o template
+  LFM2.5-VL fixo (`<|image_start|>` + marcadores de tiling).
+- **O que NÃO é bloqueio (verificado nesta frente).** Os
+  marcadores JÁ existem no vocab do Qwen2.5 (ids reservados
+  151652–151654) e agora agrupam num token só no `encode()`
+  (antes quebravam em pedaços porque não estavam na lista de
+  especiais do tokenizador). E o backend Qwen2 GANHOU
+  `forward_embd()` nesta frente (ver §22.5.5).
+- **O par real do Sergio não é Qwen2-VL.** O único mmproj Qwen no
+  telefone dele é o `mmproj-Qwen_Qwen3.5-0.8B-f16.gguf`, do
+  Qwen3.5-0.8B — arch `qwen35`, sem backend (ver §7 e §11). Não há
+  um par Qwen2-VL/Qwen2.5-VL (LLM + mmproj) conhecido no telefone
+  dele; antes de implementar, confirme qual par real vai ser
+  testado — e leia o mmproj real dele (`luna mmproj` + `luna dump`)
+  para fechar o layout.
+
+#### 22.5.5 O que ESTA frente entregou (sem fingir visão)
+
+- **`forward_embd()` no backend Qwen2**
+  (`include/luna/qwen2.h`, `src/backends/qwen2/qwen2_backend.cpp`):
+  o `forward_impl()` foi dividido — o lookup do embedding do token
+  ficou nele e o corpo das 24 camadas virou `forward_from_hidden()`,
+  que o `forward_embd()` alimenta com o vetor dado. O caminho de
+  texto não mudou (mesmo código, só dividido) e o `forward_batch()`
+  não foi tocado. Sozinho, não habilita visão nenhuma.
+- **Tokenizador** (`src/tokenizer.cpp`): `<|vision_start|>`,
+  `<|vision_end|>` e `<|image_pad|>` entraram na lista de especiais
+  (só ficam os que existem no vocab). Nenhum comportamento muda nos
+  modelos atuais.
+- **Recusa específica** (`src/vision.cpp`): o `VisionEncoder::load()`
+  recusa `qwen2vl_merger`/`qwen2vl`/`qwen3vl_merger`/`qwen3vl` com a
+  mensagem do que falta (RoPE 2D, merger `mm.0/mm.2`, arch
+  `qwen2vl` com mRoPE, §22.5) — e o `describe` a exibe e sai com
+  código 2, sem inventar descrição. O `main.cpp` não foi tocado.
+- **Testes novos** (`tests/teste_unidade.cpp`, `teste_qwen2vl()`):
+  validador aceita o `qwen2vl_merger` sintético e recusa o
+  inválido; encoder recusa com a mensagem específica (contém
+  "Qwen2/3-VL", "RoPE 2D", "merger", "22.5"); `create_backend("qwen2")`
+  anuncia `supports_forward_embd()`; e, com o modelo real,
+  `forward(token) == forward_embd(embedding do token)` com
+  `max |dlogit| = 0`, e os três marcadores de visão agrupam num
+  token só no `encode()`.
+
+#### 22.5.6 Verificação (2026-12-06, nesta VM)
+
+- Build: `cmake --build build` — 0 erros, 0 warnings.
+- Testes: `./build/luna_testes` — **878 checks, 0 falhas** (eram
+  850; +28 no novo `teste_qwen2vl`).
+- Real (`describe` com Qwen2.5-0.5B-Instruct real + mmproj sintético
+  `qwen2vl_merger` `--llm-hidden 896` + PPM 16x16 vermelha):
+  LLM carrega, mmproj valida OK ("COMPATIVEL" no papel), e o
+  `describe` recusa no encoder com a mensagem específica, **exit 2**.
+- Regressão: `describe` LFM2 sintético continua funcionando (exit 0,
+  64 tokens de imagem, texto gerado); `run` Qwen2.5-0.5B em português
+  continua OK ("Recursão é um conceito usado para repetir partes de
+  uma expressão ou sequência até...").
+- Qualidade com modelo real: não testada aqui — não há visão
+  Qwen2-VL neste build, e o mmproj real só existe no telefone do
+  usuário. Nada nesta frente afirma o contrário.
+- Não publicado no GitHub; versão 2.0.0 carimbada (frente 4).
+
+### 22.6 API compatível com OpenAI + embeddings via HTTP (frente 1)
+
+O servidor agora fala o protocolo da OpenAI — qualquer cliente
+OpenAI (SDK, `curl`, ferramentas de chat) usa o modelo local sem
+adaptador. Nada do `/api/*` mudou: os endpoints antigos respondem
+exatamente como antes, e a página web não precisou de mudança.
+
+#### 22.6.1 O que mudou
+
+- **`GET /v1/models` (`src/httpserver.cpp`).** Lista os modelos
+  rodáveis no formato OpenAI:
+  `{"object":"list","data":[{"id":"<arquivo.gguf>","object":"model",
+  "created":<mtime>,"owned_by":"luna-lite"}]}`. O `id` é o nome do
+  arquivo (é o que o luna resolve); mmproj e arquivo quebrado ficam
+  de fora. Funciona sem modelo carregado.
+- **`POST /v1/chat/completions`.** Corpo OpenAI (`model`,
+  `messages`, `temperature`, `max_tokens`, `stream`). Sem stream,
+  responde `chat.completion` com `choices[0].message`,
+  `finish_reason:"stop"` e `usage` com tokens contados de verdade
+  (abaixo). Com `stream:true`, responde SSE (`text/event-stream`):
+  um chunk inicial com `delta.role`, um chunk por token com
+  `delta.content`, um chunk final com `finish_reason:"stop"` e
+  `data: [DONE]` — reutiliza o callback por token do motor, igual
+  ao `/api/generate`. `temperature`/`max_tokens` têm os mesmos tetos
+  do `/api/generate` (0–2, 1–4096); campos desconhecidos são
+  ignorados.
+- **`POST /v1/embeddings`.** `{"model":"...","input":"texto" ou
+  ["t1","t2"]}` → `{"object":"list","data":[{"object":"embedding",
+  "index":i,"embedding":[...]}],"model":"...","usage":
+  {"prompt_tokens":N,"total_tokens":N}}`. Reutiliza `embed_text`
+  (pooling `last`, no máximo 128 tokens por texto, como o `luna
+  embed` do CLI; texto maior é cortado — o `embed_text` avisa em
+  stderr). Vetor serializado com `%.9g` (com `%.6g` o cosseno entre
+  dois embeddings iguais saía 0.999999 em vez de 1).
+- **`POST /api/embed`.** O mesmo embedding no formato simples do
+  luna: `{"text":"...","model":"...?"}` →
+  `{"ok":true,"dim":896,"model":"...","embedding":[...]}` — é o
+  `luna embed` via HTTP.
+- **`model` nos endpoints OpenAI.** Vazio = usa o carregado; outro
+  modelo rodável = troca como o `/api/model` faz (e limpa a conversa
+  da sessão web, como ele); se já é o carregado, não recarrega nem
+  limpa nada. Inexistente/ambíguo → 404 `model_not_found`; arquivo
+  inválido → 400; sem modelo carregado e sem `model` → 503
+  `model_not_loaded`. Tudo no formato
+  `{"error":{"message","type","code"}}`.
+- **`include/luna/jsonlite.h`.** O parser mínimo não servia para o
+  array `messages`: ganhou `parse_string` (escapes, `\u`, surrogate
+  pairs), `skip_value`, `find_top_key` (busca a chave no objeto de
+  nível 0 andando valor por valor — um `find` cru acharia
+  `"messages": ...` dentro do texto de uma mensagem) e, em cima
+  deles, `get_messages` (pares role/content; `content` pode ser
+  string ou array de partes `[{"type":"text","text":...}]`, e
+  `content:null` vira vazio) e `get_string_array` (string única ou
+  array — o `input` do embeddings). `get_string`/`get_number`/
+  `get_bool`/`get_float_array` passaram a usar o mesmo
+  `find_top_key`: para os corpos planos que o luna lê (linhas do
+  `memories.jsonl`, corpos de POST), o valor devolvido é o mesmo de
+  antes; só muda o caso patológico em que a chave aparecia dentro de
+  uma string anterior.
+- **Refatoração do `/api/model` (`src/httpserver.cpp`).** A
+  resolução+validação virou `resolve_model_for_switch()` e a carga
+  virou `load_model_into_server()`, compartilhadas com os endpoints
+  OpenAI — as respostas do `/api/model` continuam idênticas
+  (400/404 com `candidates`/422/503/`ok:true`).
+- **`src/engine.cpp`: nada.** Nenhuma linha do motor foi tocada.
+
+#### 22.6.2 Decisões de desenho
+
+- **Stateless (opção (a)).** A API OpenAI é stateless por
+  requisição: o contexto é montado a partir do `messages` enviado
+  (pares user/assistant anteriores viram turnos sintéticos; a última
+  mensagem de usuário é o prompt), sem tocar na sessão persistida do
+  servidor. O `chat_reply` grava o turno na sessão e no cérebro, por
+  isso durante a chamada a sessão fica vazia (`session=""`) e o
+  cérebro fica nulo — nada é persistido — e o estado da sessão web é
+  restaurado depois. Comprovado no teste: depois das chamadas
+  OpenAI, o `/api/history` não contém os prompts enviados.
+  Consequências honestas: **sem recall do cérebro nestas rotas** (o
+  recall precisaria do cérebro ligado durante o `chat_reply`, e ele
+  gravaria o episódio) e **o contexto em cache da sessão web é
+  invalidado** — o próximo turno web reprocessa a janela inteira (o
+  KV do backend ficou com o contexto sintético). A página web
+  (`/api/generate`) continua com recall, sessão e cérebro.
+- **System do cliente vira prefixo.** O motor não troca o system
+  prompt por requisição (o `sys_text` é fixo por modelo). As
+  mensagens `system` (e `developer`) são concatenadas e viram o
+  prefixo `"[Sistema]\n<texto>\n\n"` na PRIMEIRA mensagem de usuário
+  do contexto montado. Mensagem `assistant` sem user anterior e
+  `assistant` depois da última de usuário são ignoradas.
+- **`usage.prompt_tokens` é medido, não estimado.** No primeiro
+  token gerado, `cached_pos - n_so_far` é exatamente o tamanho do
+  prompt que foi para o prefill (o callback roda depois do forward
+  daquele token). Só quando NENHUM token é gerado (o modelo para no
+  primeiro token) usa-se o fallback `prompt_tokens_after_reply`,
+  que desconta de `tokens_seen` o token de parada e o `"\n"` que o
+  motor anexa depois de `<|im_end|>` — sem o desconto, o
+  `prompt_tokens` sairia 1–2 tokens maior que o real. Verificado à
+  mão: prompt multi-turno no MiniGPT deu 48 tokens, igual à contagem
+  manual dos caracteres (tokenizer por caractere).
+- **Embeddings sujam o KV cache (§22.2, mesmo efeito).** O
+  `embed_tokens` dá `reset()` no backend: depois de embutir, o
+  servidor marca `initialized=false` (e limpa `tokens_seen`) para o
+  próximo turno reprocessar a janela — senão a geração leria K/V do
+  embedding no lugar da conversa. Testado: `/api/generate` depois de
+  `/api/embed` continua funcionando.
+
+#### 22.6.3 Limites honestos
+
+- **Sem autenticação e sem HTTPS** — como o resto do servidor; a
+  autenticação por senha/token vem na próxima frente. Qualquer pessoa
+  na mesma rede pode usar a API OpenAI.
+- **O `system` do cliente não é um system prompt de verdade:** é um
+  prefixo na mensagem de usuário. Num modelo pequeno ele pode ser
+  ignorado ou pesar no contexto (no MiniGPT, ctx 128, o prefixo come
+  parte da janela).
+- **Sem recall, sem memória entre requisições:** cada chamada é
+  independente; quem quiser conversa contínua manda o `messages`
+  inteiro toda vez (como manda o protocolo OpenAI).
+- **Trocar de modelo pela API limpa a conversa web** (mesma regra do
+  `/api/model`). E cada requisição OpenAI invalida o cache da sessão
+  web (próximo turno reprocessa a janela).
+- **Sem `tools`/`function calling`, sem `response_format` JSON, sem
+  `logprobs`, sem `n>1`:** campos desconhecidos são ignorados, não
+  recusados. `finish_reason` é sempre `"stop"` (o motor só para por
+  EOS/marcador ou por `max_tokens`; não há distinção de `"length"`).
+- **Embeddings são de modelo generativo** (ver §20): a qualidade
+  semântica é limitada, os cossenos são inflados e o `usage` conta os
+  tokens cortados em 128 por texto.
+
+#### 22.6.4 Verificação (2026-12-06, nesta VM)
+
+- Build: `cmake --build build` — 0 erros, 0 warnings.
+- Testes: `./build/luna_testes` — **965 checks, 0 falhas** (eram
+  878; +87: `teste_jsonlite_openai` e a extensão do
+  `teste_httpserver`, incluindo servidor sem modelo via `fork()`
+  para o 503, stream SSE com conteúdo igual ao sem stream em temp 0,
+  e regressão de `/api/generate` depois de embedding).
+- Real com o modelo de teste (`mini-gpt-teste`, pesos aleatórios —
+  o texto gerado é lixo, como esperado) e com o Qwen2.5-0.5B real:
+  - `GET /v1/models` → `{"object":"list","data":[{"id":
+    "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",...},{"id":
+    "mini-gpt-teste.gguf",...}]}`.
+  - `POST /v1/chat/completions` (Qwen, system + histórico, temp 0)
+    → resposta certa em português (exemplo de recursão em Python),
+    `usage: {prompt_tokens: 163, completion_tokens: 67,
+    total_tokens: 230}`.
+  - Com `stream:true` → `data: {"delta":{"content":"Ol"}}`,
+    `"á"`, `" Mundo"`, `"!"`, chunk final `finish_reason:"stop"` e
+    `data: [DONE]`.
+  - `POST /v1/embeddings` (Qwen, 2 textos) → dims `[896, 896]`,
+    `usage: {prompt_tokens: 15}`; `/api/embed` (MiniGPT) → `dim:
+    384`, mesmo vetor que o `/v1/embeddings`.
+  - Erros: `messages:[]` → 400; modelo inexistente → 404
+    `model_not_found`; sem modelo → 503 `model_not_loaded`
+    (servidor sem modelo via `fork()` no teste).
+  - Troca de modelo pela API (Qwen → mini → Qwen) OK; página web,
+    `/api/identity` e `/api/generate` continuam OK depois de tudo.
+- Não publicado no GitHub; versão 2.0.0 carimbada (frente 4).
+
+### 22.7 Saída estruturada (JSON) — frente 3
+
+O modo JSON é para quem usa o luna como peça de outro programa
+(automação, outro agente, app): em vez de texto livre, a resposta é
+só um objeto JSON, e o servidor garante a forma antes de afirmar que
+é JSON. Quem pede é o cliente — sem `--json` / sem `response_format`,
+tudo funciona exatamente como antes.
+
+#### 22.7.1 O que mudou
+
+- **Validador + rastreador (`include/luna/jsonval.h`, novo).**
+  `json_is_valid()` é um validador estrito (um valor JSON + só
+  espaços em volta): objeto fechado, string fechada, sem vírgula a
+  mais, sem texto fora do objeto, número na gramática do JSON,
+  escapes só os permitidos. `JsonTracker` acompanha a geração token
+  a token: saldo de `{`/`}` e `[`/`]` fora de strings (com escapes),
+  para no primeiro fechamento que zera o saldo depois de ter aberto
+  ao menos um objeto, e descarta o texto antes do primeiro `{` (ex:
+  "Aqui está o JSON:"). O rastreador para no saldo zero mas NÃO
+  garante validade (ex: `{"a":]}` zera o saldo e é inválido) — a
+  autoridade final é sempre o validador sobre o texto extraído.
+- **Motor (`src/engine.cpp`, `include/luna/engine.h`).**
+  `ChatState` ganhou `json_mode` e `json_ok`. Com `json_mode`
+  ligado, o `chat_reply` só emite (stdout, callback de token) os
+  bytes do objeto — o preâmbulo nunca chega ao stream nem à saída —
+  e para a geração no `}` que fecha o objeto, mesmo que ainda haja
+  `max_tokens`. Depois, valida: se o objeto passou,
+  `json_ok = true` e a resposta é só o JSON; se a geração acabou
+  (`max_tokens`, parada do modelo, fim do contexto) sem JSON válido,
+  `json_ok = false` e a resposta é o texto parcial cru, para
+  depuração — nunca um JSON quebrado apresentado como válido. O
+  `strip_think` não roda no modo JSON: um `<think>...</think>`
+  dentro de um valor string do JSON seria apagado por ele (o
+  pensamento mora no preâmbulo, que o rastreador já descarta).
+- **CLI (`src/main.cpp`).** Flag `--json` no `run`, `chat` e `serve`
+  (entra no `Opts`, vai para `ChatState` via `attach_brain`). No
+  `run`, o stdout é só o JSON final (sem stream ao vivo) ou, sem
+  JSON válido, nada no stdout + erro claro no stderr + saída 1;
+  com `--out`, o JSON vai para o arquivo e nada é escrito quando
+  falha. No `chat`, `/json on|off` liga/desliga no meio da conversa
+  (e `/help` e o banner listam o comando); quando falha, o chat
+  mostra `[aviso]` depois da resposta parcial. No `serve`, a flag
+  vira o modo padrão do servidor (o `run_http_server` ganhou o
+  parâmetro `json_mode`, com padrão `false` — as chamadas antigas
+  continuam compilando).
+- **API OpenAI (`src/httpserver.cpp`).** `/v1/chat/completions`
+  aceita `"response_format":{"type":"json_object"}` (só JSON válido
+  em `message.content`) e `{"type":"text"}` (comportamento atual);
+  ausente, vale o padrão do servidor. `type` desconhecido (ex:
+  `json_schema` — o luna não valida contra schema) é erro 400 com
+  mensagem clara, não ignorado em silêncio. Sem JSON válido, a
+  resposta traz `finish_reason:"length"` quando os tokens acabaram
+  (ou `"stop"` quando o modelo parou sozinho antes de fechar o
+  objeto) **e** um campo `"warning"` explicando que o conteúdo é
+  parcial e não é JSON válido — o texto parcial continua em
+  `content`, para depuração, marcado. No stream, os deltas são só
+  bytes do JSON (o preâmbulo não é enviado) e o chunk final traz o
+  `finish_reason` e o `"warning"`: **no stream, a garantia de JSON
+  válido só vale no chunk final** — os deltas intermediários podem
+  ser um JSON ainda incompleto.
+- **API do luna (`src/httpserver.cpp`).** `/api/generate` aceita
+  `"json":true` no corpo (lido com `json::get_bool`, no nível 0:
+  um `"json": true` dentro do texto do prompt não vira parâmetro);
+  ausente, vale o padrão do servidor; `"json":false` desliga por
+  requisição. O `done` ganha `"json_ok":true|false` e, quando falso,
+  `"error":"resposta nao e um JSON valido: ..."` (o texto parcial
+  vai no campo `text`). Sem `"json"` na requisição e sem `--json` no
+  serve, o `done` não traz esses campos (formato de antes). O modo
+  JSON de cada requisição não vaza para as próximas: os handlers
+  salvam o padrão do servidor, usam o da requisição e restauram.
+- **Página web (`src/httpserver.cpp`, HTML embutido).** Controle
+  "JSON" (checkbox) na barra de controles: marcado, manda
+  `"json":true` no `/api/generate`; desmarcado, não manda o campo
+  e vale o padrão do servidor. Quando o `done` traz
+  `json_ok:true`, a resposta é mostrada como bloco de código (com
+  rótulo `json` e botão copiar); quando `json_ok:false`, a página
+  mostra o erro do servidor no status e o texto parcial como texto
+  comum. O rodapé da resposta indica "JSON válido" ou
+  "JSON inválido".
+
+#### 22.7.2 Limites honestos
+
+- **O modo JSON depende do modelo cooperar.** O validador garante
+  FORMA, não conteúdo ou semântica: `{"nome": 123}` é JSON válido
+  mesmo que o chamador esperasse uma string — e o Qwen2.5-0.5B, no
+  teste positivo, devolveu `{"nome":"Ana","idade":"30"}` (idade
+  como string, não número) para um pedido que sugeria número. Quem
+  precisa de tipos certos tem que validar o conteúdo do lado do
+  cliente (ou pedir o campo com o tipo no prompt). Modelo sem
+  treino de instrução, ou com `max_tokens` curto demais para o
+  objeto, não forma JSON — e o luna diz isso em vez de inventar.
+- **O modelo de teste (`mini-gpt-teste`, pesos aleatórios) NUNCA
+  forma JSON.** Todo E2E positivo precisa de um modelo instruct de
+  verdade (Qwen2.5-0.5B usado aqui); com o modelo de teste só o
+  caminho negativo é testável (e é testado).
+- **No stream, a garantia só vale no fim.** Os deltas do
+  `/v1/chat/completions` com stream e do `/api/generate` saem
+  durante a geração, antes da validação; um cliente que for
+  parseando delta a delta pode ver JSON incompleto — ou, se o
+  modelo nunca emitir `{`, nenhum delta de conteúdo. Só o chunk
+  final (`finish_reason` + `warning`) e o `done` (`json_ok`) dizem
+  se o JSON é válido.
+- **Só o primeiro objeto conta.** Se o modelo emitir JSON válido e
+  depois continuar falando, a geração para no primeiro objeto e o
+  resto é descartado. Se o primeiro fechamento que zera o saldo
+  for inválido (ex: `{"a":]}`), o motor para ali e reporta falha —
+  não continua procurando um segundo objeto.
+- **Sem schema.** `response_format` aceita só `json_object` e
+  `text`: não há validação de campos obrigatórios nem de tipos.
+  `json_schema` é recusado com 400.
+- **O `finish_reason` sem JSON continua `"stop"`** (o de antes,
+  frente 1): a distinção `"length"` só existe no caminho JSON, para
+  não mudar o comportamento de quem já usa a API sem
+  `response_format`.
+
+#### 22.7.3 Verificação (2026-12-06, nesta VM)
+
+- Build: `cmake --build build` — 0 erros, 0 warnings.
+- Testes: `./build/luna_testes` — **1068 checks, 0 falhas** (eram
+  965; +103: `teste_jsonval` — validador e rastreador —, a extensão
+  do `teste_httpserver` e o `teste_cli_json`).
+- Negativo com o modelo de teste (determinístico, temp 0):
+  - `POST /v1/chat/completions` com `response_format
+    {"type":"json_object"}`, prompt `"ola"`, `max_tokens:16` →
+    `finish_reason:"length"`, `warning` presente,
+    `content:"VVqÃÃbbàB0AA(??A"` (lixo do modelo aleatório, não é
+    JSON válido). Com `{"type":"text"}` → `"stop"`, sem warning.
+    Com `{"type":"json_schema"}` → 400.
+  - Com `stream:true` + `json_object` → chunk final
+    `finish_reason:"length"` + `"warning"`, `data: [DONE]`.
+  - `POST /api/generate` com `"json":true` → `done` com
+    `"json_ok":false` + `"error":"resposta nao e um JSON valido:
+    ..."`; sem `"json"` → `done` sem `json_ok` (regressão).
+  - `luna run models/mini-gpt-teste.gguf "ola" --json --max 16
+    --temp 0 --no-brain` → saída 1, stdout vazio, stderr com o
+    erro; sem `--json` → saída 0 com texto (regressão).
+- Positivo com o Qwen2.5-0.5B-Instruct real:
+  - `luna run --json` pedindo `{"nome": ..., "idade": ...}` →
+    saída só o JSON (ver abaixo).
+  - `POST /v1/chat/completions` com `response_format
+    {"type":"json_object"}` → `{"nome":"Ana","idade":"30"}`,
+    `finish_reason:"stop"`, sem `warning`.
+  - `POST /api/generate` com `"json":true` → `done` com
+    `"json_ok":true` e texto JSON válido.
+- Não publicado no GitHub; versão 2.0.0 carimbada (frente 4).
+
+### 22.8 Autenticação por token no servidor + carimbo da 2.0.0 (frente 4)
+
+#### 22.8.1 O que mudou
+
+- **Token no `serve` (`src/main.cpp`, `src/httpserver.cpp`,
+  `include/luna/httpserver.h`).** Flag `--token <valor>` no `serve`
+  (entra no `Opts`, com `token_given` para distinguir `--token ""`
+  de "sem `--token`") e variável de ambiente `LUNA_TOKEN`.
+  Precedência: flag > env. `--token ""` explícito desliga a
+  autenticação (a env não é consultada) e avisa em stderr. O
+  `run_http_server` ganhou o parâmetro `auth_token` no fim (padrão
+  `""` — as chamadas antigas continuam compilando); a frente 1
+  preservou a assinatura de propósito para esta frente.
+- **Toda requisição exige o token (`src/httpserver.cpp`).** Com
+  token configurado, página `/`, `/api/*` e `/v1/*` precisam do
+  header `Authorization: Bearer <token>`; sem ele ou com o token
+  errado, `401 Unauthorized` com corpo JSON fixo
+  `{"error":"token invalido ou ausente"}` e header
+  `WWW-Authenticate: Bearer`. `OPTIONS` não exige token (preflight
+  de CORS). Para isso, o `read_request` passou a guardar o header
+  `Authorization` (antes só guardava o `Content-Length`), e o
+  `send_response` ganhou headers extras opcionais. A comparação é
+  em tempo constante (`token_equal`: tamanho e bytes com XOR
+  acumulado — um `==` direto vazaria, pelo tempo, quantos bytes
+  iniciais batem). O esquema `Bearer` não diferencia
+  maiúscula/minúscula.
+- **O token nunca é impresso.** Nem no log da subida, nem nas
+  respostas de erro (o corpo do 401 é fixo), nem no stdout/stderr
+  do servidor. O teste de CLI confere isso no arquivo de stderr
+  de um `serve` real.
+- **Página web (`src/httpserver.cpp`, HTML embutido).** Quando o
+  servidor exige token, a página mostra um campo de senha discreto
+  no topo (e o abre sozinha num 401, com a mensagem "este servidor
+  pede um token"); o token é guardado só no `sessionStorage` do
+  navegador — some ao fechar a aba — e nunca em `localStorage`, e
+  é enviado como `Authorization: Bearer` em TODOS os `fetch()` (a
+  página passou a chamar tudo por um `apiFetch` que anexa o header
+  e mostra o campo num 401). Quando o servidor NÃO exige token, a
+  página é exatamente a de antes (sem campo aparecendo). O servidor
+  decide qual página servir substituindo dois marcadores na hora
+  (`__AUTH_REQUIRED__` → `true`/`false` e `__AUTH_FOOTER__`): com
+  token, o rodapé diz que o acesso é protegido por token e lembra
+  que não há HTTPS; sem token, mantém o aviso de antes.
+- **Sem token, comportamento de antes + aviso visível.** O servidor
+  imprime no stderr da subida `[aviso] servidor sem autenticacao:
+  qualquer pessoa na mesma rede pode usar. proteja com --token
+  <valor> ou LUNA_TOKEN=<valor>.` (antes não havia aviso no stderr,
+  só no rodapé da página). Com token, a subida imprime que a
+  autenticação está ligada e que não há HTTPS — sem o valor do token.
+- **Ajuda e versão (`src/main.cpp`).** O `usage()` lista
+  `--token VALOR` no `serve`, explica flag/env/precedência e o
+  limite do HTTP sem TLS, e `LUNA_TOKEN` entrou na lista de
+  variáveis de ambiente. `--version` imprime
+  `luna-lite 2.0.0 (C++20, sem dependencias de ML)`, e o cabeçalho
+  do `README.md` apresenta a 2.0.0 (mantendo as menções às versões
+  anteriores). O §22 foi revisado como documentação consolidada da
+  2.0.0 (mapa das frentes + limites honestos no início).
+
+#### 22.8.2 Limites honestos
+
+- **Token não é HTTPS.** Numa rede local sem TLS, o token viaja em
+  texto puro e pode ser visto por quem estiver na rede (ex: outro
+  aparelho com captura de pacotes). O token protege contra uso
+  casual — alguém abrindo a página ou chamando a API sem saber o
+  token — não contra interceptação. Só use em rede que você
+  confia; para expor fora da rede local, ponha um proxy reverso
+  com TLS e autenticação na frente.
+- **Um token só, sem expiração nem por-usuário.** É um segredo
+  compartilhado: quem tem o token usa tudo (página, API, troca de
+  modelo, cérebro). Não há revogação sem reiniciar o servidor com
+  outro token, nem registro de quem usou.
+- **O token vive na linha de comando e no ambiente.** Quem roda
+  `ps` no mesmo aparelho pode ver o `--token` na linha de comando;
+  prefira `LUNA_TOKEN` (ou um arquivo lido pelo shell) quando o
+  aparelho é compartilhado. O `serve` nunca imprime o token, mas a
+  shell que o chamou pode guardá-lo no histórico.
+- **Sem token, continua aberto.** O padrão sem `--token` nem
+  `LUNA_TOKEN` é o servidor aberto de antes — com o aviso no
+  rodapé e no stderr. A autenticação é opt-in, não opt-out.
+- **O 401 não diz se o token existe.** Resposta idêntica com
+  header ausente ou errado (mesmo corpo, mesmo status): não vaza
+  se o servidor tem token nem qual é.
+
+#### 22.8.3 Verificação (2026-12-06, nesta VM)
+
+- Build: `cmake --build build` — 0 erros, 0 warnings.
+- Testes: `./build/luna_testes` — **1113 checks, 0 falhas** (eram
+  1068; +45: `http_get_h`/`http_post_h`/`http_options`, o bloco de
+  auth no `teste_httpserver` e o novo `teste_cli_auth`).
+- Armadilha encontrada no caminho: a primeira versão do teste
+  subia o servidor com token num filho `fork()` — e o generate
+  travava para sempre (o cliente recebia só os headers 200, sem
+  token nenhum; depois, tudo que precisava do `g_mutex` travava
+  junto, e só o 401 final, que não usa o mutex, passava). Causa:
+  o `global_pool()` do motor é um `static ThreadPool` — os testes
+  anteriores já o tinham criado no processo pai, e o filho do
+  `fork()` herdou o pool sem as threads trabalhadoras (o fork só
+  copia a thread que chama): o `parallel_for` espera por
+  `remaining == 0`, que nunca chega. Reproduzido isolado
+  (`/tmp/repro_fork.cpp`: `curl` no generate dá timeout 28) e
+  corrigido no teste: o servidor com token roda numa thread, como
+  os servidores principais do `teste_httpserver` — nunca num fork
+  depois que o pool já foi usado. O filho sem modelo (`fork()`)
+  continua existindo porque nunca gera (não usa o pool).
+- Unitário (`teste_httpserver`, servidor com token numa thread,
+  porta 18782, token `segredo-teste-123`):
+  - Sem header → 401, corpo `{"error":"token invalido ou
+    ausente"}`, header `WWW-Authenticate: Bearer`, corpo sem o
+    token. Header errado → 401, corpo sem o token certo.
+  - Header certo → 200 na página (com `id="tokenInput"`,
+    "protegido por token", `sessionStorage`, sem "sem autentica"
+    e sem `localStorage` para o token), `/api/identity` 200,
+    `/v1/models` 200.
+  - `OPTIONS /api/generate` sem token → 204.
+  - Regressão com o token certo: `/api/generate` 200 com `done`,
+    `/api/reset` 200, `/api/model` 200 (troca para o mesmo
+    mini-gpt-teste), `/v1/chat/completions` 200 com `choices`;
+    `/api/generate` sem token → 401.
+- CLI (`teste_cli_auth`, `serve` de verdade em background):
+  `--token` (401/401/200 + stderr/stdout sem o token), `LUNA_TOKEN`
+  sem flag (o token da env vale), precedência flag > env
+  (`--token token-certo` vence `LUNA_TOKEN=token-errado`), e
+  `--token ""` = sem autenticação (página 200 com o aviso de
+  antes).
+- Real (`luna serve -m Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --port
+  18797 --no-brain --token verif-2.0.0-token`):
+  - `curl` sem token → 401 `{"error":"token invalido ou
+    ausente"}` + `WWW-Authenticate: Bearer`.
+  - `curl` com token errado → 401 (idêntico).
+  - `curl` com o token certo → página 200;
+    `POST /api/generate` ("o que e recursao? responda em uma
+    frase.", `max_tokens:60`, `temp:0`) → stream real, 50 tokens
+    em 10.9s (4.58 tok/s): "Recursão é um conceito matemático
+    usado para repetir a mesma operação ou sequência de passos até
+    obter o resultado final, geralmente com base na estrutura da
+    função definida (Lembrancas relevantes).";
+    `POST /v1/chat/completions` ("diga apenas: ola mundo") →
+    `{"content":"Olá Mundo!","finish_reason":"stop","usage":
+    {"prompt_tokens":103,"completion_tokens":4,
+    "total_tokens":107}}`.
+  - O token não aparece no stderr do servidor (0 ocorrências).
+- Não publicado no GitHub.
