@@ -10,7 +10,6 @@ public:
     void forward(int32_t token, int pos) override;
     void forward_batch(const int32_t* tokens, int n, int start_pos) override;
     void reset() override;
-    void set_ctx_limit(int n) override;
 
     const float* logits() const override { return logits_.data(); }
     int vocab_size() const override { return cfg_.vocab_size; }
@@ -28,11 +27,6 @@ public:
     int hidden_size() const override { return cfg_.hidden_size; }
     const float* hidden_state() const override { return x_.data(); }
     void forward_no_logits(int32_t token, int pos) override { forward_core(&token, 1, pos, false); }
-
-    // Diagnóstico: bytes de KV cache realmente alocados (o antigo alocava
-    // tudo de uma vez: 448 MB no Qwen3-0.6B, mesmo com 50 tokens de conversa).
-    size_t kv_bytes() const;
-    int    kv_positions() const { return kv_cap_; }
 
 private:
     struct Config {
@@ -79,7 +73,6 @@ private:
     std::vector<std::vector<float>>    kv_chunks32_; // f32 (LUNA_KV_F16=0)
     bool   kv_f16_ = true;
     int    kv_cap_ = 0;                   // posições já alocadas
-    int    ctx_limit_ = 0;                // 0 = sem limite extra
 
     void kv_ensure(int pos);
     void kv_store(int layer, int pos, int which, const float* src, int KV);

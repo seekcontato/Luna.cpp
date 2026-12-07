@@ -37,12 +37,6 @@ public:
     }
 
     virtual void reset() = 0;
-    virtual void reset_conv() {}   // opcional: LFM2 usa
-
-    // Limita quantos tokens de contexto o backend aceita (e, portanto, quanto
-    // KV cache ele precisa reservar). Padrão: sem limite além do próprio
-    // max_seq_len().
-    virtual void set_ctx_limit(int) {}
 
     // ---- Embeddings (1.7.0): hidden state do último token processado ----
     // Depois de forward()/forward_no_logits(), o vetor hidden final (já

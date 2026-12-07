@@ -11,11 +11,6 @@ namespace luna {
 
 namespace {
 
-std::string lower_str(std::string s) {
-    for (auto& c : s) c = (char)std::tolower((unsigned char)c);
-    return s;
-}
-
 // Metadados de array de floats (ex: clip.vision.image_mean = [0.5, 0.5, 0.5]).
 bool get_float_array(const GgufFile& g, const std::string& k, std::vector<float>& out) {
     auto it = g.metadata().find(k);
@@ -85,7 +80,7 @@ const ProjectorDef* projector_defs(size_t& n_out) {
 }
 
 const ProjectorDef* find_projector(const std::string& type) {
-    std::string t = lower_str(type);
+    std::string t = lower_arch(type);
     if (t.empty()) return nullptr;
     size_t n = 0;
     const ProjectorDef* defs = projector_defs(n);
@@ -143,7 +138,7 @@ uint64_t MmprojInfo::ram_mb_estimate() const {
 }
 
 bool is_mmproj_file(const GgufFile& g) {
-    return lower_str(g.arch()) == "clip";
+    return lower_arch(g.arch()) == "clip";
 }
 
 bool load_mmproj(GgufFile& g, const std::string& path, MmprojInfo& out, std::string& err) {
@@ -161,7 +156,6 @@ bool load_mmproj(GgufFile& g, const std::string& path, MmprojInfo& out, std::str
     out.projector_type = g.get_str("clip.projector_type", "");
     out.has_vision_encoder = get_bool_meta(g, "clip.has_vision_encoder", false);
     out.has_text_encoder = get_bool_meta(g, "clip.has_text_encoder", false);
-    out.has_llava_projector = get_bool_meta(g, "clip.has_llava_projector", false);
 
     auto& v = out.vision;
     v.block_count = (int)g.get_int("clip.vision.block_count", 0);

@@ -71,7 +71,6 @@ struct MmprojInfo {
     std::string llm_family;      // família de LLM esperada ("" = não dá pra saber)
     bool has_vision_encoder = false;
     bool has_text_encoder = false;
-    bool has_llava_projector = false;
     // Norma de entrada do projetor (mm.input_norm.weight): OPCIONAL
     // (1.5.3). O mmproj oficial do LFM2.5-VL-450M não tem esse tensor
     // (só mm.1/mm.2) e o encoder pula a normalização nesse caso, como

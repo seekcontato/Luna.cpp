@@ -217,36 +217,4 @@ std::string GgufFile::get_str(const std::string& k, const std::string& d) const 
     return d;
 }
 
-void GgufFile::dump() const {
-    std::printf("=== GGUF ===\n");
-    std::printf("arquitetura : %s\n", arch_.c_str());
-    std::printf("tamanho     : %.1f MB\n", mmap_size_/(1024.0*1024.0));
-    std::printf("tensores    : %zu\n", tensors_.size());
-    std::printf("metadados   : %zu\n\n", meta_.size());
-
-    int cnt[64] = {0};
-    for (auto& t : tensors_) cnt[(int)t.type]++;
-    std::printf("--- quantizacao ---\n");
-    for (int i = 0; i < 64; ++i)
-        if (cnt[i]) std::printf("  tipo %-3d : %d\n", i, cnt[i]);
-
-    std::printf("\n--- chaves ---\n");
-    auto pi = [&](const char* k) {
-        int64_t v = get_int(k, INT64_MIN);
-        if (v != INT64_MIN) std::printf("  %-42s = %lld\n", k, (long long)v);
-    };
-    auto pf = [&](const char* k) {
-        float v = get_float(k, -1.f);
-        if (v >= 0.f) std::printf("  %-42s = %g\n", k, v);
-    };
-    std::string a = arch_;
-    pi((a + ".block_count").c_str());
-    pi((a + ".attention.head_count").c_str());
-    pi((a + ".attention.head_count_kv").c_str());
-    pi((a + ".embedding_length").c_str());
-    pi((a + ".feed_forward_length").c_str());
-    pf((a + ".attention.layer_norm_rms_epsilon").c_str());
-    pf((a + ".rope.freq_base").c_str());
-}
-
 }

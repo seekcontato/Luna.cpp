@@ -1,9 +1,12 @@
 # luna-lite
 
-> Versão 1.8.0 — chat web novo no servidor: seletor de modelo,
-> temperatura e máximo de tokens, parar/regenerar/copiar, markdown
-> com blocos de código, troca de sessão e tema claro/escuro, tudo
-> embutido e sem internet. Ver [MELHORIAS.md](MELHORIAS.md) §21.
+> Versão 1.8.1 — limpeza de código morto (auditoria): removidos
+> `crc32_png`, `kv_bytes`/`kv_positions`, ganchos `set_ctx_limit` e
+> `reset_conv`, `GgufFile::dump`, `json_get_number` duplicada, campos
+> `has_llava_projector`/`info_`/`ctx_limit_` sem uso, 10 includes
+> mortos e `parse_opts` sem uso em `bench`/`verify`/`about`.
+> Ver [MELHORIAS.md](MELHORIAS.md) §22. Nenhuma funcionalidade muda.
+> A 1.8.0 continua documentada lá (§21): chat web novo no servidor.
 > A 1.7.0 continua documentada lá (§20): embeddings e busca
 > semântica no cérebro. A 1.6.2 continua documentada lá (§19):
 > GPU corrigida (1 submit por forward, GEMV sem `shared`,
@@ -799,12 +802,11 @@ src/
   main.cpp          CLI: run, chat, auto, scan/procurar, serve, about, brain, sessions, models, inspect, dump, tokenize, validate, mmproj, describe, gpu, embed, similaridade
   backends/<nome>/  um backend por arquitetura (forward pass escalar)
 shaders/
-  gemm.comp         compute shader Vulkan do matmul (F32 e Q4_K)
+  gemv.comp         compute shader Vulkan do matmul (F32 e Q4_K)
 cmake/
   spv_to_header.cmake  embute o SPIR-V do shader no binario (build com Vulkan)
 tools/
   gerar_gguf_teste.py              GGUF GPT-2 mínimo do MiniGPT (pesos aleatórios, sem torch)
-  gerar_mmproj_teste.py            mmproj GGUF sintético pequeno (pesos zerados, só p/ validar)
   exportar_minigpt_para_gguf.py   exporta o .pt treinado para GGUF, com validação do tokenizer
 tests/
   teste_unidade.cpp   testes unitários (ver "Testes" acima)

@@ -183,10 +183,6 @@ void Lfm2Backend::reset() {
     std::fill(conv_state_.begin(), conv_state_.end(), 0.f);
 }
 
-void Lfm2Backend::reset_conv() {
-    std::fill(conv_state_.begin(), conv_state_.end(), 0.f);
-}
-
 void Lfm2Backend::rmsnorm(float* o, const float* x, const float* w, int n) {
     rmsnorm_simd(o, x, w, n, cfg_.rms_norm_eps);
 }

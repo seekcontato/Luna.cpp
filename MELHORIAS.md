@@ -2673,3 +2673,210 @@ Aí abre `http://localhost:8080` no navegador do celular: troca o
 modelo pelo seletor, ajusta temperatura e máximo de tokens, testa
 parar no meio da geração, regenerar e copiar a resposta. De outro
 aparelho na mesma Wi-Fi, usa `http://<ip-do-celular>:8080`.
+
+## 22. Limpeza de código morto (auditoria) — versão 1.8.1 (2026-12-07)
+
+Auditoria de código morto sobre a 1.8.0 estável: só saiu o que tinha
+prova de não-uso (busca em `include/`, `src/` e `tests/` + confirmação
+de que nenhum teste cobria o trecho). Nenhuma funcionalidade muda:
+nenhum comando, backend, quantização, recurso de visão, embedding,
+cérebro, servidor ou busca foi tocado. Só local, nada publicado.
+
+### O que foi removido (11 itens)
+
+1. **`crc32_png()`** (`src/vision.cpp`, 8 linhas) — só existia a
+   definição; o decodificador PNG nunca validou CRC (o `be32()` ao
+   lado continua, usado na leitura dos chunks).
+2. **`Qwen3Backend::kv_bytes()`** (`include/luna/qwen3.h` +
+   `src/backends/qwen3/qwen3_backend.cpp`, 6 linhas + comentário) —
+   só declaração + definição, zero chamadas. O KV cache em blocos
+   (`kv_ensure()`/`kv_cap_`) não muda.
+3. **`Qwen3Backend::kv_positions()`** (`include/luna/qwen3.h`,
+   1 linha) — só a declaração inline, zero chamadas. `kv_cap_`
+   continua vivo (usado por `kv_ensure()`).
+4. **Gancho `set_ctx_limit` inteiro** (`include/luna/backend.h`
+   virtual + comentário, `include/luna/qwen3.h` override,
+   `src/backends/qwen3/qwen3_backend.cpp` definição,
+   `include/luna/qwen3.h` membro `ctx_limit_`, 7 linhas) — o membro
+   só era escrito, nunca lido; nenhum outro backend implementava o
+   gancho.
+5. **Campo `MmprojInfo::has_llava_projector`** (`include/luna/mmproj.h`
+   + `src/mmproj.cpp`, 2 linhas) — nunca lido; `mmproj_report()` não
+   o imprimia. O vizinho `has_text_encoder` É lido e fica.
+6. **Campo `VisionEncoder::info_`** (`include/luna/vision.h` +
+   `src/vision.cpp`, 2 linhas) — nunca lido; `load()` já copia os
+   campos que usa direto do parâmetro `info`.
+7. **Gancho `reset_conv()` inteiro** (`include/luna/backend.h`,
+   `include/luna/lfm2.h`, `include/luna/lfm3.h`,
+   `src/backends/lfm2/lfm2_backend.cpp`,
+   `src/backends/lfm3/lfm3_backend.cpp`, 9 linhas) — zero chamadas.
+   Não confundir com `reset_conversation()` (outra função, viva).
+   O `reset()` de LFM2/LFM3 já zera `conv_state_`.
+8. **`GgufFile::dump()`** (`include/luna/gguf.h` +
+   `src/gguf.cpp`, 31 linhas) — nunca chamado: o comando
+   `luna dump` (vivo) reimplementa a listagem inline em `cmd_dump`
+   (`src/main.cpp`).
+9. **`json_get_number()` duplicada** (`src/httpserver.cpp`,
+   12 linhas) — idêntica a `luna::json::get_number`
+   (`include/luna/jsonlite.h`). Os 2 chamadores passaram a usar
+   `json::get_number`. `json_get_bool` NÃO tem equivalente e fica.
+10. **Includes mortos (10 linhas)** — reconfirmado antes de remover
+    que nenhum símbolo do header era usado no arquivo:
+    `src/httpserver.cpp` (`<atomic>`, `<csignal>`),
+    `src/pool.cpp` (`<cstring>`), `src/brain.cpp` (`<cstring>`),
+    `src/vision.cpp` (`<cstdio>`), `src/tokenizer.cpp` (`<cctype>`,
+    `<cstring>`), `src/sysinfo.cpp` (`<cstring>`,
+    `<sstream>`), `src/backends/qwen2/qwen2_backend.cpp`
+    (`<stdexcept>`). `<cstdio>` fica em `tokenizer.cpp` e
+    `sysinfo.cpp` (usado: `fprintf`/`snprintf`/`sscanf`).
+    **Correção da auditoria:** `<mutex>` em `src/tokenizer.cpp`
+    NÃO era morto — o arquivo usa `std::once_flag`/`std::call_once`
+    (linhas 14 e 17); a remoção quebrou o build e o include foi
+    restaurado. Por isso são 10 includes removidos, não 11.
+11. **`Opts o;` + `parse_opts(...)` sem uso** (`src/main.cpp`,
+    5 linhas) — em `cmd_bench` e `cmd_verify` saíram as 2 linhas de
+    cada; em `cmd_about` saiu só o `parse_opts` porque `o` É usado
+    por `attach_brain(S, o)` (defaults: cérebro ligado, temp 0.7,
+    max 200). Único efeito colateral perdido nos 3 comandos: o aviso
+    de opção sem valor. O parse manual de `--text`/`--ntokens` em
+    `cmd_verify` não foi afetado.
+
+### Correção de doc junto
+
+- `README.md`: o mapa de arquivos listava `gemm.comp`, mas o arquivo
+  é `shaders/gemv.comp` desde a 1.6.2 — corrigido. As menções
+  históricas a `gemm.comp` nesta seção §17 ficam como estão (nome da
+  época).
+
+### O que foi avaliado e mantido (suspeito, decisão do usuário depois)
+
+- `tools/gerar_lfm2_teste.py` (185 linhas) — **removido a pedido do
+  Sergio em 2026-12-07** (estava aqui como "fica"; os testes
+  continuam passando sem ele — o gerador sintético de LFM2 não é
+  usado por nada no código nem no build).
+- Helpers de minúsculas (`to_lower`, `lower_str`, `lower_arch`, loop
+  inline) — **unificados na segunda varredura, abaixo** (só
+  `lower_arch` ficou; comportamento idêntico, ver prova lá).
+- Todo o resto auditado e mantido: backends (Qwen2/Qwen2.5/Qwen3,
+  LFM2/LFM3, Llama, Gemma3), as 29 quantizações, visão real
+  (LFM2.5-VL + JPEG + tiling), embeddings e busca semântica,
+  cérebro (BM25 + híbrida + sessões), servidor HTTP + chat web,
+  `scan`/`procurar`/`auto`, famílias (`luna families`), e todos os
+  comandos (`run`, `chat`, `serve`, `dump`, `validate`, `bench`,
+  `verify`, `about`, `brain`, `embed`, `describe`, `mmproj`,
+  `inspect`, `tokenize`, `models`, `sessions`, `gpu`, `families`).
+
+### Totais e verificação
+
+- Código-fonte (`include/` + `src/`): **15.228 → 15.123 linhas
+  (−105 linhas)**. Nenhum arquivo criado ou apagado (55 arquivos).
+- Testes: **792 checks, nenhum removido ou ajustado** — nenhum teste
+  cobria código removido (busca em `tests/teste_unidade.cpp` antes
+  de cada remoção).
+- `make clean` + rebuild do zero: **0 erros / 0 warnings**;
+  `./build/luna_testes`: **792/792 passaram**.
+- `./build/luna --version`: `luna-lite 1.8.1`.
+- `validate` + `run` OK com `models/mini-gpt-teste.gguf` e
+  `models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`; `scan` acha os
+  modelos; `serve` sobe e a página carrega (testado com curl).
+
+**Versão:** `luna-lite 1.8.1` (`--version`, README, esta seção).
+Não publicado no GitHub — só local, como pedido.
+
+### Segunda varredura — tirar qualquer coisa inútil (2026-12-07)
+
+A pedido do Sergio ("tirar qualquer coisa que é inútil para o
+projeto"), segunda varredura na árvore inteira (`include/`, `src/`,
+`tests/`, `tools/`, `shaders/`, raiz). Método: auditoria por
+referências — cada função definida teve suas ocorrências contadas em
+todo o código; cada campo de struct, cada `#define` e cada valor de
+enum também; cada opção do `--help` foi conferida contra o parser
+(`parse_opts` + parsers locais de cada comando); cada arquivo de
+`tools/` e `shaders/` foi conferido contra testes, CMake e docs.
+Nada foi removido por "achar" — só com prova de zero referências.
+Versão continua **1.8.1** (não muda).
+
+#### O que saiu nesta varredura (3 itens)
+
+1. `tools/gerar_mmproj_teste.py` (**214 linhas, arquivo inteiro**) —
+   gerador de mmproj GGUF sintético para validar o `luna mmproj`
+   manualmente. Prova de inutilidade: zero referências no código
+   (só aparecia no mapa de arquivos do README); os testes já
+   constroem o mmproj sintético em C++
+   (`escreve_mmproj_minimo()` em `tests/teste_unidade.cpp`, com as
+   variantes `ruim` e `sem_norm` — as mesmas do script); validar
+   mmproj real se faz com `luna mmproj` no arquivo de verdade.
+   Mesmo critério do `gerar_lfm2_teste.py`, já removido antes.
+   README atualizado (linha do mapa de arquivos retirada).
+2. `lower_str()` (`src/mmproj.cpp`, 5 linhas) — helper de
+   minúsculas em namespace anônimo, 2 usos (`find_projector()` e
+   `is_mmproj_file()`). Substituído por `lower_arch()` (inline em
+   `include/luna/backend.h`, que `mmproj.cpp` já incluía).
+3. `to_lower()` (`src/models.cpp`, 5 linhas) — mesmo helper,
+   `static`, 7 usos (extensão `.gguf`, busca por nome parcial,
+   `skip_dir_name`). Substituído por `lower_arch()`; `models.cpp`
+   ganhou `#include "luna/backend.h"` (sem ciclo: `backend.h` só
+   inclui `gguf.h`/`tokenizer.h` + stdlib).
+
+Prova de que a unificação não muda comportamento: os dois helpers
+usavam `std::tolower((unsigned char)c)` e o programa **nunca chama
+`setlocale`** (busca em todo o código), então `tolower` roda sempre
+no locale "C" — só ASCII, exatamente igual ao `lower_arch`, que
+faz a conta ASCII na mão. Entradas reais são nomes de arquivo,
+extensões, archs e tipos de projetor (ASCII); bytes ≥ 0x80 ficam
+intactos nos dois. `<cctype>` continua incluído nos dois arquivos
+(`isspace`/`isdigit` seguem em uso).
+
+#### O que foi avaliado e mantido (com motivo)
+
+- `tools/gerar_gguf_teste.py` — **fica**: gera
+  `models/mini-gpt-teste.gguf` (41 MB), que o teste do servidor
+  usa (`teste_httpserver()`); sem o script não há como recriar o
+  modelo de teste (não usa torch). Documentado no README.
+- `tools/gerar_jpeg_teste.py` — **fica**: gera
+  `tests/jpeg_fixtures.h`, incluído por `tests/teste_unidade.cpp`
+  (os pixels esperados foram conferidos contra PIL); sem o script
+  não há como regenerar a fixture.
+- `tools/exportar_minigpt_para_gguf.py` — **fica**: é o caminho do
+  MiniGPT treinado (.pt) para GGUF — objetivo aberto do projeto
+  ELBERR (retreinar, exportar, rodar no luna). Documentado no
+  README.
+- `shaders/gemv.comp` + `cmake/spv_to_header.cmake` — **ficam**:
+  usados pelo build com Vulkan (`CMakeLists.txt` compila o shader
+  para SPIR-V e embute no binário; `gpu.cpp` inclui os headers
+  gerados).
+- `.gitignore`, `models/.gitkeep` — **ficam**: padrão do repo
+  (build/, `*.gguf`, `outputs/` fora do Git).
+- Parsers de opções repetidos em `cmd_embed`/`cmd_similaridade`/
+  `cmd_brain` (`--max-tokens`, `--pooling`, `--save`) — **ficam**:
+  código vivo em três comandos diferentes; unificar exigiria
+  refatorar os parsers e não é remoção de coisa inútil.
+- Campos `ChatState.recall_k`/`recall_min_score` e
+  `SamplingParams.seed` — **ficam**: a auditoria de campos achou
+  só esses com poucas referências e os três são usados
+  (`engine.cpp:489/492`, `sampler.cpp:25`). Os demais "campos"
+  com 2 referências eram artefato do regex (linhas de código,
+  não campos).
+- Nenhuma função com zero referências fora da definição, nenhuma
+  declaração em header sem definição, nenhum `#define` ou valor
+  de enum morto, nenhum `#if 0`/TODO/FIXME, nenhuma opção do
+  `--help` sem implementação — auditoria não achou nada disso.
+
+#### Totais e verificação (segunda varredura)
+
+- Código-fonte + ferramentas (`include/` + `src/` + `tests/` +
+  `tools/` + `shaders/`): **19.092 → 18.869 linhas (−223)**;
+  **57 → 56 arquivos** (saiu `tools/gerar_mmproj_teste.py`).
+- Testes: **792/792, nenhum removido ou ajustado**.
+- `make clean` + rebuild do zero: **0 erros / 0 warnings**;
+  `./build/luna --version`: `luna-lite 1.8.1` (não mudou).
+- `validate`: OK nos dois modelos. `run`: mini-gpt-teste 10
+  tokens (lixo esperado); Qwen2.5-0.5B "Oi!" (2 tokens).
+  `scan`: acha os 2 modelos. `serve`: página HTTP 200 (22.547
+  bytes), `/api/models` 200 listando os 2; servidor encerrado no
+  fim, porta fechada.
+
+#### Suspeito, mantido — para o Sergio decidir depois
+
+- Nada novo: os parsers repetidos acima são duplicação viva, não
+  coisa inútil — só mexer se ele pedir.

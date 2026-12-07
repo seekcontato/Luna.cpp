@@ -9,8 +9,6 @@
 #include <string>
 #include <thread>
 #include <mutex>
-#include <atomic>
-#include <csignal>
 #include <chrono>
 
 #if defined(_WIN32)
@@ -571,19 +569,6 @@ static std::string json_escape(const std::string& s) {
 
 // (leitura de strings JSON: usa luna::json::get_string, que trata \u)
 
-static bool json_get_number(const std::string& body, const std::string& key, double& out) {
-    std::string pat = "\"" + key + "\"";
-    size_t p = body.find(pat);
-    if (p == std::string::npos) return false;
-    p = body.find(':', p);
-    if (p == std::string::npos) return false;
-    ++p;
-    while (p < body.size() && (body[p] == ' ' || body[p] == '\t')) ++p;
-    char* end = nullptr;
-    out = std::strtod(body.c_str() + p, &end);
-    return end != body.c_str() + p;
-}
-
 static bool json_get_bool(const std::string& body, const std::string& key, bool& out) {
     std::string pat = "\"" + key + "\"";
     size_t p = body.find(pat);
@@ -777,8 +762,8 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
     }
     double max_tokens = 200, temp = 0.7;
     bool reset = false;
-    json_get_number(req.body, "max_tokens", max_tokens);
-    json_get_number(req.body, "temp", temp);
+    json::get_number(req.body, "max_tokens", max_tokens);
+    json::get_number(req.body, "temp", temp);
     json_get_bool(req.body, "reset", reset);
     // Valores fora da faixa (ex: max_tokens=-5, temp=99) antes iam direto
     // para o sampler/motor. Trava em limites seguros.

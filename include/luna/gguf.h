@@ -76,7 +76,6 @@ public:
     int64_t     get_int  (const std::string& k, int64_t def = 0) const;
     float       get_float(const std::string& k, float   def = 0.f) const;
     std::string get_str  (const std::string& k, const std::string& def = "") const;
-    void dump() const;
 
 private:
     uint8_t* mmap_base_ = nullptr;

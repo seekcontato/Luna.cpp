@@ -1,10 +1,8 @@
 #include "luna/sysinfo.h"
 #include <cstdio>
-#include <cstring>
 
 #if defined(__linux__) || defined(__ANDROID__)
 #include <fstream>
-#include <sstream>
 #elif defined(__APPLE__)
 #include <sys/types.h>
 #include <sys/sysctl.h>

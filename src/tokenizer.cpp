@@ -1,10 +1,8 @@
 #include "luna/tokenizer.h"
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <climits>
 #include <cstdio>
-#include <cstring>
 #include <mutex>
 
 namespace luna {

@@ -949,8 +949,6 @@ static int cmd_gpu(int argc, char** argv) {
 // ---------- bench: velocidade real deste aparelho ----------
 static int cmd_bench(int argc, char** argv) {
     if (argc < 3) { usage(argv[0]); return 1; }
-    Opts o;
-    parse_opts(argc, argv, 3, o);
     std::string path;
     if (!resolve_or_report(argv[2], path)) return 1;
     ChatState S;
@@ -994,8 +992,6 @@ static int cmd_bench(int argc, char** argv) {
 // ---------- verify: o caminho em lote dá o mesmo resultado do caminho antigo? ----------
 static int cmd_verify(int argc, char** argv) {
     if (argc < 3) { usage(argv[0]); return 1; }
-    Opts o;
-    parse_opts(argc, argv, 3, o);
     std::string path;
     if (!resolve_or_report(argv[2], path)) return 1;
 
@@ -1418,8 +1414,7 @@ static int cmd_validate(const char* model_arg) {
 // ---------- about: o modelo se identifica ----------
 static int cmd_about(int argc, char** argv) {
     if (argc < 3) { usage(argv[0]); return 1; }
-    Opts o;
-    parse_opts(argc, argv, 3, o);
+    Opts o;   // defaults: attach_brain() abaixo lê o.use_brain/o.temp/o.max_tokens
     std::string path;
     if (!resolve_or_report(argv[2], path)) return 1;
     ChatState S;
@@ -1705,7 +1700,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { usage(argv[0]); return 1; }
     std::string cmd = argv[1];
     if (cmd == "--help" || cmd == "-h" || cmd == "help") { usage(argv[0]); return 0; }
-    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.8.0 (C++20, sem dependencias de ML)\n"); return 0; }
+    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.8.1 (C++20, sem dependencias de ML)\n"); return 0; }
     if (cmd == "embed")                 return cmd_embed(argc, argv);
     if (cmd == "similaridade")          return cmd_similaridade(argc, argv);
     if (cmd == "gpu")                   return cmd_gpu(argc, argv);

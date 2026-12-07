@@ -1,5 +1,6 @@
 #include "luna/models.h"
 #include "luna/gguf.h"
+#include "luna/backend.h"
 #include <filesystem>
 #include <algorithm>
 #include <cctype>
@@ -13,11 +14,6 @@ namespace fs = std::filesystem;
 
 namespace luna {
 
-static std::string to_lower(std::string s) {
-    for (auto& c : s) c = (char)std::tolower((unsigned char)c);
-    return s;
-}
-
 static std::string trim(const std::string& s) {
     size_t a = 0, b = s.size();
     while (a < b && std::isspace((unsigned char)s[a])) ++a;
@@ -26,7 +22,7 @@ static std::string trim(const std::string& s) {
 }
 
 static bool is_gguf_file(const fs::path& p) {
-    return to_lower(p.extension().string()) == ".gguf";
+    return lower_arch(p.extension().string()) == ".gguf";
 }
 
 // Identidade de um arquivo (ou pasta) no disco: o mesmo arquivo
@@ -115,12 +111,12 @@ bool resolve_model_path(const std::string& query,
         bool runnable = is_runnable_model(m);
         return kind == ResolveKind::Runnable ? runnable : !runnable;
     };
-    std::string q = to_lower(query);
+    std::string q = lower_arch(query);
     std::set<std::string> vistos;  // identidade (dev+inode): mesma pasta por dois nomes não duplica
     for (auto& dir : search_dirs) {
         for (auto& m : discover_models(dir)) {
             if (!aceita(m)) continue;
-            if (to_lower(m.filename).find(q) == std::string::npos) continue;
+            if (lower_arch(m.filename).find(q) == std::string::npos) continue;
             if (!vistos.insert(file_identity_key(fs::path(m.path))).second) continue;
             candidates.push_back(m);
         }
@@ -191,7 +187,7 @@ static bool skip_dir_name(const std::string& name) {
         "Android", "DCIM", "Pictures", "Music", "Movies", "Alarms",
         "Ringtones", "Notifications", "Podcasts",
     };
-    std::string low = to_lower(name);
+    std::string low = lower_arch(name);
     for (auto* s : skip) if (low == s) return true;
     // Pastas ocultas (começam com '.') também não guardam modelos —
     // a raiz em si (ex: ~/.luna/models) já é passada explicitamente,
@@ -278,10 +274,10 @@ bool select_model_by_input(const std::vector<ModelEntry>& models,
     }
 
     // Nome parcial (sem diferenciar maiúsculas/minúsculas).
-    std::string q = to_lower(s);
+    std::string q = lower_arch(s);
     for (auto& m : lista) {
-        if (to_lower(m.filename).find(q) != std::string::npos ||
-            to_lower(m.path).find(q) != std::string::npos)
+        if (lower_arch(m.filename).find(q) != std::string::npos ||
+            lower_arch(m.path).find(q) != std::string::npos)
             candidates.push_back(m);
     }
     if (candidates.size() == 1) {

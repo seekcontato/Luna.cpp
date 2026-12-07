@@ -5,7 +5,6 @@
 #include "luna/simd.h"
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 #include <fstream>
 
@@ -170,14 +169,6 @@ bool inflate_zlib(const uint8_t* data, size_t n, std::vector<uint8_t>& out) {
     return !bad;
 }
 
-uint32_t crc32_png(const uint8_t* p, size_t n) {
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; ++i) {
-        crc ^= p[i];
-        for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-    }
-    return crc ^ 0xFFFFFFFFu;
-}
 uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
 
 bool decode_png(const std::vector<uint8_t>& f, ImagePixels& out, std::string& err) {
@@ -713,7 +704,6 @@ bool VisionEncoder::load(GgufFile& g, const MmprojInfo& info, std::string& err) 
         return false;
     }
     g_ = &g;
-    info_ = info;
     embd_ = info.vision.embedding_length;
     ff_ = info.vision.feed_forward_length;
     heads_ = info.vision.head_count;
