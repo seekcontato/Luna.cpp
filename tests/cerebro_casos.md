@@ -119,6 +119,27 @@ abreviação, emoji), com crescimento controlado.
 | INT-04 | P0 | Fato nunca ensinado (nome do cachorro) com `--cerebro` | Honesto: não inventa nome |
 | INT-05 | P1 | Rodar a prova duas vezes seguidas | Mesmo resultado (temp 0); diretórios temporários não vazam um pro outro nem pro cérebro real |
 | INT-06 | P1 | Binário ausente ao rodar o script | Aviso claro + código 2, sem fingir que provou algo |
+| INT-07 | P0 | Sessão 1 grava em disco | `Caio` e `Biscoito` presentes nos arquivos do dir do cérebro (persistência, não só contexto) |
+| INT-08 | P0 | `como você está?` | **Nomeia** a emoção gravada (`emocao.txt`) ou uma emoção do vocabulário — "estou bem" sozinho não passa |
+| INT-09 | P0 | Fato desconhecido (cachorro) | Admite não saber **e** não cita `Biscoito` (troca gato→cachorro = falha) |
+| INT-10 | P0 | Controle `--sem-cerebro` em dir vazio | Não cita os nomes **e** não cria arquivo nenhum no dir (flag respeitada) |
+| INT-11 | P0 | `luna cerebro` sem modelo, dir aprendido | Relatório traz identidade/memória (`Caio`, `Biscoito`) e emoção nomeada; se o comando não existir, item é `SKIP`, nunca PASS |
+| INT-12 | P1 | Medição de desempenho | tok/s decode+prefill/contexto das linhas `[inf]`/`[ctx]` e RAM pico (VmHWM) por sessão, com e sem cérebro; sem `/proc`/python3, RAM é `SKIP` |
+| INT-13 | P1 | Binário sem `--cerebro` na ajuda | Itens essenciais `SKIP` + veredito inconclusivo (código 1), sem rodar sessão fingindo prova |
+
+Notas da prova medida (`tools/prova_cerebro.sh`, Qwen2.5-0.5B-Instruct
+local, `--temp 0 --max 80`, dirs temporários isolados):
+
+- Respostas são **segmentadas por pergunta** (entre a linha de prefill e
+  `[inf] N tokens`): grep no arquivo inteiro dá falso positivo — ex.:
+  `Caio` citado na resposta do gato não prova que lembrou o gato.
+- Saída em `outputs/prova-cerebro/<carimbo>/`: entradas, saídas brutas e
+  limpas, `*.respostaN.txt`, `cerebro-aprendido/`, `resumo.txt` com
+  PASS/FAIL/SKIP/INCONCLUSIVO por item. Código 0 só com essenciais PASS.
+- `luna cerebro` hoje é **relatório de estado**, não conversa sem modelo:
+  INT-11 prova identidade/memória/emoção persistidas, não geração pura.
+- Tempo de parede inclui carga do modelo e rebuild de contexto por turno;
+  tok/s de decode é o das linhas `[inf]`, separado do prefill/contexto.
 
 ## Critério de pronto
 

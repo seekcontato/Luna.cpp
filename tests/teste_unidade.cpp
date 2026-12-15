@@ -2457,6 +2457,14 @@ static void teste_cerebro() {
     CHECA(!v1.aceita);
     auto v2 = luna::cerebro::conferir("qual e a capital da Franca?", "A capital e Paris.", "Paris e a capital da Franca");
     CHECA(v2.aceita);
+    // gate: pergunta direta por fato conhecido + resposta evasiva sem o
+    // valor -> corrige com o fato guardado (modelo pequeno evasivo)
+    auto v3 = luna::cerebro::conferir("qual e o meu nome?",
+        "Seu proprio! Fique a vontade para perguntar.", ctx);
+    CHECA(!v3.aceita && v3.nota.find("Caio") != std::string::npos);
+    auto v4 = luna::cerebro::conferir("qual e o nome do meu gato?",
+        "Seu proprio! Fique a vontade para perguntar.", ctx);
+    CHECA(!v4.aceita && v4.nota.find("Biscoito") != std::string::npos);
     // emocao: lista 29, proibidos nunca estado
     CHECA(luna::cerebro::Emocao::lista29().size() == 29);
     auto est = ig.emocao.atualizar("obrigado, muito bom!", "de nada");
@@ -2466,6 +2474,59 @@ static void teste_cerebro() {
     CHECA(luna::cerebro::abrir(ig2, dir, false));
     CHECA(ig2.memoria.total_episodios() >= 1);
     CHECA(luna::cerebro::sinal_sistema(ig2).find("Caio") != std::string::npos);
+    fs::remove_all(dir);
+}
+
+// Galhos de contexto persistentes: cria/retoma, separa, teto vira resumo,
+// e a lembranca episodica de um galho nao vaza pro outro.
+static void teste_galhos_contexto() {
+    namespace fs = std::filesystem;
+    std::string dir = "/tmp/luna_teste_galhos";
+    fs::remove_all(dir);
+    luna::cerebro::Ramificacoes r;
+    CHECA(r.abrir(dir));
+    CHECA(luna::cerebro::Ramificacoes::slug("Jogo em Python!") == "jogo-em-python");
+    bool novo = false;
+    auto a = r.criar_ou_retomar("jogo", novo);
+    CHECA(novo && a.id == "jogo");
+    a.turnos.emplace_back("a senha do cofre do jogo e girassol", "Anotado, Senhor.");
+    CHECA(r.salvar_galho(a, true));
+    auto b = r.criar_ou_retomar("receita", novo);
+    CHECA(novo && b.id == "receita");
+    b.turnos.emplace_back("o bolo leva cenoura", "Entendi, Senhor.");
+    CHECA(r.salvar_galho(b, true));
+    // reabrir: galhos persistem separados e o ativo e o ultimo
+    luna::cerebro::Ramificacoes r2;
+    CHECA(r2.abrir(dir));
+    CHECA(r2.total() == 2);
+    CHECA(r2.ativo_id() == "receita");
+    const auto* ga = r2.obter("jogo");
+    CHECA(ga && ga->turnos.size() == 1 &&
+          ga->turnos[0].first.find("girassol") != std::string::npos);
+    const auto* gb = r2.obter("receita");
+    CHECA(gb && gb->turnos[0].first.find("girassol") == std::string::npos);
+    auto a2 = r2.criar_ou_retomar("JOGO", novo);
+    CHECA(!novo && a2.turnos.size() == 1);
+    // teto de turnos: excedente vira resumo extrativo, nao cresce sem limite
+    luna::cerebro::Galho grande;
+    grande.id = "grande"; grande.nome = "grande";
+    for (int i = 0; i < 80; ++i)
+        grande.turnos.emplace_back("fala numero " + std::to_string(i), "ok");
+    CHECA(r2.salvar_galho(grande, false));
+    const auto* gg = r2.obter("grande");
+    CHECA(gg && gg->turnos.size() == 60 && !gg->resumo.empty());
+    // recall episodico filtrado por galho (integracao)
+    luna::cerebro::Integracao ig;
+    CHECA(luna::cerebro::abrir(ig, dir, false));
+    std::string ctx, honesta; bool mudou = false;
+    ig.galho_id = "jogo";
+    luna::cerebro::pos_turno(ig, "a senha do cofre do jogo e girassol",
+        "Anotado, Senhor.", "", "chat:galho:jogo", honesta, mudou);
+    std::string sinal_jogo = luna::cerebro::sinal_turno(ig, "qual a senha do cofre?", ctx);
+    CHECA(sinal_jogo.find("girassol") != std::string::npos);
+    ig.galho_id = "receita";
+    std::string sinal_receita = luna::cerebro::sinal_turno(ig, "qual a senha do cofre?", ctx);
+    CHECA(sinal_receita.find("girassol") == std::string::npos);
     fs::remove_all(dir);
 }
 
@@ -2491,6 +2552,7 @@ int main() {
     teste_ramificacoes();
     teste_httpserver();
     teste_cerebro();
+    teste_galhos_contexto();
     if (falhas) {
         std::printf("\n%d teste(s) FALHARAM\n", falhas);
         return 1;

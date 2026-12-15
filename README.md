@@ -1,11 +1,16 @@
 # luna-lite
 
-> Versão 1.9.0-beta — cérebro na luna (opt-in): memória episódica,
-> emoção funcional nomeada, gate anti-invenção e palavras reconstruídas
-> em volta do modelo GGUF. Desligado por padrão (`--cerebro` liga,
-> `--sem-cerebro` desliga; dados em `~/.luna/cerebro`, comandos
-> `/cerebro`, `/palavras`, `luna cerebro`). Beta: main estável continua
-> 1.8.5 até aprovação. Ver CEREBRO-INTEGRACAO.md.
+> Versão 1.9.0-beta — a luna é o cérebro (motor de referência), o modelo
+> GGUF é só um módulo de linguagem plugável: memória episódica, emoção
+> funcional nomeada, opinião aprendida, sono/consolidação, gate
+> anti-invenção, palavras reconstruídas e **ramificações de contexto
+> persistentes** (galhos por conversa/tema, retomáveis entre execuções:
+> `/galho <nome>`, `/galhos`, `--galho <nome>`; resumo + últimos turnos,
+> galhos não misturam). Cérebro ligado por padrão no chat
+> (`--sem-cerebro` desliga; dados em `~/.luna/cerebro`). O bloco efêmero
+> de sinais sai da janela por rollback (sem rebuild a cada turno) e o
+> prefixo de sistema é reaproveitado do KV entre galhos. Beta: main
+> estável continua 1.8.5 até aprovação. Ver MELHORIAS.md §27-30.
 > Versão 1.8.5 — prompt de sistema universal: um só para todos os modelos,
 > sem menção ao luna e sem o nome do modelo (ver [MELHORIAS.md](MELHORIAS.md) §26).
 > A 1.8.4 continua documentada lá (§25): ramificações — quando a conversa enche a janela de

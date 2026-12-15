@@ -103,6 +103,7 @@ std::string identity_report(const ChatState& S) {
 
 bool load_model_smart(ChatState& S, const std::string& path, bool verbose) {
     S.model_path = path;
+    S.prefixo_valido = false;  // outro modelo = outro KV/tokenizer
 
     // Outro modelo = outros pesos na GPU: limpa o cache de pesos da GPU
     // (1.6.0). Sem isso, um tensor novo no mesmo endereço de mmap poderia
@@ -376,7 +377,7 @@ static int reserve_for(const ChatState& S, int budget) {
 static void rebuild_context(ChatState& S, int incoming, bool verbose) {
     const Tokenizer& tok = S.backend->tokenizer();
     int budget = context_budget(S);
-    S.backend->reset();
+    S.ctx_rebuilds++;
 
     auto sys_ids = tok.encode(sys_text(S));
     int reserve = reserve_for(S, budget);
@@ -412,20 +413,45 @@ static void rebuild_context(ChatState& S, int incoming, bool verbose) {
     S.tokens_seen.insert(S.tokens_seen.end(), sum_ids.begin(), sum_ids.end());
     for (auto& k : kept) S.tokens_seen.insert(S.tokens_seen.end(), k.begin(), k.end());
 
+    // Prefixo estável (sistema + fatos do cérebro) já está no KV nas
+    // mesmas posições? Então não reprocessa: restaura o estado recorrente
+    // do fim do prefixo e prefill só do resumo/turnos em diante. É o que
+    // torna trocar de galho (ou recompor a janela) barato: o prefixo é o
+    // mesmo em todos os galhos enquanto os fatos não mudam.
+    const bool reaproveita = S.prefixo_valido && S.prefixo_modelo == S.model_path &&
+                             S.prefixo_ids == sys_ids && !sys_ids.empty();
+    const int inicio_prefill = reaproveita ? (int)sys_ids.size() : 0;
+    if (reaproveita) {
+        S.backend->restaurar_estado(S.prefixo_estado);
+        S.ctx_prefixo_reaproveitado += (long long)sys_ids.size();
+    } else {
+        S.backend->reset();
+    }
     if (verbose && !S.history.empty())
-        std::fprintf(stderr, "[ctx] recompondo janela: %zu tokens a reprocessar (%zu turnos recentes; %zu antigos saem da janela) -- pode demorar\n",
-                     S.tokens_seen.size(), S.history.size() - from, from);
+        std::fprintf(stderr, "[ctx] recompondo janela: %zu tokens a reprocessar (%zu turnos recentes; %zu antigos saem da janela)%s\n",
+                     S.tokens_seen.size() - (size_t)inicio_prefill,
+                     S.history.size() - from, from,
+                     reaproveita ? " -- prefixo reaproveitado do KV" : "");
 
-    const bool slow = S.tokens_seen.size() > 48;
-    if (slow) std::fprintf(stderr, "[ctx] lendo %zu tokens de contexto (prompt do sistema + conversa)...\n", S.tokens_seen.size());
+    const int a_processar = (int)S.tokens_seen.size() - inicio_prefill;
+    const bool slow = a_processar > 48;
+    if (slow) std::fprintf(stderr, "[ctx] lendo %d tokens de contexto (prompt do sistema + conversa)...\n", a_processar);
     auto tp = std::chrono::steady_clock::now();
-    prefill(S, S.tokens_seen, 0, (int)S.tokens_seen.size());
+    if (!reaproveita) {
+        prefill(S, S.tokens_seen, 0, (int)sys_ids.size());
+        S.prefixo_ids = sys_ids;
+        S.prefixo_estado = S.backend->snapshot_estado();
+        S.prefixo_modelo = S.model_path;
+        S.prefixo_valido = true;
+    }
+    prefill(S, S.tokens_seen, std::max(inicio_prefill, (int)sys_ids.size()),
+            (int)S.tokens_seen.size());
     S.cached_pos = (int)S.tokens_seen.size();
     S.initialized = true;
     if (slow) {
         const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
         std::fprintf(stderr, "[ctx] contexto pronto em %.1fs (%.1f tok/s, lote %d)\n",
-                     dt, dt > 0 ? S.cached_pos / dt : 0, prefill_batch());
+                     dt, dt > 0 ? a_processar / dt : 0, prefill_batch());
     }
 }
 
@@ -450,6 +476,7 @@ void reset_conversation(ChatState& S) {
     S.branch_note.clear();
     S.cerebro_rebuild_pendente = false;
     S.cerebro_gate_nota.clear();
+    S.prefixo_valido = false;
     if (S.backend) S.backend->reset();
 }
 
@@ -467,6 +494,7 @@ static std::string generate_once(ChatState& S, const std::vector<int32_t>& promp
     const Tokenizer& tok = S.backend->tokenizer();
     const int hard_limit = std::min(context_budget(S), S.backend->max_seq_len()) - 2;
     if ((int)prompt_ids.size() >= hard_limit || max_tokens < 1) return "";
+    S.prefixo_valido = false;  // resumo usa o KV inteiro; prefixo se perde
     S.backend->reset();
     prefill(S, prompt_ids, 0, (int)prompt_ids.size());
     int pos = (int)prompt_ids.size();
@@ -638,11 +666,12 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
     // a resposta usa só a pergunta e o histórico em memória).
     std::string user_msg = user_msg_in;
     std::string cerebro_contexto;
+    bool tem_sinal = false;
     if (S.cerebro_estado && context_budget(S) >= 512) {
         std::string sinal = cerebro::sinal_turno(*S.cerebro_estado, user_msg_in, cerebro_contexto);
         if (!sinal.empty()) {
-            user_msg = "[sinais do cerebro]\n" + sinal + "[fala do usuario]\n" + user_msg_in;
-            S.cerebro_rebuild_pendente = true;  // bloco efemero nao fica na janela
+            user_msg = sinal + "\n" + user_msg_in;  // sinal invisivel: frases naturais, sem rotulo
+            tem_sinal = true;  // bloco efemero: sai da janela via rollback, sem rebuild
         }
     }
     auto encode_user = [&](const std::string& msg) {
@@ -652,7 +681,9 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
 
     // 2) mensagem grande demais pra janela: encurta
     const int cap = max_in;
+    bool msg_encurtada = false;
     while ((int)user_ids.size() > cap && user_msg.size() > 32) {
+        msg_encurtada = true;
         user_msg = utf8_cut(user_msg, user_msg.size() * 8 / 10) + " [...]";
         user_ids = encode_user(user_msg);
         if (live_stats) std::fprintf(stderr, "[ctx] mensagem maior que a janela -- encurtada pra caber\n");
@@ -663,6 +694,12 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
     if ((int)S.tokens_seen.size() + (int)user_ids.size() + reserve > budget)
         maybe_branch(S, (int)user_ids.size(), live_stats);
 
+    // Checkpoint do fim da janela limpa: se o turno tiver bloco efêmero
+    // (sinal) ou o gate corrigir a resposta, volta-se até aqui e só o
+    // turno limpo é reprocessado — a janela inteira NÃO é reconstruída.
+    const int checkpoint_pos = (int)S.tokens_seen.size();
+    const std::vector<float> checkpoint_estado =
+        S.cerebro_estado ? S.backend->snapshot_estado() : std::vector<float>{};
     S.tokens_seen.insert(S.tokens_seen.end(), user_ids.begin(), user_ids.end());
     const int new_tok = (int)S.tokens_seen.size() - S.cached_pos;
 
@@ -794,11 +831,39 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
                                               honesta, fatos_mudaram);
         if (!nota.empty()) {
             S.cerebro_gate_nota = nota;
-            if (stream_stdout) { std::printf("\n[cerebro/gate] %s\n", nota.c_str()); std::fflush(stdout); }
-            out += "\n[cerebro/gate] " + nota;
-            S.cerebro_rebuild_pendente = true;
+            if (stream_stdout) { std::printf("\n%s\n", nota.c_str()); std::fflush(stdout); }
+            out += "\n" + nota;
         }
-        if (fatos_mudaram) S.cerebro_rebuild_pendente = true;
+        // fatos_mudaram NÃO força rebuild: o fato novo já está no turno
+        // guardado e entra pelo sinal quando relevante; o prefixo de
+        // sistema o incorpora no próximo rebuild natural/troca de galho.
+        (void)fatos_mudaram;
+    }
+    // Rollback do bloco efêmero / da resposta corrigida: a janela volta
+    // ao checkpoint e só o turno limpo (fala original + resposta honesta)
+    // é reprocessado em lote. Custo O(turno), não O(janela) — era o
+    // rebuild a cada turno que deixava a sessão ~3x mais lenta.
+    if (S.cerebro_estado && (tem_sinal || honesta != out)) {
+        std::vector<int32_t> limpo;
+        if (!out.empty() && !msg_encurtada)
+            limpo = tok.encode(turn_text(S, Turn{user_msg_in, honesta}));
+        if (msg_encurtada ||
+            checkpoint_pos + (int)limpo.size() + reserve > budget) {
+            // Fallback raro (mensagem gigante/janela no limite): caminho
+            // antigo, rebuild no próximo turno.
+            S.cerebro_rebuild_pendente = true;
+        } else {
+            const int reaproveitados = checkpoint_pos;
+            S.tokens_seen.resize((size_t)checkpoint_pos);
+            S.tokens_seen.insert(S.tokens_seen.end(), limpo.begin(), limpo.end());
+            S.backend->restaurar_estado(checkpoint_estado);
+            prefill(S, S.tokens_seen, checkpoint_pos, (int)S.tokens_seen.size());
+            S.cached_pos = (int)S.tokens_seen.size();
+            S.ctx_rollbacks++;
+            if (live_stats)
+                std::fprintf(stderr, "[ctx] sem rebuild: %d tokens de janela reaproveitados, %zu do turno limpo reprocessados\n",
+                             reaproveitados, limpo.size());
+        }
     }
     S.custo.registrar(S.identity.name, (long long)user_ids.size(), gen);
     // 5) guarda o turno no histórico (só em memória).
@@ -806,7 +871,91 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
         Turn turn{user_msg_in, honesta};
         S.history.push_back(turn);
     }
+    galho_salvar(S);  // galho persistente: sai e retoma com o contexto
     return out;
+}
+
+// ---- ramificações de contexto (galhos persistentes do cérebro) ----
+// O galho é a conversa: resumo + últimos turnos guardados no cérebro,
+// retomáveis entre execuções e entre modelos (o módulo troca, o galho
+// fica). Fatos/identidade/emoção são do cérebro e valem em todo galho;
+// histórico/resumo/lembranças episódicas são do galho e não misturam.
+static void galho_aplicar(ChatState& S, const cerebro::Galho& g) {
+    S.galho_id = g.id;
+    S.galho_nome = g.nome;
+    if (S.cerebro_estado) S.cerebro_estado->galho_id = g.id;
+    S.cerebro_origem = "chat:galho:" + g.id;
+    S.history.clear();
+    for (auto& t : g.turnos) S.history.push_back(Turn{t.first, t.second});
+    S.active_from = 0;
+    S.branch = 1;
+    S.branch_summary = g.resumo;
+    S.branch_from = 0;
+    S.branch_starts = {0};
+    S.branch_summaries = {g.resumo};
+    S.branch_note.clear();
+    S.tokens_seen.clear();
+    S.cached_pos = 0;
+    S.initialized = false;  // janela recomposta (prefixo reaproveitado se der)
+}
+
+void galho_salvar(ChatState& S) {
+    if (!S.cerebro_estado || !S.galho_retomar || S.galho_id.empty()) return;
+    cerebro::Galho g;
+    g.id = S.galho_id;
+    g.nome = S.galho_nome.empty() ? S.galho_id : S.galho_nome;
+    g.resumo = S.branch_summary;
+    for (size_t i = S.branch_from; i < S.history.size(); ++i)
+        g.turnos.emplace_back(S.history[i].user, S.history[i].assistant);
+    if (const cerebro::Galho* antigo = S.cerebro_estado->ramificacoes.obter(g.id)) {
+        g.criada = antigo->criada;
+        // Turnos anteriores ao branch_from já viraram resumo; se a janela
+        // ainda não ramificou nesta sessão, o resumo guardado continua.
+        if (g.resumo.empty()) g.resumo = antigo->resumo;
+    }
+    S.cerebro_estado->ramificacoes.salvar_galho(g, /*tornar_ativo=*/true);
+}
+
+void galho_recarregar(ChatState& S) {
+    if (!S.cerebro_estado || S.galho_id.empty()) return;
+    if (const cerebro::Galho* g = S.cerebro_estado->ramificacoes.obter(S.galho_id))
+        galho_aplicar(S, *g);
+}
+
+void galho_limpar(ChatState& S) {
+    S.history.clear();
+    S.branch_summary.clear();
+    S.branch_from = 0;
+    S.branch_starts = {0};
+    S.branch_summaries = {""};
+    S.branch = 1;
+    S.active_from = 0;
+    galho_salvar(S);
+}
+
+bool galho_trocar(ChatState& S, const std::string& nome, bool verbose, std::string& msg) {
+    if (!S.cerebro_estado) {
+        msg = "cerebro desligado -- galhos de contexto sao do cerebro. /cerebro on liga.\n";
+        return false;
+    }
+    galho_salvar(S);  // o galho atual fica guardado antes de trocar
+    bool novo = false;
+    cerebro::Galho g = S.cerebro_estado->ramificacoes.criar_ou_retomar(
+        nome.empty() ? "principal" : nome, novo);
+    galho_aplicar(S, g);
+    S.cerebro_estado->ramificacoes.salvar_galho(g, /*tornar_ativo=*/true);
+    if (S.backend) chat_init(S, verbose);
+    msg = std::string(novo ? "galho novo: " : "galho retomado: ") + g.nome +
+          " [" + g.id + "] — " + std::to_string(g.turnos.size()) + " turno(s)" +
+          (g.resumo.empty() ? "" : " + resumo") +
+          ". O contexto deste galho nao mistura com os outros.\n";
+    return true;
+}
+
+std::string galhos_report(const ChatState& S) {
+    if (!S.cerebro_estado) return "cerebro desligado -- sem galhos de contexto.\n";
+    return S.cerebro_estado->ramificacoes.relatorio(S.galho_id) +
+           "uso: /galho <nome> cria/retoma, /galho principal volta ao principal\n";
 }
 
 bool cerebro_preparar(ChatState& S, bool verbose) {
@@ -819,9 +968,29 @@ bool cerebro_preparar(ChatState& S, bool verbose) {
     }
     S.cerebro_estado = std::move(ig);
     S.initialized = false;
+    if (S.galho_retomar) {
+        // Retoma o galho pedido (--galho) ou o último ativo: a conversa
+        // continua com o contexto do que já foi dito, em processo novo.
+        std::string nome = S.galho_nome_opt;
+        if (nome.empty()) {
+            const std::string ativo = S.cerebro_estado->ramificacoes.ativo_id();
+            if (const cerebro::Galho* g = S.cerebro_estado->ramificacoes.obter(ativo))
+                nome = g->nome;
+        }
+        bool novo = false;
+        cerebro::Galho g = S.cerebro_estado->ramificacoes.criar_ou_retomar(
+            nome.empty() ? "principal" : nome, novo);
+        galho_aplicar(S, g);
+        S.cerebro_estado->ramificacoes.salvar_galho(g, /*tornar_ativo=*/true);
+        if (verbose && (!g.turnos.empty() || !g.resumo.empty()))
+            std::fprintf(stderr, "[cerebro] galho '%s' retomado: %zu turno(s)%s\n",
+                         g.nome.c_str(), g.turnos.size(),
+                         g.resumo.empty() ? "" : " + resumo");
+    }
     return true;
 }
 void cerebro_desligar(ChatState& S) {
+    galho_salvar(S);
     S.cerebro = false;
     S.cerebro_estado.reset();
     S.cerebro_rebuild_pendente = false;

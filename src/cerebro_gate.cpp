@@ -218,6 +218,7 @@ bool pergunta_factual(const std::vector<Token>& fala) {
     // Pergunta sobre a própria identidade não é factual: regra 2 cuida.
     if (alguma_sequencia(fala, {{"quem", "e", "voce"},
                                 {"seu", "nome"},
+                                {"como", "voce", "se", "chama"},
                                 {"quem", "te", "criou"},
                                 {"quem", "criou", "voce"}})) {
         return false;
@@ -230,7 +231,14 @@ bool pergunta_factual(const std::vector<Token>& fala) {
                                 {"quem", "escreveu"}, {"onde", "fica"},
                                 {"onde", "ficava"}, {"onde", "e"},
                                 {"onde", "esta"}, {"onde", "nasceu"},
-                                {"em", "que", "ano"}, {"que", "ano"}})) {
+                                {"em", "que", "ano"}, {"que", "ano"},
+                                {"qual", "o", "nome"},
+                                {"qual", "e", "o", "nome"},
+                                {"como", "me", "chamo"},
+                                {"onde", "eu", "moro"},
+                                {"qual", "minha", "cidade"},
+                                {"qual", "a", "minha", "cidade"},
+                                {"quantos", "anos", "eu", "tenho"}})) {
         return true;
     }
     // "quando" factual, menos conversa ("quando você puder...").
@@ -290,6 +298,8 @@ bool abertura_comum(const std::string& norm) {
     static const std::unordered_set<std::string> comuns = {
         "o", "a", "os", "as", "um", "uma", "uns", "umas", "ele", "ela",
         "eles", "elas", "eu", "voce", "voces", "nos", "isso", "isto",
+        "seu", "sua", "seus", "suas", "meu", "minha", "meus", "minhas",
+        "teu", "tua", "nosso", "nossa", "senhor", "senhora",
         "aquilo", "esse", "essa", "este", "esta", "aquele", "aquela",
         "foi", "era", "e", "sao", "fica", "ficam", "estao", "mora",
         "moram", "nasceu", "aconteceu", "sim", "nao", "claro", "entao",
@@ -336,6 +346,7 @@ std::string entidade_sem_ancora(const std::vector<Token>& r,
             if (ano_ou_data && !conhecido.count(t.norm)) return t.original;
             continue;
         }
+        if (t.norm == "senhor" || t.norm == "senhora") continue;
         const bool nome = t.sigla ||
                           (t.capitalizada &&
                            (!t.inicio_frase || !abertura_comum(t.norm)));
@@ -346,6 +357,7 @@ std::string entidade_sem_ancora(const std::vector<Token>& r,
         size_t j = i + 1;
         while (j < r.size()) {
             const Token& p = r[j];
+            if (p.norm == "senhor" || p.norm == "senhora") break;
             if (p.capitalizada || p.sigla) {
                 frase += " " + p.original;
                 ancorada = ancorada && conhecido.count(p.norm) > 0;
@@ -382,6 +394,8 @@ bool stopword(const std::string& norm) {
         "nenhuma", "algum", "alguma", "alguns", "algumas", "certo",
         "certa", "senhor", "senhora", "voces", "gente", "coisa", "coisas",
         "vezes", "agora", "estou", "somos", "foram", "fosse", "fossem",
+        "cerebro", "sinais", "sinal", "modulo", "modulos", "instrucao",
+        "instrucoes", "prompt", "gate", "funcional", "lembranca",
         "tiver", "tiveram", "havia", "haviam", "serao", "seria", "seriam",
     };
     return paradas.count(norm) > 0;
@@ -408,6 +422,310 @@ std::vector<std::string> palavras_novas_de(
     return novas;
 }
 
+
+// ---------- Vazamento de metalinguagem ----------
+// O modelo pequeno repete a engrenagem que viu no contexto ("Você tem
+// um cerebro local onde envia sinais?"). Frase assim sai da resposta
+// guardada; o resto fica. Se o usuário mesmo trouxe o assunto
+// (perguntou do ABR, de sinais, de prompt...), falar disso é conversa
+// legítima e só as tags entre colchetes e frases-tag são removidas.
+
+bool tem_palavra(const std::vector<Token>& t, const std::string& w) {
+    for (const Token& x : t) if (x.norm == w) return true;
+    return false;
+}
+bool tem_alguma(const std::vector<Token>& t,
+                const std::vector<std::string>& ws) {
+    for (const std::string& w : ws) if (tem_palavra(t, w)) return true;
+    return false;
+}
+
+bool frase_meta(const std::vector<Token>& t, bool usuario_falou_meta) {
+    // Frases-tag: vazamento sempre, mesmo com o usuário no assunto.
+    if (alguma_sequencia(t, {{"sinais", "do", "cerebro"},
+                             {"fato", "conhecido"},
+                             {"fatos", "conhecidos"},
+                             {"estado", "funcional"},
+                             {"sinal", "interno"},
+                             {"emocao", "funcional"},
+                             {"vocabulario", "reconstruido"}})) {
+        return true;
+    }
+    if (usuario_falou_meta) return false;
+    if (alguma_sequencia(t, {{"cerebro", "local"},
+                             {"envia", "sinais"}, {"recebe", "sinais"},
+                             {"instrucoes", "do", "sistema"},
+                             {"prompt", "do", "sistema"}})) {
+        return true;
+    }
+    if (tem_palavra(t, "prompt") || tem_palavra(t, "gate")) return true;
+    if (tem_palavra(t, "cerebro") &&
+        tem_alguma(t, {"local", "sinais", "sinal", "memoria", "emocao",
+                       "identidade", "modulo", "modulos"})) {
+        return true;
+    }
+    if (tem_alguma(t, {"sinais", "sinal"}) &&
+        tem_alguma(t, {"cerebro", "interno", "interna", "envia",
+                       "recebe", "modulo", "sistema", "emocao"})) {
+        return true;
+    }
+    if (tem_alguma(t, {"modulo", "modulos"}) &&
+        tem_alguma(t, {"memoria", "emocao", "cerebro", "sistema"})) {
+        return true;
+    }
+    return false;
+}
+
+std::string aparar(const std::string& s) {
+    const size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    const size_t b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+// Remove tags "[...]" de engrenagem e frases de metalinguagem.
+// mudou=false devolve o original intacto.
+std::string limpar_meta(const std::string& resposta,
+                        const std::vector<Token>& fala, bool& mudou) {
+    mudou = false;
+    const bool usuario_falou_meta =
+        tem_alguma(fala, {"cerebro", "sinais", "sinal", "modulo",
+                          "modulos", "prompt", "gate", "instrucao",
+                          "instrucoes"});
+    // 1) tags entre colchetes com palavra de engrenagem.
+    std::string sem_tags;
+    for (size_t i = 0; i < resposta.size();) {
+        if (resposta[i] == '[') {
+            const size_t fim = resposta.find(']', i);
+            if (fim != std::string::npos && fim - i <= 60) {
+                const std::string dentro =
+                    normalizar_texto(resposta.substr(i + 1, fim - i - 1));
+                static const char* marcas[] = {
+                    "cerebro", "sinal", "sinais", "fato", "lembranca",
+                    "estado", "memoria", "gate", "sistema", "emocao",
+                    "usuario", "modulo",
+                };
+                bool tag = false;
+                for (const char* m : marcas) {
+                    if (dentro.find(m) != std::string::npos) tag = true;
+                }
+                if (tag) { mudou = true; i = fim + 1; continue; }
+            }
+        }
+        sem_tags.push_back(resposta[i++]);
+    }
+    // 2) frases de metalinguagem.
+    std::vector<std::string> frases;
+    std::string atual;
+    for (size_t i = 0; i < sem_tags.size(); ++i) {
+        atual.push_back(sem_tags[i]);
+        const char c = sem_tags[i];
+        if (c == '.' || c == '!' || c == '?' || c == '\n') {
+            frases.push_back(atual);
+            atual.clear();
+        }
+    }
+    if (!atual.empty()) frases.push_back(atual);
+    std::string out;
+    for (const std::string& f : frases) {
+        if (aparar(f).empty()) continue;
+        if (frase_meta(tokenizar(f), usuario_falou_meta)) {
+            mudou = true;
+            continue;
+        }
+        if (!out.empty() && out.back() != '\n') out.push_back(' ');
+        out += aparar(f);
+    }
+    out = aparar(out);
+    if (!mudou) return resposta;
+    return out;
+}
+
+// ---------- Correção por fato conhecido ----------
+// contexto_conhecido traz fatos "chave: valor" (nome/gato/cidade do
+// usuário). Afirmação contrária vira a frase certa, só com o valor
+// guardado; sem fato guardado, nada é corrigido (não se inventa).
+
+struct FatoConhecido {
+    std::string chave; // normalizada: "gato do usuario"
+    std::string valor; // como guardado: "Biscoito"
+    std::string valor_norm; // tokens normalizados juntos: "biscoito"
+};
+
+std::vector<FatoConhecido> fatos_do_contexto(const std::string& contexto) {
+    std::vector<FatoConhecido> fatos;
+    size_t ini = 0;
+    while (ini <= contexto.size()) {
+        const size_t fim = contexto.find('\n', ini);
+        const std::string linha = contexto.substr(
+            ini, fim == std::string::npos ? std::string::npos : fim - ini);
+        const size_t dois = linha.find(':');
+        if (dois != std::string::npos) {
+            FatoConhecido f;
+            f.chave = aparar(normalizar_texto(linha.substr(0, dois)));
+            f.valor = aparar(linha.substr(dois + 1));
+            for (const Token& t : tokenizar(f.valor)) {
+                if (!f.valor_norm.empty()) f.valor_norm.push_back(' ');
+                f.valor_norm += t.norm;
+            }
+            if (!f.chave.empty() && !f.valor.empty()) fatos.push_back(f);
+        }
+        if (fim == std::string::npos) break;
+        ini = fim + 1;
+    }
+    return fatos;
+}
+
+const FatoConhecido* achar_fato(const std::vector<FatoConhecido>& fatos,
+                                const std::string& chave) {
+    for (const FatoConhecido& f : fatos) {
+        if (f.chave == chave) return &f;
+    }
+    return nullptr;
+}
+
+// Nome capitalizado logo depois de uma das sequências ("seu gato se
+// chama Pipoca" -> "pipoca"); "" se não houver nome ali.
+std::string nome_apos(const std::vector<Token>& r,
+                      const std::vector<std::vector<std::string>>& seqs) {
+    for (const auto& seq : seqs) {
+        if (r.size() < seq.size()) continue;
+        for (size_t i = 0; i + seq.size() <= r.size(); ++i) {
+            bool igual = true;
+            for (size_t j = 0; j < seq.size(); ++j) {
+                if (r[i + j].norm != seq[j]) { igual = false; break; }
+            }
+            if (!igual) continue;
+            size_t k = i + seq.size();
+            while (k < r.size() &&
+                   (r[k].norm == "o" || r[k].norm == "a" ||
+                    r[k].norm == "um" || r[k].norm == "uma")) {
+                ++k;
+            }
+            std::string nome;
+            while (k < r.size() && (r[k].capitalizada || r[k].sigla) &&
+                   r[k].norm != "senhor" && r[k].norm != "senhora") {
+                if (!nome.empty()) nome.push_back(' ');
+                nome += r[k].norm;
+                ++k;
+                if (k + 1 < r.size() && eh_conector(r[k]) &&
+                    (r[k + 1].capitalizada || r[k + 1].sigla)) {
+                    nome += " " + r[k].norm;
+                    ++k;
+                }
+            }
+            if (!nome.empty()) return nome;
+        }
+    }
+    return "";
+}
+
+// Frase de correção, ou "" se a resposta não contraria fato conhecido.
+std::string correcao_fato(const std::vector<Token>& fala,
+                          const std::vector<Token>& r,
+                          const std::vector<FatoConhecido>& fatos,
+                          const std::unordered_set<std::string>& conhecido) {
+    const bool nao_sabe = admite_nao_saber(r);
+    // Nome do usuário.
+    if (const FatoConhecido* f = achar_fato(fatos, "nome do usuario")) {
+        const std::string dito = nome_apos(
+            r, {{"seu", "nome", "e"}, {"teu", "nome", "e"},
+                {"voce", "se", "chama"}, {"senhor", "se", "chama"}});
+        if (!dito.empty() && dito != f->valor_norm) {
+            return "Seu nome é " + f->valor + ", Senhor.";
+        }
+        // Saudação com nome errado: "Olá, Pipoca!"
+        for (size_t i = 0; i + 1 < r.size(); ++i) {
+            if (r[i].norm != "ola" && r[i].norm != "oi") continue;
+            const Token& n = r[i + 1];
+            if ((n.capitalizada || n.sigla) && n.norm != "senhor" &&
+                n.norm != "senhora" &&
+                f->valor_norm.find(n.norm) == std::string::npos &&
+                !conhecido.count(n.norm)) {
+                return "Olá, " + f->valor + ".";
+            }
+        }
+        if (alguma_sequencia(fala, {{"meu", "nome"}, {"me", "chamo"},
+                                    {"como", "me", "chamo"}}) &&
+            (nao_sabe || !tem_palavra(r, f->valor_norm))) {
+            // Pergunta direta por fato conhecido e a resposta não traz
+            // o valor (evasiva do modelo pequeno): o cérebro responde
+            // com o que guardou, sem inventar além do fato.
+            return "Seu nome é " + f->valor + ", Senhor.";
+        }
+    }
+    // Gato/gata/cachorro/cachorra.
+    struct Pet { const char* chave; const char* palavra; const char* frase; };
+    static const Pet pets[] = {
+        {"gato do usuario", "gato", "Seu gato se chama "},
+        {"gata do usuario", "gata", "Sua gata se chama "},
+        {"cachorro do usuario", "cachorro", "Seu cachorro se chama "},
+        {"cachorra do usuario", "cachorra", "Sua cachorra se chama "},
+    };
+    for (const Pet& pet : pets) {
+        const FatoConhecido* f = achar_fato(fatos, pet.chave);
+        if (!f) continue;
+        const std::string w = pet.palavra;
+        const std::string dito = nome_apos(
+            r, {{w, "se", "chama"}, {"nome", "do", "seu", w, "e"},
+                {"nome", "da", "sua", w, "e"}, {"seu", w, "e"},
+                {"sua", w, "e"}});
+        if (!dito.empty() && dito != f->valor_norm) {
+            return std::string(pet.frase) + f->valor + ", Senhor.";
+        }
+        // Nome desconhecido junto da palavra do pet, sem o nome certo
+        // na resposta: "O gato Pipoca deve estar dormindo."
+        if (tem_palavra(fala, w) && tem_palavra(r, w) &&
+            !tem_palavra(r, f->valor_norm)) {
+            for (const Token& t : r) {
+                const bool nome = t.sigla ||
+                    (t.capitalizada &&
+                     (!t.inicio_frase || !abertura_comum(t.norm)));
+                if (nome && !conhecido.count(t.norm)) {
+                    return std::string(pet.frase) + f->valor + ", Senhor.";
+                }
+            }
+        }
+        if (tem_palavra(fala, w) &&
+            tem_alguma(fala, {"nome", "chama", "chamo"}) &&
+            (nao_sabe || !tem_palavra(r, f->valor_norm))) {
+            return std::string(pet.frase) + f->valor + ", Senhor.";
+        }
+    }
+    // Pet trocado: pergunta por pet sem fato guardado e a resposta
+    // cola nele o nome de outro pet conhecido ("seu cachorro se
+    // chama Biscoito" quando Biscoito e o gato). Honesto, sem inventar.
+    for (const Pet& pet : pets) {
+        if (achar_fato(fatos, pet.chave)) continue;
+        if (!tem_palavra(fala, pet.palavra)) continue;
+        const std::string dito = nome_apos(
+            r, {{pet.palavra, "se", "chama"}});
+        if (dito.empty()) continue;
+        for (const Pet& outro : pets) {
+            const FatoConhecido* f = achar_fato(fatos, outro.chave);
+            if (f && dito == f->valor_norm)
+                return std::string("Não sei o nome do seu ") + pet.palavra +
+                       ", Senhor. " + outro.frase + f->valor + ".";
+        }
+        return std::string("Não sei o nome do seu ") + pet.palavra +
+               ", Senhor. Prefiro não inventar.";
+    }
+    // Cidade.
+    if (const FatoConhecido* f = achar_fato(fatos, "cidade do usuario")) {
+        const std::string dito = nome_apos(
+            r, {{"voce", "mora", "em"}, {"senhor", "mora", "em"}});
+        if (!dito.empty() && dito != f->valor_norm) {
+            return "O Senhor mora em " + f->valor + ".";
+        }
+        if (alguma_sequencia(fala, {{"onde", "eu", "moro"},
+                                    {"minha", "cidade"}}) &&
+            !tem_palavra(r, f->valor_norm)) {
+            return "O Senhor mora em " + f->valor + ".";
+        }
+    }
+    return "";
+}
+
 // ---------- Vocabulário: utilidades de arquivo ----------
 
 std::string sanitizar(const std::string& s) {
@@ -429,7 +747,6 @@ constexpr const char* kArquivo = "vocabulario.tsv";
 VereditoGate conferir(const std::string& fala, const std::string& resposta,
                       const std::string& contexto_conhecido) {
     const std::vector<Token> t_fala = tokenizar(fala);
-    const std::vector<Token> t_resposta = tokenizar(resposta);
     const std::vector<Token> t_contexto = tokenizar(contexto_conhecido);
 
     std::unordered_set<std::string> conhecido;
@@ -437,29 +754,47 @@ VereditoGate conferir(const std::string& fala, const std::string& resposta,
     for (const Token& t : t_contexto) conhecido.insert(t.norm);
 
     VereditoGate v;
+    // 0) Metalinguagem fora; o que sobra é a resposta de verdade.
+    bool limpou = false;
+    const std::string limpa = limpar_meta(resposta, t_fala, limpou);
+    const std::vector<Token> t_resposta = tokenizar(limpa);
     v.palavras_novas = palavras_novas_de(t_resposta, conhecido);
+    if (limpou && !limpa.empty()) v.resposta_corrigida = limpa;
 
-    const std::string contradicao = contradicao_identidade(t_resposta);
-    if (!contradicao.empty()) {
+    auto rejeitar = [&](const std::string& frase) {
         v.aceita = false;
-        v.nota = "A resposta contradiz minha identidade ao dizer \"" +
-                 contradicao +
-                 "\": não sou humano nem outro modelo, sou a Luna.";
+        v.nota = frase;
+        v.resposta_corrigida = frase;
+        v.palavras_novas =
+            palavras_novas_de(tokenizar(frase), conhecido);
         return v;
+    };
+
+    // 1) Fato conhecido errado (ou "não sei" do que se sabe): corrige
+    //    com o fato guardado, sem inventar nada além dele.
+    const std::string correcao = correcao_fato(
+        t_fala, t_resposta, fatos_do_contexto(contexto_conhecido),
+        conhecido);
+    if (!correcao.empty()) return rejeitar(correcao);
+
+    // 2) Identidade.
+    if (!contradicao_identidade(t_resposta).empty()) {
+        return rejeitar("Não sou uma pessoa, Senhor. Sou um assistente "
+                        "rodando neste aparelho.");
     }
 
-    if (pergunta_factual(t_fala) && !admite_nao_saber(t_resposta)) {
-        const std::string entidade =
-            entidade_sem_ancora(t_resposta, conhecido);
-        if (!entidade.empty()) {
-            v.aceita = false;
-            v.nota = "Não tenho essa informação confirmada: a resposta "
-                     "cita \"" +
-                     entidade +
-                     "\", que não está no que eu conheço. Prefiro dizer "
-                     "que não sei a inventar.";
-            return v;
-        }
+    // 3) Pergunta factual com entidade sem âncora: honestidade, sem
+    //    repetir a invenção na frase mostrada.
+    if (pergunta_factual(t_fala) && !admite_nao_saber(t_resposta) &&
+        !entidade_sem_ancora(t_resposta, conhecido).empty()) {
+        return rejeitar("Não sei isso com certeza, Senhor. Prefiro "
+                        "não inventar.");
+    }
+
+    // 4) Era só metalinguagem: não sobrou resposta.
+    if (limpou && limpa.empty() && !aparar(resposta).empty()) {
+        return rejeitar("Desculpe, Senhor, me confundi. Pode repetir "
+                        "a pergunta?");
     }
 
     v.aceita = true;

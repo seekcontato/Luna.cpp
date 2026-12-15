@@ -14,14 +14,24 @@ namespace luna::cerebro {
 // determinística e barata, no espírito do gate do ABR (ancoragem +
 // honestidade, nunca invenção confiante).
 //
-// Regras de rejeição (aceita=false, com nota honesta em pt-BR):
-//   1. Invenção factual ancorada: a fala é pergunta factual (capital de,
+// Regras, nesta ordem:
+//   0. Vazamento de metalinguagem: frase que fala da própria engrenagem
+//      ("cérebro local", "envia sinais", "[fato conhecido]"...) é
+//      removida da resposta (resposta_corrigida), sem rejeitar o resto.
+//      Se o usuário mesmo falou disso (projeto ABR etc.), não é
+//      vazamento e nada é removido, fora as tags entre colchetes.
+//      Se sobrar nada, vira rejeição com frase honesta natural.
+//   1. Fato conhecido errado: nome do usuário ou do gato/gata/cachorro
+//      afirmado diferente do contexto_conhecido ("chave: valor"), ou
+//      "não sei" para fato que o contexto conhece: rejeita e a nota é
+//      a frase certa, montada só do fato guardado (nunca inventa).
+//   2. Invenção factual ancorada: a fala é pergunta factual (capital de,
 //      quem é/foi, quando, onde fica/é, em que ano...) e a resposta traz
 //      nome próprio/entidade (nome capitalizado, sigla ou ano) que NÃO
 //      aparece na fala nem no contexto_conhecido. Sem âncora, não afirma.
 //      Perguntas sobre a própria identidade ("quem é você?") ficam fora
 //      desta regra; quem cuida delas é a regra 2.
-//   2. Contradição de identidade: a resposta diz ser humano/pessoa ou
+//   3. Contradição de identidade: a resposta diz ser humano/pessoa ou
 //      ser outro modelo (ChatGPT, GPT, Claude, Gemini...). Negações
 //      ("não sou humano") são aceitas normalmente.
 // Resposta que admite não saber ("não sei", "não tenho certeza") é
@@ -36,7 +46,12 @@ namespace luna::cerebro {
 // (minúsculas, sem acento), na ordem da primeira aparição, no máximo 64.
 struct VereditoGate {
     bool aceita = true;
-    std::string nota; // vazia quando aceita; explicação honesta quando não
+    // Vazia quando aceita; quando rejeita, é a frase natural a mostrar
+    // no lugar (correção ou honestidade), sem metalinguagem.
+    std::string nota;
+    // Texto final a guardar quando difere do original (metalinguagem
+    // removida, ou a própria nota quando rejeita); "" = manter original.
+    std::string resposta_corrigida;
     std::vector<std::string> palavras_novas;
 };
 

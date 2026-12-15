@@ -3369,3 +3369,60 @@ Serve ainda sem cérebro (aviso explícito; fase 2).
   (carga ~1,0s, RAM pico ~485 MB no Qwen2.5-0.5B nesta VM) e desenho
   em CARREGAMENTO.md; troca de modelo sem reiniciar já existia no
   serve (`/api/model`), progresso/cache ficam pra fase seguinte.
+
+## 29. Luna vira o próprio cérebro; modelo é só um módulo (beta, local)
+
+- Arquitetura invertida: a luna é o cérebro (identidade, memória
+  episódica/longa, emoção nomeada da lista de 29, opinião/preferências
+  aprendidas anti-eco, sono/consolidação, gate, palavras
+  reconstruídas); o modelo GGUF é módulo de linguagem plugável.
+- Cérebro ligado por padrão no chat (`--sem-cerebro`/`/cerebro off`
+  desliga); comandos /quem /cerebro /palavras /emocao /opiniao
+  /dormir /modelo [nome|lista|off] /custo. Trocar/desplugar modelo em
+  runtime não apaga o cérebro; desplugado, o cérebro puro responde
+  identidade/memória/emoção/fato guardado e admite o limite.
+- Sinal invisível: contexto em frases naturais, sem metalinguagem
+  (correção do vazamento visto no telefone com modelo Coder); gate
+  remove vazamento, corrige fato conhecido e pet trocado.
+- Prova medida (Qwen2.5-0.5B-Instruct, VM): ensina e persiste;
+  lembra nome em processo novo; gate corrige gato; emoção nomeada;
+  controle sem cérebro limpo; decode ~6,3 tok/s com e sem cérebro,
+  RAM pico ~487 MB, parede maior pelo rebuild de contexto.
+  Limite: modelo 0.5B ainda troca entidade e o fato desconhecido
+  depende do gate; serve ainda sem cérebro.
+
+## 30. Sem rebuild por turno + ramificações de contexto (beta, local)
+
+- **Lentidão corrigida:** o bloco efêmero de sinais (e a resposta
+  corrigida pelo gate) sai da janela por **rollback**: volta-se ao
+  checkpoint do fim da janela limpa, restaura-se o estado recorrente
+  (foto do shortconv nos LFM; atenção pura não tem estado) e só o turno
+  limpo é reprocessado em lote. Custo O(turno), não O(janela). Fato novo
+  não força rebuild (entra pelo sinal; o prefixo o incorpora no próximo
+  rebuild natural). Fallback raro (mensagem gigante) mantém o rebuild.
+- **Prefixo reaproveitado:** sistema+fatos estáveis ficam no KV; recompor
+  a janela ou trocar de galho reprocessa só resumo+turnos, com log
+  `[ctx] ... prefixo reaproveitado do KV` / `[ctx] sem rebuild: ...`.
+- **Ramificações de contexto do cérebro (galhos):** cada conversa/tema é
+  um galho persistente (`ramificacoes.tsv` versionado, escrita atômica,
+  teto de 60 turnos + resumo) retomável entre execuções e entre modelos
+  (`--galho <nome>`, `/galho <nome>`, `/galhos`; chat retoma o ativo).
+  Fatos/identidade/emoção são do cérebro e valem em todo galho;
+  histórico, resumo e lembranças episódicas (origem `chat:galho:<id>`)
+  são do galho e não misturam. `/clear` apaga só o galho atual.
+- **Gate:** pergunta direta por fato conhecido com resposta evasiva sem
+  o valor vira correção com o fato guardado; emoção perguntada e não
+  nomeada pelo modelo é nomeada pelo cérebro ("Estou confusa, Senhor.").
+- **Medido** (Qwen2.5-0.5B-Instruct, janela ativa 2048, VM,
+  `tools/prova_cerebro.sh` antes/depois): sessão de perguntas
+  125,74s → 82,56–87,26s; prefill+ctx 808 tokens/101,10s →
+  331–332 tokens/~41s; decode ~5,9–6,1 tok/s nos dois; RAM pico
+  487 MB nos dois; controle sem cérebro ~47s. Nome/gato lembrados em
+  processo novo (gate corrige a evasiva do 0,5B), emoção nomeada,
+  cérebro puro ok. `tools/prova_galhos.sh`: retoma galho em processo
+  novo com contexto, galho separado não vaza, troca no processo
+  reaproveita prefixo — 6/6 PASS.
+- Limites: o modelo 0,5B ainda inventa no streaming antes da nota
+  honesta do gate (fato desconhecido); KV não persiste entre processos
+  (retomar reprocessa resumo+últimos turnos, teto limitado); serve
+  ainda sem cérebro/galhos. Nada publicado.

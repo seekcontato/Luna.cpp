@@ -14,6 +14,11 @@ public:
     void forward_embd(const float* emb, int pos) override;
     bool supports_forward_embd() const override { return true; }
     void reset() override;
+    // Shortconv é sequencial: foto/restauração p/ rollback de posição.
+    std::vector<float> snapshot_estado() const override { return conv_state_; }
+    void restaurar_estado(const std::vector<float>& e) override {
+        if (e.size() == conv_state_.size()) conv_state_ = e;
+    }
 
     const float* logits() const override { return logits_.data(); }
     int vocab_size() const override { return cfg_.vocab_size; }
