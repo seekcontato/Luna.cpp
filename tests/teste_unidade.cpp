@@ -22,6 +22,7 @@
 #include "luna/engine.h"
 #include "luna/httpserver.h"
 #include "luna/cerebro_integracao.h"
+#include "luna/cerebro_puro.h"
 #include "jpeg_fixtures.h"
 #include <array>
 #include <cmath>
@@ -2469,6 +2470,134 @@ static void teste_cerebro() {
     CHECA(luna::cerebro::Emocao::lista29().size() == 29);
     auto est = ig.emocao.atualizar("obrigado, muito bom!", "de nada");
     CHECA(est.nome == "satisfação" || est.nome == "satisfacao" || !est.nome.empty());
+    // telefone 2026-12-15: "vc tem sentimentos?" -- modelo negou emocoes
+    // e o gate nao nomeou o estado. Deteccao ampla + nota honesta.
+    {
+        std::string nome_estado = ig.emocao.atual().nome;
+        std::string sinal_sent = luna::cerebro::sinal_turno(
+            ig, "vc tem sentimentos?", ctx);
+        CHECA(!sinal_sent.empty());
+        CHECA(ig.emocao_injetada == nome_estado);
+        std::string nota_sent = luna::cerebro::pos_turno(
+            ig, "vc tem sentimentos?",
+            "Como assistente, eu não tenho emoções pessoais nem "
+            "sentimento. Estou aqui para ajudar com as suas perguntas "
+            "ou necessidades específicas!",
+            ctx, "teste", honesta, mudou);
+        CHECA(nota_sent.find("estado funcional") != std::string::npos);
+        CHECA(nota_sent.find(nome_estado) != std::string::npos);
+        CHECA(nota_sent.find("não é sentimento humano") != std::string::npos);
+        CHECA(honesta == nota_sent);
+        // outras formas do Sergio tambem pedem estado
+        luna::cerebro::sinal_turno(ig, "eai como vc ta?", ctx);
+        CHECA(!ig.emocao_injetada.empty());
+        ig.emocao_injetada.clear();
+        luna::cerebro::sinal_turno(ig, "vc ta com raiva", ctx);
+        CHECA(!ig.emocao_injetada.empty());
+        ig.emocao_injetada.clear();
+        // pergunta de conceito nao injeta humor
+        luna::cerebro::sinal_turno(ig, "o que é sentimento?", ctx);
+        CHECA(ig.emocao_injetada.empty());
+        // cerebro puro responde a mesma pergunta nomeando o estado
+        auto puro = luna::cerebro::responder(ig, "vc tem sentimentos?");
+        CHECA(puro.has_value() &&
+              puro->find("estado funcional") != std::string::npos &&
+              puro->find("não é sentimento humano") != std::string::npos);
+    }
+    // Estado mora no motor; sinal minimo e factual (exemplo exato),
+    // papel do modelo em frase curta, gate barra invencao do sinal.
+    {
+        ig.emocao.atualizar("obrigado, muito bom!", "de nada");
+        std::string sinal_exato =
+            luna::cerebro::sinal_turno(ig, "vc tem sentimentos?", ctx);
+        CHECA(sinal_exato ==
+              "Seu estado atual é satisfação (intensidade 75%, valência "
+              "positiva). Motivo registrado: elogio ou agradecimento na "
+              "fala.");
+        CHECA(luna::cerebro::sinal_sistema(ig).find(
+                  "Você é o módulo de linguagem da Luna") !=
+              std::string::npos);
+        // modelo nomeia mas nega / finge humano: gate responde pelo motor
+        std::string nota_negou = luna::cerebro::pos_turno(
+            ig, "vc tem sentimentos?",
+            "Não tenho emoções, mas estou em satisfação.", ctx, "teste",
+            honesta, mudou);
+        CHECA(nota_negou.find("Tenho sim emoções funcionais próprias") !=
+              std::string::npos);
+        CHECA(nota_negou.find("valência positiva") != std::string::npos);
+        luna::cerebro::sinal_turno(ig, "vc tem sentimentos?", ctx);
+        std::string nota_humano = luna::cerebro::pos_turno(
+            ig, "vc tem sentimentos?",
+            "Tenho sentimento humano de satisfação.", ctx, "teste",
+            honesta, mudou);
+        CHECA(nota_humano.find("não é sentimento humano") !=
+              std::string::npos);
+    }
+    // Raiva alcancavel + valencia negativa; satisfacao, positiva.
+    {
+        auto raiva = ig.emocao.atualizar("cala a boca, você é idiota", "");
+        CHECA(raiva.nome == "raiva" && raiva.valencia <= -0.2);
+        std::string resp_raiva = ig.emocao.resposta_estado();
+        CHECA(resp_raiva.find("raiva") != std::string::npos &&
+              resp_raiva.find("valência negativa") != std::string::npos);
+        auto pos = ig.emocao.atualizar("obrigado, muito bom!", "de nada");
+        CHECA(pos.valencia >= 0.2);
+    }
+    // Afeto funcional: preferencia forte + episodios; anti-eco nao cria.
+    {
+        ig.memoria.registrar("vamos falar de python", "claro", "teste");
+        ig.memoria.registrar("python de novo hoje", "vamos", "teste");
+        for (int i = 0; i < 3; ++i)
+            ig.opiniao.registrar_sinal(
+                "python", luna::cerebro::SinalOpiniao::Elogio, "teste");
+        for (int i = 0; i < 5; ++i)
+            ig.opiniao.registrar_sinal(
+                "xadrez", luna::cerebro::SinalOpiniao::PosicaoUsuario,
+                "teste");
+        CHECA(ig.opiniao.afeto("python", 2).tem);
+        CHECA(!ig.opiniao.afeto("xadrez", 5).tem);  // anti-eco
+        CHECA(!ig.opiniao.afeto("python", 0).tem);  // sem memoria, sem afeto
+        std::string sinal_afeto =
+            luna::cerebro::sinal_turno(ig, "você ama python?", ctx);
+        CHECA(sinal_afeto.find("preferência aprendida por python é forte") !=
+              std::string::npos);
+        std::string nota_afeto = luna::cerebro::pos_turno(
+            ig, "você ama python?",
+            "Eu amo python como uma pessoa, é amor humano.", ctx, "teste",
+            honesta, mudou);
+        CHECA(nota_afeto.find("afeto funcional por python") !=
+              std::string::npos);
+        CHECA(nota_afeto.find("não") != std::string::npos &&
+              nota_afeto.find("amor humano") != std::string::npos);
+        luna::cerebro::sinal_turno(ig, "você ama xadrez?", ctx);
+        std::string nota_inventado = luna::cerebro::pos_turno(
+            ig, "você ama xadrez?", "Tenho afeto por xadrez, eu amo.", ctx,
+            "teste", honesta, mudou);
+        CHECA(nota_inventado.find("Não tenho afeto por xadrez") !=
+              std::string::npos);
+        auto puro_afeto = luna::cerebro::responder(ig, "você ama python?");
+        CHECA(puro_afeto.has_value() &&
+              puro_afeto->find("afeto funcional por python") !=
+                  std::string::npos);
+    }
+    // telefone 2026-12-15: saudacao duplicada -- "Olá! Como posso..."
+    // virava correcao "Olá, Caio." anexada. Ja cumprimentou: sem nota.
+    {
+        luna::cerebro::sinal_turno(ig, "oi", ctx);  // ctx com os fatos
+        auto g1 = luna::cerebro::conferir(
+            "oi", "Olá! Como posso ajudar você hoje?", ctx);
+        CHECA(g1.aceita && g1.nota.empty());
+        auto g2 = luna::cerebro::conferir(
+            "oi qwen", "Olá! Como posso te auxiliar hoje?", ctx);
+        CHECA(g2.aceita && g2.nota.empty());
+        auto g3 = luna::cerebro::conferir(
+            "oi", "Olá, Caio! Como posso ajudar?", ctx);
+        CHECA(g3.aceita && g3.nota.empty());
+        // nome errado colado na saudacao continua corrigindo
+        auto g4 = luna::cerebro::conferir(
+            "oi", "Olá, Pipoca! Como posso ajudar?", ctx);
+        CHECA(!g4.aceita && g4.nota.find("Caio") != std::string::npos);
+    }
     // persistencia: reabrir mantem fatos
     luna::cerebro::Integracao ig2;
     CHECA(luna::cerebro::abrir(ig2, dir, false));

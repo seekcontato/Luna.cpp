@@ -15,11 +15,13 @@
 //   - memória: "qual meu nome?", "qual o nome do meu gato?",
 //     "onde eu moro?", "do que eu gosto?", "o que você sabe sobre mim?",
 //     e qualquer pergunta que case com um fato guardado;
-//   - emoção: "como você está?", "qual sua emoção?" (estado funcional
-//     nomeado, não sentimento humano);
-//   - opinião: ainda NÃO há peça de opinião/preferências na Luna, então
-//     "o que você acha de X?" recebe um "ainda não tenho opinião"
-//     honesto — nunca uma opinião inventada;
+//   - emoção: "como você está?", "qual sua emoção?", "vc tem
+//     sentimentos?", "eai como vc ta?" (estado funcional nomeado,
+//     não sentimento humano);
+//   - opinião/afeto: "você ama X?", "tem afeto por X?" respondem pela
+//     preferência aprendida forte + episódios guardados (afeto
+//     funcional honesto, anti-eco, nunca amor humano fingido); sem
+//     experiência, "ainda não tenho" honesto;
 //   - aprendizado: "meu nome é X", "meu gato se chama Y", "moro em Z",
 //     "eu gosto de W" etc. gravam o fato na memória (via
 //     Memoria::registrar, que extrai, substitui fato antigo da mesma
@@ -44,6 +46,7 @@
 #include "luna/cerebro_emocao.h"
 #include "luna/cerebro_integracao.h"
 #include "luna/cerebro_memoria.h"
+#include "luna/cerebro_opiniao.h"
 
 #include <optional>
 #include <string>
@@ -57,6 +60,7 @@ struct EstadoPuro {
     Memoria* memoria = nullptr;
     Emocao* emocao = nullptr;
     std::string origem = "cerebro-puro";  // gravada no episódio
+    OpiniaoAprendida* opiniao = nullptr;  // afeto/opinião, se ligada
 };
 
 // Tenta responder à fala só com o cérebro. Devolve a resposta pronta

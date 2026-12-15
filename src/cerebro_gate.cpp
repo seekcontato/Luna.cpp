@@ -307,6 +307,7 @@ bool abertura_comum(const std::string& norm) {
         "hoje", "ontem", "amanha", "agora", "depois", "antes", "aqui",
         "ali", "la", "muito", "pouco", "bem", "mal", "obrigado",
         "obrigada", "oi", "ola", "tchau", "pois", "bom", "boa", "feliz",
+        "tudo", "posso", "eai",
         "infelizmente", "geralmente", "normalmente", "atualmente",
         "antigamente", "segundo", "conforme", "alem", "apesar",
         "portanto", "logo", "assim", "tambem", "ja", "ainda", "sempre",
@@ -634,11 +635,15 @@ std::string correcao_fato(const std::vector<Token>& fala,
         if (!dito.empty() && dito != f->valor_norm) {
             return "Seu nome é " + f->valor + ", Senhor.";
         }
-        // Saudação com nome errado: "Olá, Pipoca!"
+        // Saudação com nome errado: "Olá, Pipoca!". Só vale nome colado
+        // na saudação, na mesma frase: em "Olá! Como posso ajudar?" o
+        // "Como" abre frase nova (inicio_frase) e não é nome — corrigir
+        // aí duplicava a saudação ("Olá, Sergio." anexado, telefone).
         for (size_t i = 0; i + 1 < r.size(); ++i) {
             if (r[i].norm != "ola" && r[i].norm != "oi") continue;
             const Token& n = r[i + 1];
-            if ((n.capitalizada || n.sigla) && n.norm != "senhor" &&
+            if ((n.capitalizada || n.sigla) && !n.inicio_frase &&
+                !abertura_comum(n.norm) && n.norm != "senhor" &&
                 n.norm != "senhora" &&
                 f->valor_norm.find(n.norm) == std::string::npos &&
                 !conhecido.count(n.norm)) {

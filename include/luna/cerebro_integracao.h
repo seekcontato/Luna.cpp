@@ -24,6 +24,16 @@ struct Integracao {
     bool vocab_ok = false;
     std::string ultimo_gate;
     std::string emocao_injetada;
+    // Retrato completo (nome/intensidade/motivo) do estado consultado
+    // no motor e injetado neste turno; o gate confere a resposta do
+    // modelo contra ele. Válido só com estado_injetado_ok.
+    EstadoEmocional estado_injetado;
+    bool estado_injetado_ok = false;
+    // Idem pro afeto perguntado neste turno: texto honesto do motor e
+    // se há afeto formado, pro gate barrar invenção vinda do sinal.
+    std::string afeto_texto_injetado;
+    bool afeto_tem_injetado = false;
+    bool afeto_injetado_ok = false;
 };
 
 // --cerebro-dir > $LUNA_CEREBRO_DIR > ~/.luna/cerebro

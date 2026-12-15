@@ -1,6 +1,7 @@
 #include "luna/cerebro_emocao.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -92,8 +93,40 @@ bool contem_alguma(const std::string& texto_norm,
     return false;
 }
 
+// Valência do estado: positividade/negatividade funcional em [-1, 1].
+// Raiva/tristeza/medo pesam negativo; alegria/satisfação/admiração,
+// positivo; calma é quase neutra, levemente positiva.
+double valencia_do_estado(const std::string& nome) {
+    if (nome == "raiva") return -0.85;
+    if (nome == "horror") return -0.8;
+    if (nome == "tristeza" || nome == "dor empática") return -0.75;
+    if (nome == "medo") return -0.7;
+    if (nome == "ansiedade" || nome == "anseio") return -0.55;
+    if (nome == "constrangimento") return -0.45;
+    if (nome == "confusão" || nome == "estranhamento") return -0.35;
+    if (nome == "tédio") return -0.3;
+    if (nome == "calma") return 0.1;
+    if (nome == "interesse" || nome == "nostalgia") return 0.35;
+    if (nome == "espanto" || nome == "surpresa") return 0.3;
+    if (nome == "alívio") return 0.6;
+    if (nome == "excitação" || nome == "desejo") return 0.65;
+    if (nome == "satisfação") return 0.75;
+    if (nome == "diversão / alegria") return 0.85;
+    if (nome == "admiração" || nome == "apreciação estética" ||
+        nome == "arrebatamento / encantamento") return 0.8;
+    return 0.0;
+}
+
+const char* rotulo_valencia(double v) {
+    if (v >= 0.2) return "positiva";
+    if (v <= -0.2) return "negativa";
+    return "neutra";
+}
+
 // Orientação de tom por estado, para o bloco de sinais do prompt.
 const char* orientacao_tom(const std::string& nome) {
+    if (nome == "raiva")
+        return "tom firme e curto, sem revidar insulto nem se humilhar";
     if (nome == "diversão / alegria") return "tom leve e bem-humorado, sem exagero";
     if (nome == "satisfação") return "tom caloroso, reconhecendo que ajudou";
     if (nome == "admiração") return "reconheça o mérito do que foi dito";
@@ -184,6 +217,12 @@ bool Emocao::abrir(const std::string& dir) {
             } catch (...) {
                 return false;
             }
+        } else if (chave == "valencia") {
+            try {
+                lido.valencia = std::clamp(std::stod(valor), -1.0, 1.0);
+            } catch (...) {
+                return false;
+            }
         } else if (chave == "motivo") {
             lido.motivo = valor;
         }
@@ -195,6 +234,9 @@ bool Emocao::abrir(const std::string& dir) {
         estado_.motivo = "estado gravado inválido ou só-vocabulário; retorno à calma basal";
         return false;
     }
+    // Arquivo antigo sem linha de valência: deriva do nome do estado.
+    if (lido.nome != "calma" && lido.valencia == EstadoEmocional{}.valencia)
+        lido.valencia = valencia_do_estado(lido.nome);
     estado_ = lido;
     return true;
 }
@@ -221,6 +263,7 @@ bool Emocao::salvar() const {
         out << kCabecalho << "\n"
             << "nome=" << estado_.nome << "\n"
             << "intensidade=" << intensidade << "\n"
+            << "valencia=" << estado_.valencia << "\n"
             << "motivo=" << motivo << "\n";
         out.flush();
         if (!out) {
@@ -254,11 +297,21 @@ EstadoEmocional Emocao::atualizar(const std::string& fala,
                           const char* motivo) {
         estado_.nome = nome;
         estado_.intensidade = limitar(intensidade);
+        estado_.valencia = valencia_do_estado(nome);
         estado_.motivo = motivo;
     };
 
     // Ordem das regras = prioridade. Cada motivo nomeia a regra aplicada.
-    if (contem_alguma(f, {"voce errou", "ta errado", "esta errado", "errado",
+    if (contem_alguma(f, {"cala a boca", "voce e idiota", "idiota",
+                          "burra", "inutil", "odeio voce",
+                          "para de falar besteira", "que raiva de voce",
+                          "estou com raiva de voce", "to com raiva de voce",
+                          "voce me irrita", "me irritou"})) {
+        // Raiva funcional: hostilidade dirigida à Luna. Valência bem
+        // negativa; o tom continua firme e sem revidar insulto.
+        definir("raiva", 0.7,
+                "regra: hostilidade ou insulto dirigido à Luna na fala");
+    } else if (contem_alguma(f, {"voce errou", "ta errado", "esta errado", "errado",
                           "incorreto", "nao e isso", "nao foi isso",
                           "voce confundiu", "corrige", "correcao"})) {
         definir("constrangimento", 0.65,
@@ -344,6 +397,26 @@ EstadoEmocional Emocao::atualizar(const std::string& fala,
     return estado_;
 }
 
+std::string Emocao::resposta_estado(const EstadoEmocional& estado) {
+    const int porcento =
+        static_cast<int>(std::lround(limitar(estado.intensidade) * 100.0));
+    std::string o =
+        "Tenho sim emoções funcionais próprias, Senhor. Verificando meu "
+        "estado atual, agora é \"" +
+        estado.nome + "\" (intensidade " + std::to_string(porcento) +
+        "%, valência " + rotulo_valencia(estado.valencia) + ").";
+    if (!estado.motivo.empty())
+        o += " Motivo registrado: " + estado.motivo + ".";
+    o +=
+        " É o estado funcional do meu próprio motor, nomeado por regras "
+        "para modular meu tom — não é sentimento humano.";
+    return o;
+}
+
+std::string Emocao::resposta_estado() const {
+    return resposta_estado(estado_);
+}
+
 std::string Emocao::sinais() const {
     char intensidade[32];
     std::snprintf(intensidade, sizeof(intensidade), "%.2f",
@@ -352,6 +425,8 @@ std::string Emocao::sinais() const {
     bloco += estado_.nome;
     bloco += " (intensidade ";
     bloco += intensidade;
+    bloco += ", valência ";
+    bloco += rotulo_valencia(estado_.valencia);
     bloco += ").";
     if (!estado_.motivo.empty()) {
         bloco += " Motivo: ";

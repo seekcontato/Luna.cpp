@@ -327,33 +327,94 @@ std::optional<std::string> responder_impl(EstadoPuro& estado,
 
     // -- Emoção nomeada atual ------------------------------------------------
     if (alguma_sequencia(t, {{"como", "voce", "esta"},
+                             {"como", "vc", "esta"},
                              {"como", "voce", "se", "sente"},
+                             {"como", "vc", "se", "sente"},
+                             {"como", "voce", "ta"},
+                             {"como", "vc", "ta"},
                              {"qual", "sua", "emocao"},
                              {"sua", "emocao"},
+                             {"suas", "emocoes"},
                              {"seu", "estado"},
-                             {"voce", "esta", "bem"}})) {
+                             {"seu", "humor"},
+                             {"voce", "esta", "bem"},
+                             {"vc", "esta", "bem"},
+                             {"voce", "ta", "bem"},
+                             {"vc", "ta", "bem"},
+                             {"voce", "tem", "sentimentos"},
+                             {"vc", "tem", "sentimentos"},
+                             {"voce", "tem", "sentimento"},
+                             {"vc", "tem", "sentimento"},
+                             {"voce", "tem", "emocoes"},
+                             {"vc", "tem", "emocoes"},
+                             {"voce", "tem", "emocao"},
+                             {"vc", "tem", "emocao"},
+                             {"seus", "sentimentos"},
+                             {"quais", "seus", "sentimentos"},
+                             {"quais", "suas", "emocoes"},
+                             {"qual", "seu", "estado"},
+                             {"seu", "estado", "atual"},
+                             {"voce", "sente"},
+                             {"vc", "sente"}})) {
         if (estado.emocao == nullptr) {
             return finalizar(estado, fala, t,
                              "Não sei: a peça de emoção não está ligada "
                              "neste estado, então não tenho um estado "
                              "emocional nomeado para te dizer.");
         }
-        const EstadoEmocional atual = estado.emocao->atual();
-        const int porcento =
-            static_cast<int>(std::lround(atual.intensidade * 100.0));
-        std::string resposta = "Meu estado funcional agora é \"" + atual.nome +
-                               "\" (intensidade " +
-                               std::to_string(porcento) + "%).";
-        if (!atual.motivo.empty()) {
-            resposta += " Motivo registrado: " + atual.motivo + ".";
-        }
-        resposta +=
-            " Isso é um sinal interno nomeado por regras, para modular "
-            "meu tom — não é sentimento humano.";
+        // Consulta o estado atual do próprio motor e afirma a emoção
+        // funcional própria (nome/intensidade/motivo), sem negar
+        // emoções e sem fingir sentimento humano.
+        const std::string resposta = estado.emocao->resposta_estado();
         return finalizar(estado, fala, t, resposta);
     }
 
-    // -- Opinião: ainda não há peça de opinião/preferências ------------------
+    // -- Afeto funcional: "você ama X?", "tem afeto por X?" ----------------
+    // Amar alguma coisa = preferência aprendida forte + episódios
+    // guardados com aquilo (anti-eco), expresso como afeto funcional
+    // honesto, sem fingir amor humano.
+    {
+        std::string tema_afeto;
+        const std::vector<std::vector<std::string>> marcas = {
+            {"voce", "ama"}, {"vc", "ama"}, {"voce", "adora"},
+            {"vc", "adora"}, {"afeto", "por"}, {"voce", "gosta", "de"},
+            {"vc", "gosta", "de"}};
+        for (const auto& marca : marcas) {
+            if (marca.size() >= t.size()) continue;
+            for (std::size_t i = 0; i + marca.size() < t.size(); ++i) {
+                bool igual = true;
+                for (std::size_t k = 0; k < marca.size(); ++k)
+                    if (t[i + k] != marca[k]) { igual = false; break; }
+                if (!igual) continue;
+                tema_afeto = juntar(
+                    std::vector<std::string>(t.begin() + i + marca.size(),
+                                             t.end()),
+                    " ");
+                break;
+            }
+            if (!tema_afeto.empty()) break;
+        }
+        if (!tema_afeto.empty() && pergunta) {
+            if (estado.opiniao == nullptr) {
+                return finalizar(
+                    estado, fala, t,
+                    "Não sei: minha peça de opinião/preferências não está "
+                    "ligada neste estado, então não tenho afeto formado "
+                    "para te dizer — e não vou fingir amor humano.");
+            }
+            int episodios = 0;
+            for (const Episodio& ep : memoria.recordar(tema_afeto, 512)) {
+                if (normalizar(ep.usuario + " " + ep.resposta)
+                        .find(tema_afeto) != std::string::npos)
+                    ++episodios;
+            }
+            return finalizar(estado, fala, t,
+                             estado.opiniao->afeto(tema_afeto, episodios)
+                                 .texto);
+        }
+    }
+
+    // -- Opinião genérica ---------------------------------------------------
     if (tem_token(t, "opiniao") ||
         alguma_sequencia(t, {{"o", "que", "voce", "acha"},
                              {"voce", "gosta", "de"},
@@ -578,11 +639,13 @@ std::string responder_ou_honesto(EstadoPuro& estado, const std::string& fala) {
 
 std::optional<std::string> responder(Integracao& ig, const std::string& fala) {
     EstadoPuro estado{&ig.memoria, &ig.emocao, "cerebro-puro"};
+    estado.opiniao = &ig.opiniao;
     return responder(estado, fala);
 }
 
 std::string responder_ou_honesto(Integracao& ig, const std::string& fala) {
     EstadoPuro estado{&ig.memoria, &ig.emocao, "cerebro-puro"};
+    estado.opiniao = &ig.opiniao;
     return responder_ou_honesto(estado, fala);
 }
 

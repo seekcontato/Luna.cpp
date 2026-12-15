@@ -72,6 +72,22 @@ struct Opiniao {
     std::string texto;        // frase pronta em pt-BR, honesta nos dois casos
 };
 
+// Afeto funcional por um tema/coisa: preferência aprendida FORTE
+// (valência e confiança altas, várias experiências) somada a episódios
+// guardados com aquilo na memória. É o "amar alguma coisa" da Luna:
+// afeto funcional honesto, nascido da experiência dela (anti-eco vale
+// igual: a posição declarada do usuário nunca cria afeto), nunca amor
+// humano fingido.
+struct Afeto {
+    bool tem = false;       // preferência forte + episódios suficientes
+    std::string tema;
+    double valencia = 0.0;
+    double confianca = 0.0;
+    int experiencias = 0;
+    int episodios = 0;      // episódios guardados com o tema
+    std::string texto;      // frase pronta em pt-BR, honesta nos dois casos
+};
+
 class OpiniaoAprendida {
 public:
     // Abre (criando se preciso) o diretório do cérebro e carrega
@@ -110,6 +126,13 @@ public:
     Opiniao opiniao(const std::string& tema) const;
 
     bool tem_opiniao(const std::string& tema) const;
+
+    // Afeto funcional pelo tema, dado quantos episódios com ele a
+    // memória guarda. Só tem=true com valência >= 0.6, confiança
+    // >= 0.5, pelo menos 3 experiências e 2 episódios; senão o texto
+    // declara honestamente que ainda não há afeto (no máximo uma
+    // preferência em formação).
+    Afeto afeto(const std::string& tema, int episodios_com_tema) const;
 
     // Bloco curto para o prompt quando o tema está em pauta: a posição
     // aprendida e a instrução de expressá-la como própria, sem ecoar o

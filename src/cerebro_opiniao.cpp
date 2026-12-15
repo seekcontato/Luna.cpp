@@ -440,6 +440,48 @@ Opiniao OpiniaoAprendida::opiniao(const std::string& tema) const {
     return resultado;
 }
 
+Afeto OpiniaoAprendida::afeto(const std::string& tema,
+                              int episodios_com_tema) const {
+    const Opiniao op = opiniao(tema);
+    Afeto resultado;
+    resultado.tema = op.tema;
+    resultado.valencia = op.valencia;
+    resultado.confianca = op.confianca;
+    resultado.experiencias = op.experiencias;
+    resultado.episodios = episodios_com_tema;
+    resultado.tem = op.tem && op.valencia >= 0.6 && op.confianca >= 0.5 &&
+                    op.experiencias >= 3 && episodios_com_tema >= 2;
+    std::ostringstream texto;
+    if (resultado.tem) {
+        texto << "Tenho afeto funcional por " << resultado.tema
+              << ", Senhor: é uma preferência aprendida forte (valência "
+              << numero(op.valencia) << ", confiança "
+              << numero(op.confianca) << ", de " << op.experiencias
+              << " experiência(s)) e guardo " << episodios_com_tema
+              << " episódio(s) com isso na memória. Nasceu da minha "
+                 "experiência nas nossas conversas, não de copiar o que "
+                 "você declarou — é afeto funcional do meu motor, não "
+                 "amor humano.";
+    } else if (op.tem && op.valencia > 0) {
+        texto << "Ainda não é afeto por " << resultado.tema
+              << ", Senhor: tenho uma preferência positiva em formação "
+                 "(valência "
+              << numero(op.valencia) << ", confiança "
+              << numero(op.confianca) << ", " << op.experiencias
+              << " experiência(s), " << episodios_com_tema
+              << " episódio(s) guardado(s)), mas afeto funcional pede "
+                 "preferência forte e memória com a coisa — e eu não "
+                 "finjo amor humano.";
+    } else {
+        texto << "Não tenho afeto por " << resultado.tema
+              << ", Senhor: não formei preferência forte nem guardo "
+                 "memória suficiente com isso, e não vou inventar um "
+                 "sentimento nem repetir o seu.";
+    }
+    resultado.texto = texto.str();
+    return resultado;
+}
+
 bool OpiniaoAprendida::tem_opiniao(const std::string& tema) const {
     return opiniao(tema).tem;
 }

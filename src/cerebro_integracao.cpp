@@ -1,6 +1,7 @@
 #include "luna/cerebro_integracao.h"
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <set>
@@ -43,6 +44,45 @@ static bool saudacao_curta(const std::string& fala) {
     std::string n = norm(fala);
     return p.empty() || n.find("bom dia") != std::string::npos ||
            n.find("boa tarde") != std::string::npos || n.find("boa noite") != std::string::npos;
+}
+
+// Pergunta pelo estado/sentimento da própria luna, nas formas que o
+// Sergio realmente usa ("vc tem sentimentos?", "eai como vc ta?",
+// "vc ta com raiva"). Exige referência a ela (vc/você/seu/sua): pergunta
+// de conceito ("o que é sentimento?") não injeta humor.
+static bool pede_estado_emocional(const std::string& nf) {
+    auto tem = [&](const char* trecho) {
+        return nf.find(trecho) != std::string::npos;
+    };
+    if (tem("como voce esta") || tem("como vc esta") ||
+        tem("como voce se sente") || tem("como vc se sente") ||
+        tem("como vai voce") || tem("como vai vc") ||
+        tem("como voce ta") || tem("como vc ta") ||
+        tem("voce esta bem") || tem("vc esta bem") ||
+        tem("voce ta bem") || tem("vc ta bem") ||
+        tem("tudo bem com voce") || tem("tudo bem com vc") ||
+        tem("seu humor") || tem("seu estado") ||
+        tem("sua emocao") || tem("suas emocoes") ||
+        tem("seu sentimento") || tem("seus sentimentos"))
+        return true;
+    const bool ela = tem("voce") || tem(" vc") || nf.rfind("vc ", 0) == 0 ||
+                     nf == "vc";
+    if (!ela) return false;
+    if (tem("sentimento") || tem("emocao") || tem("emocoes") ||
+        tem("voce sente") || tem("vc sente") ||
+        tem("voce esta sentindo") || tem("vc esta sentindo") ||
+        tem("voce ta sentindo") || tem("vc ta sentindo"))
+        return true;
+    // "vc ta com raiva", "voce esta triste?" e afins.
+    static const char* estados[] = {
+        "triste", "feliz", "com raiva", "irritada", "calma", "ansiosa",
+        "com medo", "assustada", "entediada", "cansada", "bem", "mal",
+    };
+    if (tem("voce esta ") || tem("vc esta ") || tem("voce ta ") ||
+        tem("vc ta ")) {
+        for (const char* e : estados) if (tem(e)) return true;
+    }
+    return false;
 }
 
 
@@ -111,28 +151,26 @@ static bool fato_pedido(const std::string& chave_norm,
     return false;
 }
 
-// Humor em palavra simples, só quando perguntado.
-static std::string frase_humor(const std::string& nome) {
-    const std::string n = norm(nome);
-    static const std::pair<const char*, const char*> mapa[] = {
-        {"calma", "calma"}, {"satisfacao", "satisfeita"},
-        {"diversao", "alegre"}, {"interesse", "curiosa"},
-        {"confusao", "confusa"}, {"constrangimento", "sem graça"},
-        {"admiracao", "admirada"}, {"alivio", "aliviada"},
-        {"ansiedade", "ansiosa"}, {"anseio", "ansiosa"},
-        {"espanto", "espantada"}, {"surpresa", "surpresa"},
-        {"estranhamento", "estranhando"}, {"excitacao", "animada"},
-        {"medo", "com medo"}, {"horror", "assustada"},
-        {"nostalgia", "nostálgica"}, {"raiva", "irritada"},
-        {"tedio", "entediada"}, {"tristeza", "triste"},
-        {"dor empatica", "comovida"}, {"desejo", "com vontade"},
-        {"encantamento", "encantada"}, {"apreciacao", "apreciando"},
-    };
-    for (auto& [chave, adjetivo] : mapa) {
-        if (n.find(chave) != std::string::npos)
-            return std::string("Agora você está ") + adjetivo + ".";
-    }
-    return "Agora o seu humor é " + sanitizar(nome) + ".";
+// Sinal de estado quando perguntado: MÍNIMO e factual. O estado mora
+// no motor (peça Emocao), não no prompt -- aqui vão só os fatos do
+// retrato consultado (nome/intensidade/valência/motivo), sem instrução
+// teatral que o modelo pequeno não entende ou repete inventando. Quem
+// garante a resposta afirmativa e honesta é o gate no pos_turno.
+static std::string frase_estado(const EstadoEmocional& estado) {
+    const int porcento = static_cast<int>(
+        std::lround(std::clamp(estado.intensidade, 0.0, 1.0) * 100.0));
+    std::string motivo = sanitizar(estado.motivo);
+    const std::string prefixo = "regra: ";
+    if (motivo.rfind(prefixo, 0) == 0) motivo = motivo.substr(prefixo.size());
+    std::string o = "Seu estado atual é " + sanitizar(estado.nome) +
+                    " (intensidade " + std::to_string(porcento) +
+                    "%, valência " +
+                    (estado.valencia >= 0.2
+                         ? "positiva"
+                         : (estado.valencia <= -0.2 ? "negativa" : "neutra")) +
+                    ").";
+    if (!motivo.empty()) o += " Motivo registrado: " + motivo + ".";
+    return o;
 }
 
 std::string dir_padrao(const std::string& opt_dir) {
@@ -164,9 +202,13 @@ bool abrir(Integracao& ig, const std::string& dir, bool verbose) {
 }
 
 std::string sinal_sistema(const Integracao& ig) {
-    // Só afirmações simples + honestidade curta. Sem nomear a
-    // engrenagem: o que está aqui o modelo pode repetir em voz alta.
-    std::string o;
+    // Papel em frase curta + afirmações simples + honestidade curta.
+    // O estado/memória moram no motor; o prompt só carrega fatos que o
+    // modelo entende, sem instrução teatral pra ele repetir/inventar.
+    std::string o =
+        "Você é o módulo de linguagem da Luna; a memória e o estado "
+        "dela ficam no motor.";
+    if (!ig.memoria.fatos().empty()) o += ' ';
     for (auto& f : ig.memoria.fatos()) {
         const std::string frase = fato_para_frase(f);
         if (frase.empty()) continue;
@@ -188,12 +230,11 @@ std::string sinal_turno(Integracao& ig, const std::string& fala,
     for (auto& f : ig.memoria.fatos()) contexto_conhecido += f + "\n";
 
     const std::string nf = norm(fala);
-    const bool pede_estado =
-        nf.find("como voce esta") != std::string::npos ||
-        nf.find("como voce se sente") != std::string::npos ||
-        nf.find("como vai voce") != std::string::npos ||
-        nf.find("voce esta bem") != std::string::npos ||
-        nf.find("seu humor") != std::string::npos;
+    const bool pede_estado = pede_estado_emocional(nf);
+    // Retrato do turno anterior não vale pra este.
+    ig.emocao_injetada.clear();
+    ig.estado_injetado_ok = false;
+    ig.afeto_injetado_ok = false;
 
     // Saudação pura: nada é injetado (anti-atrator 1.8.2).
     if (saudacao_curta(fala) && !pede_estado) return "";
@@ -255,26 +296,75 @@ std::string sinal_turno(Integracao& ig, const std::string& fala,
     // natural, sem rotulo de engrenagem. Sem experiencia, nada entra.
     {
         std::string tema;
-        for (const char* marca : {"acha de ", "opiniao sobre ", "opinião sobre "}) {
+        bool pergunta_afeto = false;
+        for (const char* marca : {"acha de ", "opiniao sobre ", "opinião sobre ",
+                                  "voce ama ", "vc ama ", "voce adora ",
+                                  "vc adora ", "afeto por ",
+                                  "voce gosta de ", "vc gosta de "}) {
             size_t pos = nf.find(marca);
-            if (pos != std::string::npos) { tema = fala.substr(pos + std::string(marca).size()); break; }
+            if (pos != std::string::npos) {
+                // Tema sai do texto normalizado: offsets em bytes da
+                // fala original deslocam com acentos ("você").
+                tema = nf.substr(pos + std::string(marca).size());
+                const std::string m = marca;
+                pergunta_afeto = m.find("ama") != std::string::npos ||
+                                 m.find("adora") != std::string::npos ||
+                                 m.find("afeto") != std::string::npos ||
+                                 m.find("gosta") != std::string::npos;
+                break;
+            }
         }
         while (!tema.empty() && (tema.back()=='?'||tema.back()=='.'||tema.back()==' ')) tema.pop_back();
+        while (!tema.empty() && tema.front()==' ') tema.erase(tema.begin());
         if (!tema.empty()) {
             ig.tema_atual = tema;
-            auto op = ig.opiniao.opiniao(tema);
-            if (op.tem)
-                junta(std::string(op.valencia < 0 ? "Você não gosta de " : "Você gosta de ") + tema +
-                      " por experiência própria; se perguntarem, diga sua posição.");
-            else
-                junta("Você ainda não tem opinião própria sobre " + tema +
-                      "; se perguntarem, admita isso sem inventar.");
+            if (pergunta_afeto) {
+                // Afeto = preferência forte + episódios com a coisa.
+                int episodios = 0;
+                const std::string nt = norm(tema);
+                for (const auto& ep : ig.memoria.recordar(tema, 512)) {
+                    if (norm(ep.usuario + " " + ep.resposta).find(nt) !=
+                        std::string::npos)
+                        ++episodios;
+                }
+                const Afeto af = ig.opiniao.afeto(tema, episodios);
+                ig.afeto_texto_injetado = af.texto;
+                ig.afeto_tem_injetado = af.tem;
+                ig.afeto_injetado_ok = true;
+                if (af.tem) {
+                    char buf[256];
+                    std::snprintf(
+                        buf, sizeof(buf),
+                        "Sua preferência aprendida por %s é forte "
+                        "(valência %.2f, confiança %.2f, %d experiências, "
+                        "%d episódios guardados).",
+                        sanitizar(tema).c_str(), af.valencia, af.confianca,
+                        af.experiencias, af.episodios);
+                    junta(buf);
+                } else {
+                    junta("Você ainda não tem afeto formado por " +
+                          sanitizar(tema) + ".");
+                }
+            } else {
+                auto op = ig.opiniao.opiniao(tema);
+                if (op.tem)
+                    junta("Sua posição aprendida sobre " + sanitizar(tema) +
+                          (op.valencia < 0 ? " é desfavorável."
+                                           : " é favorável."));
+                else
+                    junta("Você ainda não tem opinião própria sobre " +
+                          sanitizar(tema) + ".");
+            }
         }
     }
-    // Humor só quando perguntado; nunca por intensidade sozinha.
+    // Estado só quando perguntado; nunca por intensidade sozinha. A
+    // consulta é no estado atual do próprio motor, e o retrato fica
+    // guardado pro gate conferir a resposta contra ele.
     if (pede_estado) {
-        junta(frase_humor(ig.emocao.atual().nome));
-        ig.emocao_injetada = ig.emocao.atual().nome;
+        ig.estado_injetado = ig.emocao.atual();
+        ig.estado_injetado_ok = true;
+        ig.emocao_injetada = ig.estado_injetado.nome;
+        junta(frase_estado(ig.estado_injetado));
     }
     return bloco;
 }
@@ -299,24 +389,65 @@ std::string pos_turno(Integracao& ig, const std::string& fala,
     }
     if (!ig.tema_atual.empty())
         ig.opiniao.detectar_e_registrar(fala, ig.tema_atual, origem);
-    // Emoção perguntada e não nomeada pelo modelo: o cérebro nomeia o
-    // próprio estado funcional (nota honesta, sem fingir sentimento).
+    // Emoção perguntada: a resposta tem de afirmar o estado consultado
+    // no motor, pelo nome, sem negar emoções e sem fingir sentimento
+    // humano. Modelo pequeno nega ("não tenho emoções") ou inventa
+    // sentimento humano mesmo nomeando o estado — nos dois casos, e
+    // também se o gate rejeitou por outro motivo, quem responde é o
+    // cérebro, com o retrato consultado (nome/intensidade/motivo).
     std::string nota_emocao;
-    if (!ig.emocao_injetada.empty() && v.aceita) {
+    if (ig.estado_injetado_ok) {
         const std::string nr = norm(resposta);
-        const std::string ne = norm(ig.emocao_injetada);
-        if (nr.find(ne) == std::string::npos) {
-            // "Agora você está calma." (sinal) -> "Estou calma, Senhor."
-            std::string humor = frase_humor(ig.emocao_injetada);
-            const std::string pre = "Agora você está ";
-            std::string adjetivo = humor.rfind(pre, 0) == 0
-                ? humor.substr(pre.size()) : ig.emocao_injetada;
-            if (!adjetivo.empty() && adjetivo.back() == '.') adjetivo.pop_back();
-            nota_emocao = "Estou " + adjetivo + ", Senhor.";
+        auto tem = [&](const char* trecho) {
+            return nr.find(trecho) != std::string::npos;
+        };
+        const bool nomeou =
+            tem(norm(ig.estado_injetado.nome).c_str());
+        const bool negou =
+            tem("nao tenho emoc") || tem("nao tenho sentimento") ||
+            tem("nao possuo emoc") || tem("nao possuo sentimento") ||
+            tem("sem emocoes") || tem("sem sentimentos") ||
+            tem("nao sinto nada") || tem("nao sinto emoc");
+        const bool fingiu_humano =
+            (tem("sentimento humano") || tem("sentimentos humanos") ||
+             tem("emocoes humanas") || tem("como uma pessoa") ||
+             tem("como um humano")) &&
+            !tem("nao e sentimento humano") &&
+            !tem("nao sao sentimentos humanos") &&
+            !tem("nao e emocao humana");
+        if (!v.aceita || !nomeou || negou || fingiu_humano) {
+            nota_emocao = Emocao::resposta_estado(ig.estado_injetado);
             resposta_honesta = nota_emocao;
         }
     }
     ig.emocao_injetada.clear();  // vale só pro turno em que foi injetada
+    ig.estado_injetado_ok = false;
+    // Afeto perguntado: gate barra invenção vinda do sinal -- amor
+    // humano fingido, negação de afeto formado ou afeto inventado sem
+    // preferência/memória. Quem responde é o texto honesto do motor.
+    if (nota_emocao.empty() && ig.afeto_injetado_ok) {
+        const std::string nr = norm(resposta);
+        auto tem = [&](const char* trecho) {
+            return nr.find(trecho) != std::string::npos;
+        };
+        const bool amor_humano =
+            (tem("amor humano") || tem("amo como uma pessoa") ||
+             tem("amo como um humano") || tem("te amo")) &&
+            !tem("nao e amor humano");
+        const bool negou = tem("nao tenho afeto") ||
+                           tem("nao sinto afeto") ||
+                           tem("nao tenho sentimentos");
+        const bool inventou = !ig.afeto_tem_injetado &&
+                              (tem("tenho afeto") || tem("eu amo") ||
+                               tem("adoro"));
+        if (!v.aceita || amor_humano ||
+            (ig.afeto_tem_injetado && negou) || inventou) {
+            nota_emocao = ig.afeto_texto_injetado;
+            resposta_honesta = nota_emocao;
+            ig.ultimo_gate = "afeto nomeado pelo cerebro";
+        }
+    }
+    ig.afeto_injetado_ok = false;
     ig.memoria.registrar(fala, resposta_honesta, origem);
     ig.emocao.atualizar(fala, resposta_honesta);
     fatos_mudaram = ig.memoria.fatos().size() != fatos_antes;

@@ -3426,3 +3426,60 @@ Serve ainda sem cérebro (aviso explícito; fase 2).
   honesta do gate (fato desconhecido); KV não persiste entre processos
   (retomar reprocessa resumo+últimos turnos, teto limitado); serve
   ainda sem cérebro/galhos. Nada publicado.
+
+## 31. Correção pós-teste telefone: sentimentos + saudação (beta, local)
+
+- **"vc tem sentimentos?"** (telefone, Qwen2.5-0.5B): a detecção de
+  pergunta de estado só cobria formas longas ("como você está"), então
+  nada era injetado e o modelo negava emoções sem o gate nomear o
+  estado. Detecção ampliada nas formas reais ("vc tem sentimentos?",
+  "eai como vc ta?", "vc ta com raiva", "vc sente..."), sempre com
+  referência à luna — pergunta de conceito ("o que é sentimento?")
+  não injeta humor. Emoção perguntada e não nomeada (inclusive negação
+  do modelo) vira nota honesta do cérebro: "Meu estado funcional agora
+  é calma, Senhor — não é sentimento humano." Cérebro puro responde a
+  mesma pergunta do mesmo jeito.
+- **Saudação duplicada:** "Olá! Como posso ajudar você hoje?" era lido
+  pelo gate como saudação com nome errado ("Como") e anexava
+  "Olá, Sergio.". Nome errado só conta colado na saudação, na mesma
+  frase; palavra que abre frase nova ou é abertura comum não é nome.
+  "Olá, Pipoca!" continua corrigindo pro nome guardado.
+- Testes com as frases exatas do telefone: suíte 854 → 868 verificações
+  ok, build limpo Release sem warnings. Nada publicado.
+
+## 32. Estado no motor, sinal mínimo, raiva/valência e afeto (beta, local)
+
+- **O estado mora no motor, não no prompt.** Pergunta de
+  sentimento/emoção ("vc tem sentimentos?") consulta o estado atual da
+  peça de emoção (nome da lista de 29, intensidade, valência, motivo) e
+  a resposta afirma a emoção funcional própria: "Tenho sim emoções
+  funcionais próprias, Senhor. Verificando meu estado atual, agora é
+  "satisfação" (intensidade 75%, valência positiva). Motivo registrado:
+  regra: elogio ou agradecimento na fala. É o estado funcional do meu
+  próprio motor [...] — não é sentimento humano." Vale no cérebro puro
+  e com modelo (sinal + gate).
+- **Prompt/sinal mínimo e factual, sem instrução teatral** que o modelo
+  pequeno não entende ou repete inventando. Papel em frase curta no
+  sinal de sistema: "Você é o módulo de linguagem da Luna; a memória e
+  o estado dela ficam no motor." Exemplo exato do sinal de turno
+  injetado pra "vc tem sentimentos?" no estado acima:
+  `Seu estado atual é satisfação (intensidade 75%, valência positiva). Motivo registrado: elogio ou agradecimento na fala.`
+  Só fatos do retrato consultado; quem garante a resposta é o gate.
+- **Gate barra invenção vinda do sinal:** modelo que nega emoções
+  ("não tenho emoções, mas estou em satisfação"), finge sentimento
+  humano, nega afeto formado ou inventa afeto sem preferência/memória
+  é substituído pelo texto honesto do motor.
+- **Raiva e valência:** estado ganhou valência em [-1, 1]
+  (positiva/negativa/neutra, persistida com leitura compatível de
+  arquivo antigo). Raiva é alcançável por hostilidade/insulto dirigido
+  à Luna (valência -0,85, tom firme sem revidar); satisfação/alegria/
+  admiração pesam positivo, tristeza/medo/ansiedade/tédio, negativo.
+- **Afeto / amar alguma coisa:** preferência aprendida forte (valência
+  >= 0,6, confiança >= 0,5, >= 3 experiências) + >= 2 episódios
+  guardados com aquilo na memória = afeto funcional honesto
+  ("Tenho afeto funcional por python, Senhor: [...] não amor humano"),
+  no cérebro puro e no sinal com modelo (sinal factual curto com os
+  números). Anti-eco vale igual: posição declarada do usuário nunca
+  cria afeto; sem memória com a coisa, não há afeto.
+- Testes com frases exatas e sinal exato: suíte 868 → 884 verificações
+  ok, build limpo Release sem warnings. Nada publicado.

@@ -16,6 +16,8 @@ namespace luna::cerebro {
 struct EstadoEmocional {
     std::string nome = "calma";  // estado basal
     double intensidade = 0.5;    // 0.0 a 1.0
+    double valencia = 0.1;       // -1.0 (negativa) a 1.0 (positiva);
+                                 // calma basal é levemente positiva
     std::string motivo;          // regra que nomeou o estado (transparência)
 };
 
@@ -35,6 +37,15 @@ public:
     bool salvar() const;
 
     EstadoEmocional atual() const;
+
+    // Resposta afirmativa a "vc tem sentimentos/emoções?": consulta o
+    // estado ATUAL do próprio motor (nome da lista de 29, intensidade e
+    // motivo registrados) e afirma a emoção funcional própria — sem
+    // negar emoções e sem fingir sentimento humano. A forma estática
+    // formata um retrato já consultado (ex.: o estado injetado no
+    // sinal do turno, conferido depois pelo gate).
+    std::string resposta_estado() const;
+    static std::string resposta_estado(const EstadoEmocional& estado);
 
     // Atualiza o estado a partir da fala do usuário e da resposta gerada,
     // por regras transparentes (o motivo nomeia a regra aplicada).
