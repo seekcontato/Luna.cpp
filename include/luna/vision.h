@@ -149,7 +149,6 @@ private:
     };
 
     const GgufFile* g_ = nullptr;
-    MmprojInfo info_;
     int embd_ = 0, ff_ = 0, heads_ = 0, layers_ = 0, patch_ = 0;
     int proj_dim_ = 0, proj_hidden_ = 0, scale_ = 1, feature_layer_ = -1;
     float eps_ = 1e-6f;

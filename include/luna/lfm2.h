@@ -11,7 +11,6 @@ public:
     void forward_embd(const float* emb, int pos) override;
     bool supports_forward_embd() const override { return true; }
     void reset() override;
-    void reset_conv() override;
 
     const float* logits() const override { return logits_.data(); }
     int vocab_size() const override { return cfg_.vocab_size; }

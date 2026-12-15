@@ -1,23 +1,19 @@
 #include "luna/httpserver.h"
 #include "luna/engine.h"
 #include "luna/models.h"
-#include "luna/brain.h"
-#include "luna/embed.h"
 #include "luna/jsonlite.h"
 #include "luna/quant.h"
+#include "luna/webui.h"
+#include "luna/apikey.h"
+#include "luna/api_openai.h"
+#include "luna/custo_tokens.h"
+#include <ctime>
 #include <cstdio>
 #include <cstring>
-#include <ctime>
 #include <string>
 #include <thread>
 #include <mutex>
-#include <atomic>
-#include <algorithm>
-#include <utility>
-#include <system_error>
-#include <csignal>
 #include <chrono>
-#include <filesystem>
 
 #if defined(_WIN32)
   #include <winsock2.h>
@@ -92,23 +88,18 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
   button.ghost { background: transparent; color: var(--muted); border: 1px solid var(--border); font-weight: 500; padding: 0 10px; min-height: 32px; font-size: 13px; }
   button.danger { background: var(--danger); }
   button.iconbtn { background: transparent; color: var(--text); border: 1px solid var(--border); min-width: 38px; padding: 0 8px; font-size: 16px; }
-  #controls, #sessionbar {
+  #controls {
     display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
     padding: 8px 12px 0; font-size: 13px; color: var(--muted);
   }
-  #tokenbar {
-    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
-    padding: 8px 12px 0; font-size: 13px; color: var(--muted);
-  }
-  #controls label, #sessionbar label, #tokenbar label { display: flex; align-items: center; gap: 6px; }
-  select, input[type="number"], input[type="text"], input[type="password"] {
+  #controls label { display: flex; align-items: center; gap: 6px; }
+  select, input[type="number"], input[type="text"] {
     background: var(--input); color: var(--text); border: 1px solid var(--border);
     border-radius: 8px; padding: 6px 8px; font-size: 13.5px; font-family: inherit;
   }
   select { max-width: 52vw; }
   input[type="number"] { width: 70px; }
   input[type="text"] { width: 130px; }
-  #tokenInput { width: 200px; }
   #status { margin: 8px 12px 0; padding: 8px 10px; border-radius: 8px; font-size: 13px; background: var(--bubble-ai); border: 1px solid var(--border); }
   #status.error { border-color: var(--danger); color: var(--danger); }
   #log { flex: 1; overflow-y: auto; padding: 16px 12px; display: flex; flex-direction: column; gap: 10px; }
@@ -126,10 +117,7 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
   .actions { display: flex; gap: 6px; margin-top: 8px; }
   .actions button { min-height: 26px; padding: 0 9px; font-size: 12px; border-radius: 7px; background: transparent; color: var(--muted); border: 1px solid var(--border); font-weight: 500; }
   .stats { font-size: 11px; color: var(--muted); margin-top: 6px; }
-  .recall-list { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--border); font-size: 12px; color: var(--muted); }
-  .recall-title { font-weight: 600; margin-bottom: 2px; }
-  .recall-item { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .recall-id { font-weight: 600; color: var(--text); }
+  .branch-note { font-size: 12px; color: var(--muted); text-align: center; margin: 10px 0 2px; }
   .typing { display: inline-flex; gap: 4px; padding: 6px 2px; }
   .typing span { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); animation: blink 1.2s infinite; }
   .typing span:nth-child(2) { animation-delay: .2s; }
@@ -153,28 +141,14 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
   </div>
   <button class="iconbtn" id="themeBtn" onclick="toggleTheme()" title="Alternar tema claro/escuro">&#x2600;&#xFE0F;</button>
 </header>
-<div id="tokenbar" class="hidden">
-  <label>Token do servidor
-    <input id="tokenInput" type="password" placeholder="token" autocomplete="off" spellcheck="false">
-  </label>
-  <button class="ghost" onclick="saveToken()">usar token</button>
-  <span id="tokenMsg"></span>
-</div>
 <div id="controls">
   <label>Modelo
     <select id="modelSelect" onchange="switchModel()"><option value="">carregando modelos...</option></select>
   </label>
   <label>Temperatura <input id="tempInput" type="number" min="0" max="2" step="0.1" value="0.7"></label>
   <label>M&aacute;x. tokens <input id="maxInput" type="number" min="1" max="4096" step="1" value="200"></label>
-  <label title="Pedir só um objeto JSON válido na resposta (a página mostra como bloco de código)">JSON <input id="jsonCheck" type="checkbox"></label>
-</div>
-<div id="sessionbar">
-  <label>Sess&atilde;o <input id="sessionInput" type="text" value="web" spellcheck="false"></label>
-  <button class="ghost" onclick="switchSession()">trocar sess&atilde;o</button>
   <button class="ghost" onclick="clearChat()">nova conversa</button>
   <button class="ghost" onclick="regenerate()">regenerar &uacute;ltima</button>
-  <button class="ghost" onclick="remember()">lembrar...</button>
-  <button class="ghost" onclick="searchBrain()">mem&oacute;rias</button>
   <button class="ghost" onclick="saveLast()">salvar &uacute;ltima</button>
 </div>
 <div id="status" class="hidden"></div>
@@ -184,53 +158,13 @@ static const char* HTML_PAGE = R"HTML(<!DOCTYPE html>
   <button id="stopBtn" class="danger hidden" onclick="stopGeneration()">Parar</button>
   <button id="send" onclick="send()">Enviar</button>
 </div>
-<footer>&#x26A0;&#xFE0F; __AUTH_FOOTER__</footer>
+<footer>&#x26A0;&#xFE0F; Servidor sem autentica&ccedil;&atilde;o &mdash; qualquer pessoa na mesma rede pode usar. S&oacute; use na sua rede local.</footer>
 <script>
 let lastReply = "";
 let lastUserPrompt = "";
 let abortCtrl = null;
 let generating = false;
 let statusTimer = null;
-
-// ---- token (2.0.0, frente 4): o servidor pode exigir
-// Authorization: Bearer. O token fica só no sessionStorage (some ao
-// fechar a aba) — nunca em localStorage. AUTH_REQUIRED vem do
-// servidor, que substitui __AUTH_REQUIRED__ por true/false ao servir
-// a página (sem token, a página é exatamente a de antes).
-const AUTH_REQUIRED = __AUTH_REQUIRED__;
-function getToken() {
-  try { return sessionStorage.getItem('luna-token') || ''; } catch (e) { return ''; }
-}
-function authHeaders(extra) {
-  const h = Object.assign({}, extra || {});
-  const t = getToken();
-  if (t) h['Authorization'] = 'Bearer ' + t;
-  return h;
-}
-// Todo fetch passa por aqui: anexa o token (se houver) e, num 401,
-// mostra o campo de token com a mensagem — o servidor pede token.
-async function apiFetch(url, opts) {
-  opts = opts || {};
-  opts.headers = authHeaders(opts.headers);
-  const r = await fetch(url, opts);
-  if (r.status === 401) showTokenBar(true);
-  return r;
-}
-function showTokenBar(withMsg) {
-  const bar = document.getElementById('tokenbar');
-  bar.classList.remove('hidden');
-  if (withMsg) document.getElementById('tokenMsg').textContent = 'este servidor pede um token — digite o token para continuar';
-  document.getElementById('tokenInput').focus();
-}
-function saveToken() {
-  const t = document.getElementById('tokenInput').value.trim();
-  if (!t) { document.getElementById('tokenMsg').textContent = 'digite o token'; return; }
-  try { sessionStorage.setItem('luna-token', t); } catch (e) {}
-  document.getElementById('tokenbar').classList.add('hidden');
-  document.getElementById('tokenMsg').textContent = '';
-  refreshIdentity(); loadModels(); loadHistory();
-}
-if (AUTH_REQUIRED && !getToken()) showTokenBar(false);
 
 function showStatus(msg, isError) {
   const el = document.getElementById('status');
@@ -343,19 +277,17 @@ function addMsg(role, rawText) {
 }
 
 function refreshIdentity() {
-  apiFetch('/api/identity').then(r => r.json()).then(d => {
+  fetch('/api/identity').then(r => r.json()).then(d => {
     const el = document.getElementById('modelName');
     if (!d.loaded) { el.textContent = '(nenhum modelo)'; return; }
     el.textContent = d.name + ' | ' + d.arch + ' ~' + fmtParams(d.params) + ' ' + d.quant +
-      ' | janela ' + d.ctx_active + ' | ' + (d.brain === null ? 'sem cérebro' : d.brain + ' lembranças') +
-      ' | sessão ' + d.session;
-    const sess = document.getElementById('sessionInput');
-    if (sess && d.session) sess.value = d.session;
+      ' | janela ' + d.ctx_active + ' | ' + d.turns + ' turnos (só em memória)' +
+      (d.branch > 1 ? ' | ramificação ' + d.branch : '');
   }).catch(() => {});
 }
 
 function loadModels() {
-  apiFetch('/api/models').then(r => r.json()).then(d => {
+  fetch('/api/models').then(r => r.json()).then(d => {
     const sel = document.getElementById('modelSelect');
     sel.innerHTML = '';
     const runnable = (d.models || []).filter(m => m.runnable !== false && m.ok !== false);
@@ -378,7 +310,7 @@ function loadModels() {
 }
 
 function loadHistory() {
-  apiFetch('/api/history').then(r => r.json()).then(d => {
+  fetch('/api/history').then(r => r.json()).then(d => {
     (d.turns || []).forEach(t => {
       addMsg('user', t.u);
       const div = addMsg('ai', t.a);
@@ -402,24 +334,10 @@ function setGenerating(on) {
 
 function clearChat() {
   if (generating) return;
-  apiFetch('/api/reset', {method: 'POST'}).then(r => r.json()).then(d => {
+  fetch('/api/reset', {method: 'POST'}).then(r => r.json()).then(d => {
     if (d.ok) { document.getElementById('log').innerHTML = ''; lastReply = ''; lastUserPrompt = ''; }
     else showStatus(d.error || 'não consegui limpar', true);
   }).catch(() => showStatus('erro de rede ao limpar', true));
-}
-
-function switchSession() {
-  if (generating) return;
-  const name = document.getElementById('sessionInput').value.trim();
-  if (!name) { showStatus('digite um nome de sessão', true); return; }
-  apiFetch('/api/session', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({name})}).then(r => r.json()).then(d => {
-    if (d.ok) {
-      document.getElementById('log').innerHTML = ''; lastReply = ''; lastUserPrompt = '';
-      loadHistory(); refreshIdentity();
-      showStatus('sessão "' + d.session + '" (' + d.turns + ' turnos)');
-    } else showStatus(d.error || 'não consegui trocar de sessão', true);
-  }).catch(() => showStatus('erro de rede ao trocar de sessão', true));
 }
 
 async function switchModel() {
@@ -430,7 +348,7 @@ async function switchModel() {
   sel.disabled = true;
   showStatus('trocando de modelo para ' + name + '... (a conversa atual é limpa)');
   try {
-    const r = await apiFetch('/api/model', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    const r = await fetch('/api/model', {method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({model: name})});
     const d = await r.json();
     if (d.ok) {
@@ -445,30 +363,11 @@ async function switchModel() {
   sel.disabled = false;
 }
 
-async function remember() {
-  const t = prompt('o que o modelo deve lembrar?');
-  if (!t) return;
-  const r = await apiFetch('/api/brain', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({text: t})});
-  const d = await r.json();
-  showStatus(d.ok ? 'lembrado (id ' + d.id + ')' : (d.error || 'erro'), !d.ok);
-  refreshIdentity();
-}
-
-async function searchBrain() {
-  const q = prompt('buscar nas memórias (vazio = mais recentes):', '');
-  if (q === null) return;
-  const r = await apiFetch('/api/brain?q=' + encodeURIComponent(q));
-  const d = await r.json();
-  if (!d.enabled) { showStatus('cérebro desligado', true); return; }
-  showStatus(d.count + ' lembranças no total — ' + (d.results.map(x => '[' + x.id + '] ' + x.text.replace(/\n/g, ' | ').slice(0, 140)).join(' | ') || '(nada)'));
-}
-
 async function saveLast() {
   if (!lastReply) { showStatus('nada pra salvar ainda', true); return; }
   const name = prompt('salvar como (dentro de outputs/):', 'resposta.txt');
   if (!name) return;
-  const r = await apiFetch('/api/save', {
+  const r = await fetch('/api/save', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({text: lastReply, filename: name})
   });
@@ -515,11 +414,6 @@ async function send(promptOverride, skipUserBubble) {
 
   const temp = Math.min(2, Math.max(0, parseFloat(document.getElementById('tempInput').value) || 0.7));
   const maxTok = Math.min(4096, Math.max(1, parseInt(document.getElementById('maxInput').value) || 200));
-  // JSON (2.0.0, frente 3): marcado, pede só um objeto JSON válido;
-  // desmarcado, não manda o campo e vale o padrão do servidor.
-  const wantJson = document.getElementById('jsonCheck').checked;
-  const reqBody = {prompt: text, temp: temp, max_tokens: maxTok};
-  if (wantJson) reqBody.json = true;
 
   abortCtrl = new AbortController();
   setGenerating(true);
@@ -528,9 +422,9 @@ async function send(promptOverride, skipUserBubble) {
   let aborted = false;
 
   try {
-    const resp = await apiFetch('/api/generate', {
+    const resp = await fetch('/api/generate', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(reqBody),
+      body: JSON.stringify({prompt: text, temp: temp, max_tokens: maxTok}),
       signal: abortCtrl.signal
     });
 
@@ -569,20 +463,15 @@ async function send(promptOverride, skipUserBubble) {
         } else if (ev.type === 'done') {
           lastReply = ev.text;
           aiDiv.dataset.raw = ev.text;
-          // JSON (2.0.0, frente 3): resposta válida vira bloco de
-          // código; inválida mostra o aviso do servidor e o texto
-          // parcial como texto comum (nunca como JSON válido).
-          if (ev.json_ok === true) {
-            body.innerHTML = renderMarkdown('```json\n' + ev.text + '\n```');
-          } else if (ev.json_ok === false) {
-            showStatus(ev.error || 'a resposta não é um JSON válido', true);
-            body.innerHTML = renderMarkdown(ev.text);
-          } else {
-            body.innerHTML = renderMarkdown(ev.text);  // fim: texto escapado + markdown
-          }
+          body.innerHTML = renderMarkdown(ev.text);  // fim: texto escapado + markdown
           statSpan.textContent = ev.tokens + ' tokens em ' + ev.elapsed_s.toFixed(1) + 's (' + ev.tok_per_s.toFixed(1) + ' tok/s média)' +
-                                  (ev.json_ok === true ? ' — JSON válido' : ev.json_ok === false ? ' — JSON inválido' : '') +
                                   (ev.saved_to ? ' — salvo em ' + ev.saved_to : '');
+          if (ev.branch_note) {
+            const m = document.createElement('div');
+            m.className = 'branch-note';
+            m.textContent = '[' + ev.branch_note + ']';
+            aiDiv.parentNode.insertBefore(m, aiDiv);
+          }
           const actions = document.createElement('div');
           actions.className = 'actions';
           const copyBtn = document.createElement('button');
@@ -590,31 +479,6 @@ async function send(promptOverride, skipUserBubble) {
           copyBtn.onclick = () => copyText(aiDiv.dataset.raw, copyBtn);
           actions.appendChild(copyBtn);
           aiDiv.appendChild(actions);
-          // Lembranças usadas neste turno (2.0.0): seção discreta abaixo
-          // da resposta, com id e texto curto. textContent, nunca
-          // innerHTML: o texto da lembrança pode conter HTML.
-          if (ev.recall && ev.recall.length) {
-            const recDiv = document.createElement('div');
-            recDiv.className = 'recall-list';
-            const title = document.createElement('div');
-            title.className = 'recall-title';
-            title.textContent = 'lembranças usadas';
-            recDiv.appendChild(title);
-            ev.recall.forEach(r => {
-              const item = document.createElement('div');
-              item.className = 'recall-item';
-              const idSpan = document.createElement('span');
-              idSpan.className = 'recall-id';
-              idSpan.textContent = '[' + r.id + ']';
-              item.appendChild(idSpan);
-              const txt = document.createElement('span');
-              const t = (r.text || '');
-              txt.textContent = ' ' + (t.length > 120 ? t.slice(0, 120) + '…' : t);
-              item.appendChild(txt);
-              recDiv.appendChild(item);
-            });
-            aiDiv.appendChild(recDiv);
-          }
         } else if (ev.error) {
           body.textContent = '[erro] ' + ev.error;
           statSpan.textContent = '';
@@ -675,19 +539,6 @@ static std::string json_escape(const std::string& s) {
 
 // (leitura de strings JSON: usa luna::json::get_string, que trata \u)
 
-static bool json_get_number(const std::string& body, const std::string& key, double& out) {
-    std::string pat = "\"" + key + "\"";
-    size_t p = body.find(pat);
-    if (p == std::string::npos) return false;
-    p = body.find(':', p);
-    if (p == std::string::npos) return false;
-    ++p;
-    while (p < body.size() && (body[p] == ' ' || body[p] == '\t')) ++p;
-    char* end = nullptr;
-    out = std::strtod(body.c_str() + p, &end);
-    return end != body.c_str() + p;
-}
-
 static bool json_get_bool(const std::string& body, const std::string& key, bool& out) {
     std::string pat = "\"" + key + "\"";
     size_t p = body.find(pat);
@@ -706,8 +557,7 @@ static bool json_get_bool(const std::string& body, const std::string& key, bool&
 // corpo. Suporta só GET e POST, que é tudo que essa API precisa.
 // -----------------------------------------------------------------------------
 struct HttpRequest {
-    std::string method, path, body;
-    std::string auth;  // valor do header Authorization (vazio se ausente)
+    std::string method, path, body, auth;
 };
 
 static bool recv_all(sock_t fd, std::string& buf, size_t want_at_least) {
@@ -761,18 +611,23 @@ static bool read_request(sock_t fd, HttpRequest& req) {
         std::string line = headers.substr(p, nl - p);
         std::string lower = line;
         for (auto& c : lower) c = (char)std::tolower((unsigned char)c);
+        if (lower.rfind("authorization:", 0) == 0) {
+            std::string v = line.substr(14);
+            size_t b = v.find_first_not_of(" \t");
+            if (b != std::string::npos) v = v.substr(b);
+            if (v.rfind("Bearer ", 0) == 0) v = v.substr(7);
+            req.auth = v;
+        }
+        if (lower.rfind("x-api-key:", 0) == 0) {
+            std::string v = line.substr(10);
+            size_t b = v.find_first_not_of(" \t");
+            if (b != std::string::npos) req.auth = v.substr(b);
+        }
         if (lower.rfind("content-length:", 0) == 0) {
             long long v = std::atoll(line.c_str() + 15);
             if (v < 0) return false;
             content_length = (size_t)v;
             if (content_length > kMaxBody) return false;  // 413 seria o ideal; fechar já basta aqui
-        } else if (lower.rfind("authorization:", 0) == 0) {
-            // Guarda o header pra autenticação (2.0.0, frente 4): o
-            // valor depois dos ':', sem espaços nas pontas.
-            std::string v = line.substr(14);
-            size_t b = v.find_first_not_of(" \t");
-            size_t e = v.find_last_not_of(" \t");
-            req.auth = (b == std::string::npos) ? "" : v.substr(b, e - b + 1);
         }
         p = nl + 2;
     }
@@ -785,14 +640,12 @@ static bool read_request(sock_t fd, HttpRequest& req) {
 }
 
 static void send_response(sock_t fd, int status, const char* status_text,
-                           const std::string& content_type, const std::string& body,
-                           const std::string& extra_headers = "") {
+                           const std::string& content_type, const std::string& body) {
     std::string resp = "HTTP/1.1 " + std::to_string(status) + " " + status_text + "\r\n";
     resp += "Content-Type: " + content_type + "\r\n";
     resp += "Content-Length: " + std::to_string(body.size()) + "\r\n";
     resp += "Connection: close\r\n";
     resp += "Access-Control-Allow-Origin: *\r\n";
-    if (!extra_headers.empty()) resp += extra_headers;
     resp += "\r\n";
     resp += body;
 #if defined(_WIN32)
@@ -842,12 +695,10 @@ static std::string sanitize_filename(const std::string& name) {
 // É isso que deixa o navegador (via fetch + ReadableStream) mostrar cada
 // token assim que ele é gerado, em vez de esperar a resposta inteira —
 // o mesmo princípio por trás do streaming que o DeepSeek/ChatGPT mostram.
-static void send_chunked_headers(sock_t fd, const char* content_type = "application/x-ndjson; charset=utf-8") {
+static void send_chunked_headers(sock_t fd) {
     std::string head =
         "HTTP/1.1 200 OK\r\n"
-        "Content-Type: ";
-    head += content_type;
-    head += "\r\n"
+        "Content-Type: application/x-ndjson; charset=utf-8\r\n"
         "Transfer-Encoding: chunked\r\n"
         "Cache-Control: no-cache\r\n"
         "X-Accel-Buffering: no\r\n" // desliga buffering se tiver um proxy tipo nginx na frente
@@ -876,61 +727,14 @@ static void send_chunked_end(sock_t fd) {
 // chamadas concorrentes de forward() no mesmo ChatState).
 // -----------------------------------------------------------------------------
 static ChatState   g_state;
+static CalculadoraCusto g_custo;
+static long long g_req_counter = 0;
+static bool auth_ok(const HttpRequest& req) {
+    if (!apikey_existe("")) return true;  // sem chave gerada = aberto (local)
+    return apikey_verificar("", req.auth);
+}
 static std::mutex  g_mutex;
 static std::string g_models_dir;
-static Brain       g_brain;
-
-// Token de autenticação do servidor (2.0.0, frente 4): vazio = sem
-// autenticação (comportamento de antes). Nunca é impresso em log.
-static std::string g_auth_token;
-
-// Comparação em tempo constante: tamanho e bytes com XOR acumulado —
-// um `==` direto vaza, pelo tempo, quantos bytes iniciais batem.
-static bool token_equal(const std::string& a, const std::string& b) {
-    unsigned diff = (unsigned)(a.size() ^ b.size());
-    size_t n = std::max(a.size(), b.size());
-    for (size_t i = 0; i < n; ++i) {
-        unsigned char x = i < a.size() ? (unsigned char)a[i] : 0;
-        unsigned char y = i < b.size() ? (unsigned char)b[i] : 0;
-        diff |= (unsigned)(x ^ y);
-    }
-    return diff == 0;
-}
-
-// "Bearer <token>" (o esquema não diferencia maiúscula/minúscula).
-// Sem token configurado, tudo passa como antes.
-static bool token_ok(const HttpRequest& req) {
-    if (g_auth_token.empty()) return true;
-    const std::string& h = req.auth;
-    if (h.size() <= 7) return false;
-    std::string scheme = h.substr(0, 7);
-    for (auto& c : scheme) c = (char)std::tolower((unsigned char)c);
-    if (scheme != "bearer ") return false;
-    return token_equal(h.substr(7), g_auth_token);
-}
-
-// A página é a mesma de antes, com dois trechos substituídos na hora
-// de servir: AUTH_REQUIRED (true/false) e o texto do rodapé. Sem
-// token, o rodapé é o aviso de antes e o campo de token não aparece.
-static std::string render_page() {
-    std::string page = HTML_PAGE;
-    auto repl = [&](const std::string& from, const std::string& to) {
-        size_t p = page.find(from);
-        if (p != std::string::npos) page.replace(p, from.size(), to);
-    };
-    if (g_auth_token.empty()) {
-        repl("__AUTH_REQUIRED__", "false");
-        repl("__AUTH_FOOTER__", "Servidor sem autentica&ccedil;&atilde;o &mdash; qualquer pessoa na mesma rede pode usar. S&oacute; use na sua rede local.");
-    } else {
-        repl("__AUTH_REQUIRED__", "true");
-        repl("__AUTH_FOOTER__", "Acesso protegido por token &mdash; sem HTTPS, o token viaja em texto puro na rede local. S&oacute; use na sua rede local.");
-    }
-    return page;
-}
-
-// recall_json é definido mais abaixo (junto do /api/brain); o generate
-// usa antes — declaração antecipada (2.0.0: campo "recall" no done).
-static std::string recall_json(const Recall& r);
 
 // Resposta é um stream de linhas JSON (newline-delimited JSON, "ndjson"):
 // uma linha por token assim que ele é gerado — {"type":"token",...} — e
@@ -945,16 +749,9 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
     }
     double max_tokens = 200, temp = 0.7;
     bool reset = false;
-    json_get_number(req.body, "max_tokens", max_tokens);
-    json_get_number(req.body, "temp", temp);
+    json::get_number(req.body, "max_tokens", max_tokens);
+    json::get_number(req.body, "temp", temp);
     json_get_bool(req.body, "reset", reset);
-    // JSON (2.0.0, frente 3): "json":true pede só um objeto JSON
-    // válido; ausente, vale o padrão do servidor (--json no serve);
-    // "json":false desliga por requisição. Usa json::get_bool (busca
-    // no nível 0): um "\"json\": true" dentro do texto do prompt não
-    // pode virar parâmetro.
-    bool want_json = false;
-    bool json_requested = json::get_bool(req.body, "json", want_json);
     // Valores fora da faixa (ex: max_tokens=-5, temp=99) antes iam direto
     // para o sampler/motor. Trava em limites seguros.
     if (!(max_tokens >= 1)) max_tokens = 200;
@@ -969,15 +766,10 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
         send_response(fd, 503, "Service Unavailable", "application/json", "{\"error\":\"nenhum modelo carregado\"}");
         return;
     }
-    if (reset) reset_conversation(g_state);   // apaga a conversa; o cerebro fica
+    if (reset) reset_conversation(g_state);   // apaga a conversa em memória
     g_state.sampling.temperature = (float)temp;
     g_state.sampling.repeat_penalty = 1.25f;
     g_state.max_tokens = (int)max_tokens;
-    // O modo JSON desta requisição não vaza para as próximas: salva o
-    // padrão do servidor, usa o da requisição, restaura depois.
-    if (!json_requested) want_json = g_state.json_mode;
-    const bool saved_json_mode = g_state.json_mode;
-    g_state.json_mode = want_json;
     chat_init(g_state, false);
 
     send_chunked_headers(fd);
@@ -987,12 +779,8 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
     auto t0 = std::chrono::steady_clock::now();
     std::string text = chat_reply(g_state, prompt, /*stream_stdout=*/false, /*live_stats=*/false,
         [&](const std::string& piece, int n_so_far, double dt_ms) {
-            generated_tokens = n_so_far;
-            // Peça vazia = token de preâmbulo descartado no modo JSON
-            // (ou token que só completou um caractere UTF-8): conta
-            // para as estatísticas, mas não vira linha de token.
-            if (piece.empty()) return;
             if (!conn_alive) return; // se o navegador fechou a aba, para de tentar mandar
+            generated_tokens = n_so_far;
             double avg = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             std::string line = "{\"type\":\"token\",\"text\":\"" + json_escape(piece) + "\","
                                 "\"n\":" + std::to_string(n_so_far) + ","
@@ -1000,10 +788,6 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
                                 "\"tok_per_s\":" + std::to_string(avg > 0 ? n_so_far/avg : 0.0) + "}\n";
             conn_alive = send_chunk(fd, line);
         });
-    // O json_ok é do chat_reply desta requisição; o modo volta ao
-    // padrão do servidor antes de montar o done.
-    const bool json_ok = g_state.json_ok;
-    g_state.json_mode = saved_json_mode;
     double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
     std::string saved_field;
@@ -1019,38 +803,18 @@ static void handle_generate(const HttpRequest& req, sock_t fd) {
 
     // Antes, "tokens" era uma estimativa (tamanho/3): a contagem real
     // já vem do callback, token a token.
-    // "recall" (2.0.0): as lembranças injetadas neste turno — as mesmas
-    // que o chat_reply guardou em last_recalls. Sempre presente (lista
-    // vazia quando nenhuma foi usada), para a página mostrar a seção
-    // "lembranças usadas" sem quebrar o formato ndjson.
     int approx_tokens = generated_tokens;
-    std::string recall_field = ",\"recall\":[";
-    for (size_t i = 0; i < g_state.last_recalls.size(); ++i) {
-        if (i) recall_field += ",";
-        recall_field += recall_json(g_state.last_recalls[i]);
-    }
-    recall_field += "]";
-    // JSON (2.0.0, frente 3): o done só afirma JSON válido depois de
-    // passar pelo validador (json_ok vem do chat_reply). Sem JSON
-    // válido, o erro é explícito e o texto parcial vai no campo
-    // "text" para depuração, marcado como inválido — nunca como se
-    // fosse JSON válido. Os campos só aparecem quando o modo JSON
-    // estava EFETIVAMENTE ligado nesta requisição (pedido ou padrão
-    // do servidor): com "json":false, o done é o de antes, sem eles.
-    std::string json_field;
-    if (want_json) {
-        json_field = ",\"json_ok\":";
-        json_field += json_ok ? "true" : "false";
-        if (!json_ok) {
-            json_field += ",\"error\":\"resposta nao e um JSON valido: o modelo nao fechou um objeto JSON dentro de " +
-                std::to_string((int)max_tokens) + " tokens (aumente max_tokens ou reformule o pedido para pedir so JSON)\"";
-        }
-    }
+    g_custo.registrar(g_state.identity.name, (long long)prompt.size() / 3, approx_tokens);
+    // Ramificação (1.8.4): a página mostra a marca quando o turno trocou
+    // de ramificação (o resumo + últimos turnos foram herdados).
+    std::string branch_field = ",\"branch\":" + std::to_string(g_state.branch);
+    if (!g_state.branch_note.empty())
+        branch_field += ",\"branch_note\":\"" + json_escape(g_state.branch_note) + "\"";
     std::string done_line = "{\"type\":\"done\",\"text\":\"" + json_escape(text) + "\","
                              "\"tokens\":" + std::to_string(approx_tokens) + ","
                              "\"elapsed_s\":" + std::to_string(el) + ","
                              "\"tok_per_s\":" + std::to_string(el > 0 ? approx_tokens/el : 0.0) +
-                             recall_field + json_field + saved_field + "}\n";
+                             branch_field + saved_field + "}\n";
     if (conn_alive) send_chunk(fd, done_line);
     send_chunked_end(fd);
 }
@@ -1099,48 +863,37 @@ static std::string validate_model_file(const std::string& path) {
 // falhar na validação, o modelo atual continua carregado. Se falhar
 // DEPOIS da validação (só falta de tensor no backend), o servidor fica
 // sem modelo mas vivo — outro /api/model carrega um modelo bom.
-struct ModelSwitch {
-    bool ok = false;
-    std::string path;      // caminho resolvido (se ok)
-    std::string error;     // mensagem (se !ok)
-    int status = 404;      // 404 nao encontrado/ambiguo, 422 invalido
-    std::vector<ModelEntry> candidates;
-};
-
-// Resolve o pedido ("nome, parte do nome ou caminho") e valida o
-// arquivo (header GGUF, arquitetura com backend, quantizações) SEM
-// tocar no modelo carregado. É o passo comum do /api/model e dos
-// endpoints OpenAI (/v1/chat/completions, /v1/embeddings), que usam
-// a mesma resolução de nome que o CLI.
-static ModelSwitch resolve_model_for_switch(const std::string& query) {
-    ModelSwitch sw;
+static void handle_model(const HttpRequest& req, sock_t fd) {
+    std::string query;
+    if (!json::get_string(req.body, "model", query) || query.empty()) {
+        send_response(fd, 400, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"campo 'model' obrigatorio (nome, parte do nome ou caminho)\"}");
+        return;
+    }
     std::vector<std::string> dirs;
     if (!g_models_dir.empty()) dirs.push_back(g_models_dir);
     for (auto& d : default_model_dirs()) dirs.push_back(d);
     std::string path;
     std::vector<ModelEntry> candidates;
     if (!resolve_model_path(query, dirs, path, candidates, ResolveKind::Runnable)) {
-        sw.error = "modelo nao encontrado ou ambiguo";
-        sw.status = 404;
-        sw.candidates = candidates;
-        return sw;
+        std::string body = "{\"ok\":false,\"error\":\"modelo nao encontrado ou ambiguo\"";
+        if (!candidates.empty()) {
+            body += ",\"candidates\":[";
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                if (i) body += ",";
+                body += "\"" + json_escape(candidates[i].filename) + "\"";
+            }
+            body += "]";
+        }
+        body += "}";
+        send_response(fd, 404, "Not Found", "application/json", body);
+        return;
     }
     std::string bad = validate_model_file(path);
     if (!bad.empty()) {
-        sw.error = bad;
-        sw.status = 422;
-        return sw;
+        send_response(fd, 422, "Unprocessable Entity", "application/json", "{\"ok\":false,\"error\":\"" + json_escape(bad) + "\"}");
+        return;
     }
-    sw.ok = true;
-    sw.path = path;
-    return sw;
-}
-
-// Carrega `path` no estado global (quem chama segura o g_mutex).
-// No sucesso, limpa a conversa (outro modelo = outra conversa). Na
-// falha, descarrega o modelo atual e deixa o servidor sem modelo mas
-// vivo — igual ao /api/model fazia antes da extração.
-static bool load_model_into_server(const std::string& path) {
+    std::lock_guard<std::mutex> lock(g_mutex);
     if (!load_model_smart(g_state, path, false)) {
         g_state.backend.reset();
         g_state.model_path.clear();
@@ -1148,63 +901,21 @@ static bool load_model_into_server(const std::string& path) {
         g_state.tokens_seen.clear();
         g_state.cached_pos = 0;
         g_state.initialized = false;
-        return false;
-    }
-    reset_conversation(g_state);
-    return true;
-}
-
-static void handle_model(const HttpRequest& req, sock_t fd) {
-    std::string query;
-    if (!json::get_string(req.body, "model", query) || query.empty()) {
-        send_response(fd, 400, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"campo 'model' obrigatorio (nome, parte do nome ou caminho)\"}");
-        return;
-    }
-    ModelSwitch sw = resolve_model_for_switch(query);
-    if (!sw.ok) {
-        std::string body = "{\"ok\":false,\"error\":\"" + json_escape(sw.error) + "\"";
-        if (!sw.candidates.empty()) {
-            body += ",\"candidates\":[";
-            for (size_t i = 0; i < sw.candidates.size(); ++i) {
-                if (i) body += ",";
-                body += "\"" + json_escape(sw.candidates[i].filename) + "\"";
-            }
-            body += "]";
-        }
-        body += "}";
-        send_response(fd, sw.status == 404 ? 404 : 422, sw.status == 404 ? "Not Found" : "Unprocessable Entity", "application/json", body);
-        return;
-    }
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (!load_model_into_server(sw.path)) {
         send_response(fd, 503, "Service Unavailable", "application/json", "{\"ok\":false,\"error\":\"falha ao carregar o modelo (o modelo anterior foi descarregado)\"}");
         return;
     }
+    reset_conversation(g_state);
     const ModelIdentity& d = g_state.identity;
     std::string body = "{\"ok\":true,\"name\":\"" + json_escape(d.name) + "\",\"arch\":\"" + json_escape(d.arch) +
         "\",\"quant\":\"" + json_escape(d.quant) + "\",\"params\":" + std::to_string(d.params) + "}";
     send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
 }
 
-// POST /api/reset — limpa a conversa atual (janela + sessão). O cérebro fica.
+// POST /api/reset — limpa a conversa atual (janela + histórico em memória).
 static void handle_reset(sock_t fd) {
     std::lock_guard<std::mutex> lock(g_mutex);
     reset_conversation(g_state);
     send_response(fd, 200, "OK", "application/json", "{\"ok\":true}");
-}
-
-// POST /api/session {"name": "<nome>"} — troca a sessão e carrega o
-// histórico salvo dela (o conceito já existe no CLI: `luna sessions`).
-static void handle_session(const HttpRequest& req, sock_t fd) {
-    std::string name;
-    if (!json::get_string(req.body, "name", name) || name.empty()) {
-        send_response(fd, 400, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"campo 'name' obrigatorio\"}");
-        return;
-    }
-    std::lock_guard<std::mutex> lock(g_mutex);
-    set_session(g_state, name);
-    std::string body = "{\"ok\":true,\"session\":\"" + json_escape(g_state.session) + "\",\"turns\":" + std::to_string(g_state.history.size()) + "}";
-    send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
 }
 
 static void handle_save(const HttpRequest& req, sock_t fd) {
@@ -1222,34 +933,6 @@ static void handle_save(const HttpRequest& req, sock_t fd) {
     send_response(fd, ok ? 200 : 500, ok ? "OK" : "Internal Server Error", "application/json; charset=utf-8", body);
 }
 
-static std::string url_decode(const std::string& s) {
-    std::string o;
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '%' && i + 2 < s.size()) { o += (char)std::strtol(s.substr(i + 1, 2).c_str(), nullptr, 16); i += 2; }
-        else if (s[i] == '+') o += ' ';
-        else o += s[i];
-    }
-    return o;
-}
-
-static std::string query_param(const std::string& query, const std::string& key) {
-    size_t p = 0;
-    while (p < query.size()) {
-        size_t e = query.find('&', p);
-        if (e == std::string::npos) e = query.size();
-        std::string kv = query.substr(p, e - p);
-        size_t eq = kv.find('=');
-        if (eq != std::string::npos && kv.substr(0, eq) == key) return url_decode(kv.substr(eq + 1));
-        p = e + 1;
-    }
-    return "";
-}
-
-static std::string recall_json(const Recall& r) {
-    return "{\"id\":" + std::to_string((unsigned long long)r.id) + ",\"kind\":\"" + json_escape(r.kind) +
-           "\",\"score\":" + std::to_string(r.score) + ",\"text\":\"" + json_escape(r.text) + "\"}";
-}
-
 static void handle_identity(sock_t fd) {
     std::lock_guard<std::mutex> lock(g_mutex);
     const ModelIdentity& d = g_state.identity;
@@ -1258,8 +941,9 @@ static void handle_identity(sock_t fd) {
         "\",\"quant\":\"" + json_escape(d.quant) + "\",\"params\":" + std::to_string(d.params) +
         ",\"ctx_train\":" + std::to_string(d.ctx_train) + ",\"ctx_max\":" + std::to_string(d.ctx_max) +
         ",\"ctx_active\":" + std::to_string(g_state.backend ? context_budget(g_state) : 0) +
-        ",\"session\":\"" + json_escape(g_state.session) + "\",\"turns\":" + std::to_string(g_state.history.size()) +
-        ",\"brain\":" + (g_state.brain ? std::to_string(g_state.brain->size()) : std::string("null")) + "}";
+        ",\"turns\":" + std::to_string(g_state.history.size()) +
+        ",\"branch\":" + std::to_string(g_state.branch) +
+        ",\"branches\":" + std::to_string(g_state.branch_starts.size()) + "}";
     send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
 }
 
@@ -1275,605 +959,97 @@ static void handle_history(sock_t fd) {
     send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
 }
 
-static void handle_brain_get(const std::string& query, sock_t fd) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_state.brain) { send_response(fd, 200, "OK", "application/json", "{\"enabled\":false,\"count\":0,\"results\":[]}"); return; }
-    std::string q = query_param(query, "q");
-    auto rs = q.empty() ? g_state.brain->recent(20) : g_state.brain->search(q, 20, 0.f);
-    std::string body = "{\"enabled\":true,\"count\":" + std::to_string(g_state.brain->size()) + ",\"results\":[";
-    for (size_t i = 0; i < rs.size(); ++i) { if (i) body += ","; body += recall_json(rs[i]); }
-    body += "]}";
-    send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
-}
-
-static void handle_brain_add(const HttpRequest& req, sock_t fd) {
-    std::string text;
-    double imp = 2.0;
-    json::get_number(req.body, "importance", imp);
-    if (!json::get_string(req.body, "text", text) || text.empty()) {
-        send_response(fd, 400, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"campo 'text' obrigatorio\"}");
-        return;
-    }
-    std::lock_guard<std::mutex> lock(g_mutex);
-    uint64_t id = g_state.brain ? remember(g_state, text, (float)imp) : 0;
-    std::string body = id ? "{\"ok\":true,\"id\":" + std::to_string((unsigned long long)id) + "}"
-                          : "{\"ok\":false,\"error\":\"nada gravado (cerebro desligado, vazio ou ja existe)\"}";
-    send_response(fd, id ? 200 : 409, id ? "OK" : "Conflict", "application/json; charset=utf-8", body);
-}
-
-static void handle_brain_forget(const HttpRequest& req, sock_t fd) {
-    double id = 0;
-    json::get_number(req.body, "id", id);
-    std::lock_guard<std::mutex> lock(g_mutex);
-    bool ok = g_state.brain && id > 0 && g_state.brain->forget((uint64_t)id);
-    send_response(fd, ok ? 200 : 404, ok ? "OK" : "Not Found", "application/json",
-                  ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"id nao encontrado\"}");
-}
-
-// ===========================================================================
-// API compatível com OpenAI (2.0.0, frente 1) + /api/embed
-//
-//   GET  /v1/models           lista os modelos rodáveis no formato OpenAI
-//   POST /v1/chat/completions chat (com ou sem stream SSE)
-//   POST /v1/embeddings       embeddings no formato OpenAI
-//   POST /api/embed           o mesmo embedding, no formato simples do luna
-//
-// Decisões de desenho (o resto está documentado em MELHORIAS.md §22.6):
-// - A API OpenAI é STATELESS: o contexto de cada requisição é montado
-//   a partir do `messages` enviado, sem tocar na sessão persistida do
-//   servidor. O `chat_reply` grava o turno na sessão e no cérebro, por
-//   isso durante a chamada a sessão fica vazia e o cérebro fica nulo —
-//   nada é persistido — e o estado da sessão web é restaurado depois.
-//   O preço disso: o contexto em cache da sessão web é invalidado e o
-//   próximo turno dela reprocessa a janela inteira.
-// - Mensagens `system` (e `developer`) do cliente NÃO viram o system
-//   prompt do motor — o `sys_text` é fixo por modelo e o motor não
-//   troca o system por requisição sem reconstruir o estado. Elas
-//   viram um prefixo "[Sistema]\n<texto>" na PRIMEIRA mensagem de
-//   usuário do contexto montado.
-// - O histórico enviado vira turnos sintéticos (pares user/assistant
-//   antes da última mensagem de usuário); a última mensagem de usuário
-//   é o prompt. Mensagem `assistant` sem user anterior e mensagem
-//   `assistant` depois da última de usuário são ignoradas.
-// - Sem recall do cérebro nestas rotas (o recall precisaria do cérebro
-//   ligado durante o chat_reply, e o chat_reply gravaria o episódio).
-//   A página web (/api/generate) continua com recall e sessão.
-// - `usage.prompt_tokens` é contado de verdade: no primeiro token
-//   gerado, cached_pos - n_so_far é exatamente o tamanho do prompt
-//   que foi para o prefill. Só quando NENHUM token é gerado (o modelo
-//   para no primeiro token) usa-se o fallback abaixo.
-// ===========================================================================
-
-static void send_openai_error(sock_t fd, int status, const char* status_text,
-                              const std::string& message, const std::string& type,
-                              const std::string& code) {
-    std::string body = "{\"error\":{\"message\":\"" + json_escape(message) + "\",\"type\":\"" +
-                       json_escape(type) + "\",\"code\":\"" + json_escape(code) + "\"}}";
-    send_response(fd, status, status_text, "application/json; charset=utf-8", body);
-}
-
-// Lê response_format.type do corpo (2.0.0, frente 3 — saída
-// estruturada). Devolve true quando o campo está ausente (type_out
-// fica vazio = comportamento atual) ou é "json_object"/"text".
-// Devolve false + err quando o campo existe mas é inválido: não é um
-// objeto, não tem "type", ou o type não é suportado (json_schema, por
-// exemplo, não é — o luna não valida contra um schema).
-static bool parse_response_format(const std::string& body, std::string& type_out, std::string& err) {
-    size_t p = 0;
-    if (!json::find_top_key(body, "response_format", p)) return true;  // ausente
-    json::skip_ws(body, p);
-    if (p >= body.size() || body[p] != '{') {
-        err = "response_format deve ser um objeto {\"type\": \"json_object\" ou \"text\"}";
-        return false;
-    }
-    std::string sub = body.substr(p);  // do '{' em diante; find_top_key só lê este objeto
-    std::string t;
-    if (!json::get_string(sub, "type", t)) {
-        err = "response_format sem campo 'type' (use \"json_object\" ou \"text\")";
-        return false;
-    }
-    if (t != "json_object" && t != "text") {
-        err = "response_format.type '" + t + "' nao suportado (use \"json_object\" ou \"text\")";
-        return false;
-    }
-    type_out = t;
-    return true;
-}
-
-// Erro OpenAI a partir do status que o ensure_openai_model devolveu:
-// 404 = modelo não encontrado/ambíguo, 503 = sem modelo carregado,
-// qualquer outro = requisição inválida (ex: arquivo inválido, que no
-// /api/model é 422 e aqui vira 400).
-static void send_openai_error_for_status(sock_t fd, int status, const std::string& message) {
-    if (status == 404)
-        send_openai_error(fd, 404, "Not Found", message, "invalid_request_error", "model_not_found");
-    else if (status == 503)
-        send_openai_error(fd, 503, "Service Unavailable", message, "service_unavailable", "model_not_loaded");
-    else
-        send_openai_error(fd, 400, "Bad Request", message, "invalid_request_error", "invalid_request_error");
-}
-
-// O `id` do modelo na API OpenAI é o nome do arquivo .gguf — é o que
-// o luna resolve, e é o que o cliente vê no /v1/models.
-static std::string model_id_of_path(const std::string& path) {
-    size_t p = path.find_last_of("/\\");
-    return p == std::string::npos ? path : path.substr(p + 1);
-}
-
-// mtime do arquivo em segundos desde a época Unix (o `created` do
-// /v1/models). Os relógios de arquivo e de sistema podem ter épocas
-// diferentes (no MSVC o file_clock nasce em 1601): alinha pelos
-// "agora" dos dois relógios, que é o truque padrão pré-clock_cast.
-static long long file_mtime_epoch(const std::string& path) {
-    std::error_code ec;
-    auto ft = std::filesystem::last_write_time(path, ec);
-    if (ec) return 0;
-    auto sys = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-        ft - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
-    long long s = (long long)std::chrono::duration_cast<std::chrono::seconds>(sys.time_since_epoch()).count();
-    return s > 0 ? s : 0;
-}
-
-static std::string new_chatcmpl_id() {
-    static std::atomic<unsigned long long> counter{0};
-    unsigned long long n = counter.fetch_add(1);
-    unsigned long long t = (unsigned long long)std::chrono::steady_clock::now().time_since_epoch().count();
-    char buf[48];
-    std::snprintf(buf, sizeof(buf), "chatcmpl-%llx%llx", t, n);
-    return buf;
-}
-
-// Garante o modelo pedido para um endpoint OpenAI. `query` vazio = usa
-// o carregado (e falha com 503 se não há nenhum). Outro modelo =
-// resolve + valida + carrega, igual ao /api/model (e limpa a conversa
-// da sessão web, como ele). Se o pedido já é o carregado, não recarrega
-// nem limpa nada. NÃO segura o g_mutex ao voltar: quem chama tranca
-// para gerar/embutir.
-static bool ensure_openai_model(const std::string& query, std::string& err, int& status) {
-    if (query.empty()) {
-        if (!g_state.backend) {
-            err = "nenhum modelo carregado no servidor (use /api/model ou suba o serve com -m)";
-            status = 503;
-            return false;
-        }
-        return true;
-    }
-    ModelSwitch sw = resolve_model_for_switch(query);
-    if (!sw.ok) {
-        err = sw.error;
-        status = sw.status == 422 ? 400 : sw.status;  // 404 nao encontrado/ambiguo, 422 invalido -> 400
-        return false;
-    }
-    if (sw.path == g_state.model_path) return true;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (sw.path == g_state.model_path) return true;  // outra thread trocou antes
-    if (!load_model_into_server(sw.path)) {
-        err = "falha ao carregar o modelo '" + model_id_of_path(sw.path) + "' (o modelo anterior foi descarregado)";
-        status = 503;
-        return false;
-    }
-    return true;
-}
-
-// Mesma condição de parada do chat_reply (engine.cpp): token de parada
-// do modelo ou um dos marcadores de fim de turno.
-static bool is_stop_token(const Tokenizer& tok, int32_t id) {
-    if (id == tok.eos_id() || id == tok.id_of("<|im_end|>")) return true;
-    const std::string& ts = tok.token_str(id);
-    return ts == "<|endoftext|>" || ts == "<|im_end|>" || ts == "<|eot_id|>" ||
-           ts == "<|startoftext|>" || ts == "<start_of_turn>" || ts == "<end_of_turn>";
-}
-
-// tokens_seen depois do chat_reply: [prompt][gerados][stop?][\n?].
-// O token de parada vai para tokens_seen mas não conta como gerado, e
-// depois de <|im_end|> o motor anexa encode("\n"). Sem descontar os
-// dois, o prompt_tokens sairia 1-2 tokens maior que o real. Só é usado
-// quando nenhum token foi gerado (sem callback, sem como medir por
-// dentro); com >= 1 token o valor exato vem do callback.
-static int prompt_tokens_after_reply(const ChatState& S, int generated) {
-    const Tokenizer& tok = S.backend->tokenizer();
-    int total = (int)S.tokens_seen.size();
-    int end = total;
-    int n_nl = (int)tok.encode("\n").size();  // 1 em geral
-    if (end > n_nl && S.tokens_seen[(size_t)end - 1 - (size_t)n_nl] == tok.id_of("<|im_end|>"))
-        end -= 1 + n_nl;  // [im_end][\n...]
-    else if (end > 0 && is_stop_token(tok, S.tokens_seen[(size_t)end - 1]))
-        end -= 1;  // [stop] sem "\n" depois
-    int p = end - generated;
-    return p > 0 ? p : 0;
-}
-
 static void handle_v1_models(sock_t fd) {
     auto models = discover_models(g_models_dir);
-    std::string body = "{\"object\":\"list\",\"data\":[";
-    bool first = true;
-    for (auto& m : models) {
-        if (!is_runnable_model(m)) continue;  // mmproj e arquivo quebrado ficam de fora
-        if (!first) body += ",";
-        first = false;
-        body += "{\"id\":\"" + json_escape(m.filename) + "\",\"object\":\"model\",\"created\":" +
-                std::to_string(file_mtime_epoch(m.path)) + ",\"owned_by\":\"luna-lite\"}";
-    }
-    body += "]}";
-    send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
+    std::vector<std::string> ids;
+    for (auto& m : models) if (is_runnable_model(m)) ids.push_back(m.filename);
+    send_response(fd, 200, "OK", "application/json; charset=utf-8",
+                  api_openai::build_models_response(ids, (int64_t)std::time(nullptr)));
 }
-
-static void handle_v1_chat_completions(const HttpRequest& req, sock_t fd) {
-    std::string model;
-    json::get_string(req.body, "model", model);
-    std::vector<std::pair<std::string, std::string>> msgs;
-    if (!json::get_messages(req.body, msgs)) {
-        send_openai_error(fd, 400, "Bad Request", "campo 'messages' obrigatorio (array de {role, content})",
-                          "invalid_request_error", "invalid_request_error");
+static void handle_v1_chat(const HttpRequest& req, sock_t fd) {
+    api_openai::ChatCompletionRequest cr; std::string erro;
+    if (!api_openai::parse_chat_completion_request(req.body, cr, erro)) {
+        send_response(fd, 400, "Bad Request", "application/json", api_openai::build_error_response(erro));
         return;
     }
-    // A última mensagem de usuário com conteúdo é a que o modelo responde.
-    int last_user = -1;
-    for (int i = (int)msgs.size() - 1; i >= 0; --i)
-        if (msgs[(size_t)i].first == "user" && !msgs[(size_t)i].second.empty()) { last_user = i; break; }
-    if (msgs.empty() || last_user < 0) {
-        send_openai_error(fd, 400, "Bad Request", "campo 'messages' vazio ou sem mensagem de usuario com conteudo",
-                          "invalid_request_error", "invalid_request_error");
-        return;
-    }
-    // Mesmos tetos do /api/generate (0-2, 1-4096); campos desconhecidos
-    // são ignorados. Usa json::get_* (find_key): um "temperature" dentro
-    // do texto de uma mensagem não pode virar parâmetro.
-    double max_tokens = 200, temp = 0.7;
-    bool stream = false;
-    json::get_number(req.body, "max_tokens", max_tokens);
-    json::get_number(req.body, "temperature", temp);
-    json::get_bool(req.body, "stream", stream);
-    if (!(max_tokens >= 1)) max_tokens = 200;
-    if (max_tokens > 4096) max_tokens = 4096;
-    if (!(temp >= 0.f) || temp > 2.f) temp = 0.7;
-
-    // JSON (2.0.0, frente 3): response_format {"type":"json_object"}
-    // pede só um objeto JSON válido; {"type":"text"} é o comportamento
-    // atual; ausente, vale o padrão do servidor (--json no serve).
-    // Type desconhecido é erro 400, não ignorado em silêncio: o
-    // cliente pediu algo que o servidor não faz.
-    std::string response_format_type;
-    std::string fmt_err;
-    if (!parse_response_format(req.body, response_format_type, fmt_err)) {
-        send_openai_error(fd, 400, "Bad Request", fmt_err, "invalid_request_error", "invalid_request_error");
-        return;
-    }
-    const bool format_given = !response_format_type.empty();
-    const bool format_json = response_format_type == "json_object";
-
-    std::string err;
-    int status = 0;
-    if (!ensure_openai_model(model, err, status)) {
-        send_openai_error_for_status(fd, status, err);
-        return;
-    }
-
-    // Monta o contexto stateless a partir do `messages` enviado.
-    std::string system_text;
-    for (auto& m : msgs)
-        if ((m.first == "system" || m.first == "developer") && !m.second.empty()) {
-            if (!system_text.empty()) system_text += "\n";
-            system_text += m.second;
-        }
-    std::string prompt = msgs[(size_t)last_user].second;
-    std::vector<Turn> synth;
-    for (int i = 0; i < last_user;) {
-        if (msgs[(size_t)i].first == "user") {
-            std::string u = msgs[(size_t)i].second;
-            std::string a;
-            if (i + 1 < last_user && msgs[(size_t)i + 1].first == "assistant") { a = msgs[(size_t)i + 1].second; i += 2; }
-            else ++i;
-            synth.push_back(Turn{u, a});
-        } else ++i;
-    }
-    if (!system_text.empty()) {
-        std::string prefix = "[Sistema]\n" + system_text + "\n\n";
-        if (!synth.empty()) synth[0].user = prefix + synth[0].user;
-        else prompt = prefix + prompt;
-    }
-
-    const std::string req_id = new_chatcmpl_id();
-    const long long created = (long long)std::time(nullptr);
-
+    std::string prompt;
+    for (auto& m : cr.messages) if (m.role == "user") prompt = m.content;
+    if (prompt.empty() && !cr.messages.empty()) prompt = cr.messages.back().content;
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_state.backend) {
-        send_openai_error(fd, 503, "Service Unavailable", "nenhum modelo carregado no servidor",
-                          "service_unavailable", "model_not_loaded");
+        send_response(fd, 503, "Service Unavailable", "application/json",
+                      api_openai::build_error_response("nenhum modelo carregado", "server_error"));
         return;
     }
-    const std::string model_id = model_id_of_path(g_state.model_path);
-
-    // Salva o estado da sessão web e instala o contexto sintético.
-    // session="" + brain=nullptr: o chat_reply não grava nada na sessão
-    // em disco nem no cérebro (sem episódio, sem recall) — a requisição
-    // OpenAI não toca na conversa do servidor.
-    std::vector<Turn> saved_history = g_state.history;
-    std::string saved_session = g_state.session;
-    Brain* saved_brain = g_state.brain;
-    size_t saved_active_from = g_state.active_from;
-    int saved_sys_tokens = g_state.sys_tokens;
-    int saved_max_tokens = g_state.max_tokens;
-    SamplingParams saved_sampling = g_state.sampling;
-    std::vector<Recall> saved_recalls = g_state.last_recalls;
-    bool saved_json_mode = g_state.json_mode;
-
-    g_state.history = synth;
-    g_state.session.clear();
-    g_state.brain = nullptr;
-    g_state.initialized = false;
-    g_state.sampling.temperature = (float)temp;
+    if (cr.has_temperature) g_state.sampling.temperature = (float)cr.temperature;
     g_state.sampling.repeat_penalty = 1.25f;
-    g_state.max_tokens = (int)max_tokens;
-    // JSON desta requisição (sem response_format, vale o padrão do
-    // servidor); o restore abaixo devolve o padrão.
-    if (format_given) g_state.json_mode = format_json;
-
-    auto restore = [&]() {
-        g_state.history = saved_history;
-        g_state.session = saved_session;
-        g_state.brain = saved_brain;
-        g_state.active_from = saved_active_from;
-        g_state.sys_tokens = saved_sys_tokens;
-        g_state.max_tokens = saved_max_tokens;
-        g_state.sampling = saved_sampling;
-        g_state.last_recalls = saved_recalls;
-        g_state.json_mode = saved_json_mode;
-        // O contexto em cache era o sintético: a próxima requisição web
-        // reprocessa a janela da sessão de verdade (o KV do backend não
-        // é mais o dela).
-        g_state.initialized = false;
-        g_state.cached_pos = 0;
-        g_state.tokens_seen.clear();
-    };
-
-    int generated = 0;
-    int prompt_tokens = -1;  // medido no primeiro token (cached_pos - n)
-    bool conn_alive = true;
-
-    if (stream) {
-        send_chunked_headers(fd, "text/event-stream; charset=utf-8");
-        std::string first = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-            std::to_string(created) + ",\"model\":\"" + json_escape(model_id) +
-            "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
-        conn_alive = send_chunk(fd, first);
+    if (cr.max_tokens > 0) g_state.max_tokens = std::min(cr.max_tokens, 4096);
+    chat_init(g_state, false);
+    std::string id = api_openai::format_completion_id((uint64_t)++g_req_counter);
+    int64_t created = (int64_t)std::time(nullptr);
+    std::string model = cr.model.empty() ? g_state.identity.name : cr.model;
+    int gen = 0;
+    if (cr.stream) {
+        std::string head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+        send_raw(fd, head);
+        send_raw(fd, api_openai::build_chat_completion_chunk_sse(id, created, model, "", "", true));
+        std::string text = chat_reply(g_state, prompt, false, false,
+            [&](const std::string& piece, int n, double) {
+                gen = n;
+                send_raw(fd, api_openai::build_chat_completion_chunk_sse(id, created, model, piece));
+            });
+        (void)text;
+        send_raw(fd, api_openai::build_chat_completion_chunk_sse(id, created, model, "", "stop"));
+        send_raw(fd, api_openai::build_stream_done_sse());
+    } else {
+        std::string text = chat_reply(g_state, prompt, false, false,
+            [&](const std::string&, int n, double) { gen = n; });
+        send_response(fd, 200, "OK", "application/json; charset=utf-8",
+            api_openai::build_chat_completion_response(id, created, model, text, "stop",
+                (int)prompt.size() / 3, gen));
     }
-
-    std::string text = chat_reply(g_state, prompt, /*stream_stdout=*/false, /*live_stats=*/false,
-        [&](const std::string& piece, int n_so_far, double /*dt_ms*/) {
-            // No primeiro token, cached_pos é prompt + 1 (o token acabou
-            // de entrar no KV): o tamanho exato do prompt, sem estimar.
-            if (prompt_tokens < 0) prompt_tokens = (int)g_state.cached_pos - n_so_far;
-            generated = n_so_far;
-            if (!stream || !conn_alive || piece.empty()) return;
-            std::string ev = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                std::to_string(created) + ",\"model\":\"" + json_escape(model_id) +
-                "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + json_escape(piece) +
-                "\"},\"finish_reason\":null}]}\n\n";
-            conn_alive = send_chunk(fd, ev);
-        });
-    if (prompt_tokens < 0) prompt_tokens = prompt_tokens_after_reply(g_state, generated);
-    if (prompt_tokens < 0) prompt_tokens = 0;
-
-    // JSON (2.0.0, frente 3): o modo efetivo desta requisição (o
-    // response_format vence o padrão do servidor) e se o objeto
-    // fechou válido. Sem JSON válido, finish_reason é "length" quando
-    // os tokens acabaram e "stop" quando o modelo parou sozinho antes
-    // de fechar o objeto; nos dois casos um "warning" claro diz que o
-    // conteúdo NÃO é JSON válido — o texto parcial fica em content
-    // para depuração, marcado, nunca como se fosse JSON válido.
-    const bool json_ok = g_state.json_ok;
-    const bool want_json = format_given ? format_json : saved_json_mode;
-    std::string finish_reason = "stop";
-    std::string warning;
-    if (want_json && !json_ok) {
-        if (generated >= (int)max_tokens) finish_reason = "length";
-        warning = "a resposta nao formou um JSON valido dentro do limite de tokens (max_tokens=" +
-            std::to_string((int)max_tokens) + "); o conteudo e parcial e nao e JSON valido -- " +
-            "aumente max_tokens ou reformule o pedido para pedir so JSON";
-    }
-
-    restore();  // restaura a sessão web (o lock ainda está segurado)
-
-    if (stream) {
-        if (conn_alive) {
-            std::string last = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                std::to_string(created) + ",\"model\":\"" + json_escape(model_id) +
-                "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish_reason + "\"}]" +
-                (warning.empty() ? "" : ",\"warning\":\"" + json_escape(warning) + "\"") + "}\n\n";
-            send_chunk(fd, last);
-            send_chunk(fd, "data: [DONE]\n\n");
-        }
-        send_chunked_end(fd);
-        return;
-    }
-    std::string body = "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion\",\"created\":" +
-        std::to_string(created) + ",\"model\":\"" + json_escape(model_id) +
-        "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" + json_escape(text) +
-        "\"},\"finish_reason\":\"" + finish_reason + "\"}]" +
-        (warning.empty() ? "" : ",\"warning\":\"" + json_escape(warning) + "\"") +
-        ",\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
-        ",\"completion_tokens\":" + std::to_string(generated) +
-        ",\"total_tokens\":" + std::to_string(prompt_tokens + generated) + "}}";
-    send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
+    g_custo.registrar(model, (long long)prompt.size() / 3, gen);
 }
-
-// Vetor em JSON: "%.9g" (9 dígitos significativos) para não perder
-// precisão do float — com "%.6g" o cosseno entre dois embeddings
-// iguais saía 0.999999 em vez de 1.
-static std::string embedding_json(const Embedding& e) {
-    std::string s = "[";
-    for (int j = 0; j < e.dim; ++j) {
-        if (j) s += ",";
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "%.9g", (double)e.vec[(size_t)j]);
-        s += buf;
-    }
-    s += "]";
-    return s;
-}
-
-// Embute cada texto (pooling last, no máximo 128 tokens por texto,
-// como o `luna embed` do CLI) com o modelo carregado. Quem chama
-// segura o g_mutex. Depois de embutir, o contexto da conversa em
-// cache está inválido (embed_tokens dá reset() no backend): o próximo
-// turno reprocessa a janela inteira — é o custo de embutir no servidor
-// (ver MELHORIAS.md §22.2, que explica o mesmo efeito no recall).
-static bool embed_inputs_locked(const std::vector<std::string>& inputs,
-                                std::vector<Embedding>& out,
-                                int& prompt_tokens, std::string& err) {
-    if (!g_state.backend) { err = "nenhum modelo carregado no servidor"; return false; }
-    for (auto& text : inputs)
-        if (text.empty()) { err = "input vazio (sem texto para embutir)"; return false; }
-    const Tokenizer& tok = g_state.backend->tokenizer();
-    out.clear();
-    prompt_tokens = 0;
-    for (auto& text : inputs) {
-        auto ids = tok.encode(text);
-        prompt_tokens += (int)std::min(ids.size(), (size_t)128);  // embed_text corta em 128
-        Embedding e;
-        if (!embed_text(*g_state.backend, text, 128, "last", e, &err)) return false;
-        out.push_back(e);
-    }
-    g_state.initialized = false;
-    g_state.cached_pos = 0;
-    g_state.tokens_seen.clear();
-    return true;
-}
-
-static void handle_v1_embeddings(const HttpRequest& req, sock_t fd) {
-    std::string model;
-    json::get_string(req.body, "model", model);
-    std::vector<std::string> inputs;
-    if (!json::get_string_array(req.body, "input", inputs) || inputs.empty()) {
-        send_openai_error(fd, 400, "Bad Request", "campo 'input' obrigatorio (string ou array de strings)",
-                          "invalid_request_error", "invalid_request_error");
-        return;
-    }
-    for (auto& t : inputs) {
-        if (t.empty()) {
-            send_openai_error(fd, 400, "Bad Request", "input vazio (sem texto para embutir)",
-                              "invalid_request_error", "invalid_request_error");
-            return;
-        }
-    }
-    std::string err;
-    int status = 0;
-    if (!ensure_openai_model(model, err, status)) {
-        send_openai_error_for_status(fd, status, err);
-        return;
-    }
-
-    std::vector<Embedding> embs;
-    int prompt_tokens = 0;
-    std::string model_id;
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (!g_state.backend) {
-            send_openai_error(fd, 503, "Service Unavailable", "nenhum modelo carregado no servidor",
-                              "service_unavailable", "model_not_loaded");
-            return;
-        }
-        model_id = model_id_of_path(g_state.model_path);
-        if (!embed_inputs_locked(inputs, embs, prompt_tokens, err)) {
-            send_openai_error(fd, 500, "Internal Server Error", err, "server_error", "embedding_failed");
-            return;
-        }
-    }
-    std::string body = "{\"object\":\"list\",\"data\":[";
-    for (size_t i = 0; i < embs.size(); ++i) {
-        if (i) body += ",";
-        body += "{\"object\":\"embedding\",\"index\":" + std::to_string(i) +
-                ",\"embedding\":" + embedding_json(embs[i]) + "}";
-    }
-    body += "],\"model\":\"" + json_escape(model_id) + "\",\"usage\":{\"prompt_tokens\":" +
-            std::to_string(prompt_tokens) + ",\"total_tokens\":" + std::to_string(prompt_tokens) + "}}";
-    send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
-}
-
-// POST /api/embed {"text":"...","model":"...?"} — o `luna embed` via
-// HTTP, no formato simples do luna (em vez do formato OpenAI).
-static void handle_api_embed(const HttpRequest& req, sock_t fd) {
-    std::string text, model;
-    if (!json::get_string(req.body, "text", text) || text.empty()) {
-        send_response(fd, 400, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"campo 'text' obrigatorio\"}");
-        return;
-    }
-    json::get_string(req.body, "model", model);
-    std::string err;
-    int status = 0;
-    if (!ensure_openai_model(model, err, status)) {
-        send_response(fd, status, status == 404 ? "Not Found" : status == 503 ? "Service Unavailable" : "Bad Request",
-                      "application/json", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
-        return;
-    }
-    std::vector<Embedding> embs;
-    int prompt_tokens = 0;
-    std::string model_id;
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (!g_state.backend) {
-            send_response(fd, 503, "Service Unavailable", "application/json", "{\"ok\":false,\"error\":\"nenhum modelo carregado\"}");
-            return;
-        }
-        model_id = model_id_of_path(g_state.model_path);
-        std::vector<std::string> inputs{text};
-        if (!embed_inputs_locked(inputs, embs, prompt_tokens, err)) {
-            send_response(fd, 500, "Internal Server Error", "application/json", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
-            return;
-        }
-    }
-    std::string body = "{\"ok\":true,\"dim\":" + std::to_string(embs[0].dim) + ",\"model\":\"" + json_escape(model_id) +
-                       "\",\"embedding\":" + embedding_json(embs[0]) + "}";
-    send_response(fd, 200, "OK", "application/json; charset=utf-8", body);
+static void handle_custo(sock_t fd) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    send_response(fd, 200, "OK", "text/plain; charset=utf-8", g_custo.relatorio());
 }
 
 static void handle_connection(sock_t fd) {
     HttpRequest req;
     if (read_request(fd, req)) {
-        std::string path = req.path, query;
+        std::string path = req.path;
         size_t qm = path.find('?');
-        if (qm != std::string::npos) { query = path.substr(qm + 1); path = path.substr(0, qm); }
+        if (qm != std::string::npos) path = path.substr(0, qm);
 
-        if (req.method == "OPTIONS") {
-            send_response(fd, 204, "No Content", "text/plain", "");
-        } else if (!token_ok(req)) {
-            // 401 em TODA rota (página, /api/*, /v1/*) sem o Bearer
-            // certo — o corpo é fixo e nunca contém o token.
+        bool precisa_auth = path.rfind("/api/", 0) == 0 || path.rfind("/v1/", 0) == 0;
+        if (precisa_auth && !auth_ok(req)) {
             send_response(fd, 401, "Unauthorized", "application/json",
-                          "{\"error\":\"token invalido ou ausente\"}", "WWW-Authenticate: Bearer\r\n");
+                          api_openai::build_error_response("chave de API ausente ou invalida", "authentication_error"));
         } else if (req.method == "GET" && path == "/") {
-            send_response(fd, 200, "OK", "text/html; charset=utf-8", render_page());
+            send_response(fd, 200, "OK", "text/html; charset=utf-8", webui_html());
         } else if (req.method == "GET" && path == "/v1/models") {
             handle_v1_models(fd);
         } else if (req.method == "POST" && path == "/v1/chat/completions") {
-            handle_v1_chat_completions(req, fd);
-        } else if (req.method == "POST" && path == "/v1/embeddings") {
-            handle_v1_embeddings(req, fd);
-        } else if (req.method == "POST" && path == "/api/embed") {
-            handle_api_embed(req, fd);
+            handle_v1_chat(req, fd);
+        } else if (req.method == "GET" && path == "/api/custo") {
+            handle_custo(fd);
         } else if (req.method == "GET" && path == "/api/models") {
             handle_models(fd);
         } else if (req.method == "GET" && path == "/api/identity") {
             handle_identity(fd);
         } else if (req.method == "GET" && path == "/api/history") {
             handle_history(fd);
-        } else if (req.method == "GET" && path == "/api/brain") {
-            handle_brain_get(query, fd);
-        } else if (req.method == "POST" && path == "/api/brain") {
-            handle_brain_add(req, fd);
-        } else if (req.method == "POST" && path == "/api/brain/forget") {
-            handle_brain_forget(req, fd);
         } else if (req.method == "POST" && path == "/api/generate") {
             handle_generate(req, fd);
         } else if (req.method == "POST" && path == "/api/model") {
             handle_model(req, fd);
         } else if (req.method == "POST" && path == "/api/reset") {
             handle_reset(fd);
-        } else if (req.method == "POST" && path == "/api/session") {
-            handle_session(req, fd);
         } else if (req.method == "POST" && path == "/api/save") {
             handle_save(req, fd);
+        } else if (req.method == "OPTIONS") {
+            send_response(fd, 204, "No Content", "text/plain", "");
         } else {
             send_response(fd, 404, "Not Found", "application/json", "{\"error\":\"rota nao encontrada\"}");
         }
@@ -1882,23 +1058,11 @@ static void handle_connection(sock_t fd) {
 }
 
 int run_http_server(int port, const std::string& initial_model, const std::string& models_dir,
-                     const std::string& brain_dir, const std::string& session,
-                     int ctx, bool use_brain, bool json_mode, const std::string& auth_token) {
+                     int ctx) {
     g_models_dir = models_dir;
-    // Token de autenticação (2.0.0, frente 4): vazio = sem auth.
-    // O valor nunca é impresso — nem aqui, nem em nenhum log.
-    g_auth_token = auth_token;
-    g_state.brain_dir = brain_dir;
     g_state.ctx_budget = ctx;
-    // Modo JSON padrão do servidor (2.0.0, frente 3): --json no serve.
-    // Cada requisição pode desligar (/api/generate "json":false,
-    // response_format {"type":"text"}); os handlers salvam e restauram
-    // este valor por requisição.
-    g_state.json_mode = json_mode;
-    if (use_brain) {
-        if (g_brain.open(brain_dir)) g_state.brain = &g_brain;
-        else std::fprintf(stderr, "[cerebro] nao consegui abrir '%s' -- seguindo sem memoria\n", brain_dir.c_str());
-    }
+    g_custo.carregar_config("");
+    if (apikey_existe("")) std::fprintf(stderr, "[serve] chave de API ativa: /api e /v1 exigem Authorization: Bearer <chave>\n");
 
 #if defined(_WIN32)
     WSADATA wsa;
@@ -1910,9 +1074,7 @@ int run_http_server(int port, const std::string& initial_model, const std::strin
 
     if (!initial_model.empty()) {
         if (load_model_smart(g_state, initial_model, true)) {
-            set_session(g_state, session);
-            std::fprintf(stderr, "[sessao] '%s': %zu turnos | cerebro: %s\n", g_state.session.c_str(), g_state.history.size(),
-                         g_state.brain ? (std::to_string(g_state.brain->size()) + " lembrancas").c_str() : "desligado");
+            std::fprintf(stderr, "[serve] modelo carregado; a conversa vive so em memoria (nada persiste entre reinicios)\n");
         } else {
             std::fprintf(stderr, "nao foi possivel carregar o modelo inicial — servidor sobe sem modelo, use /api/models pra ver as opcoes\n");
         }
@@ -1947,16 +1109,6 @@ int run_http_server(int port, const std::string& initial_model, const std::strin
         "  - nesse mesmo aparelho: http://localhost:%d\n"
         "  - de outro aparelho na mesma rede: http://<ip-deste-aparelho>:%d\n"
         "Ctrl+C pra parar.\n\n", port, port, port);
-    if (json_mode)
-        std::fprintf(stderr, "  modo JSON padrao ligado (--json): /api/generate e /v1/chat/completions respondem so com JSON valido, salvo pedido contrario na requisicao.\n\n");
-    if (!auth_token.empty())
-        std::fprintf(stderr,
-            "  autenticacao por token ligada: toda requisicao precisa de 'Authorization: Bearer <token>'.\n"
-            "  sem HTTPS, o token viaja em texto puro na rede local -- so use em rede confiavel.\n\n");
-    else
-        std::fprintf(stderr,
-            "  [aviso] servidor sem autenticacao: qualquer pessoa na mesma rede pode usar.\n"
-            "  proteja com --token <valor> ou LUNA_TOKEN=<valor>.\n\n");
 
     while (true) {
         sockaddr_in cli{};

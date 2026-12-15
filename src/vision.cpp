@@ -5,7 +5,6 @@
 #include "luna/simd.h"
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 #include <fstream>
 
@@ -170,14 +169,6 @@ bool inflate_zlib(const uint8_t* data, size_t n, std::vector<uint8_t>& out) {
     return !bad;
 }
 
-uint32_t crc32_png(const uint8_t* p, size_t n) {
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; ++i) {
-        crc ^= p[i];
-        for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-    }
-    return crc ^ 0xFFFFFFFFu;
-}
 uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
 
 bool decode_png(const std::vector<uint8_t>& f, ImagePixels& out, std::string& err) {
@@ -708,23 +699,11 @@ void VisionEncoder::layernorm_vec(float* o, const float* x, const float* w,
 
 bool VisionEncoder::load(GgufFile& g, const MmprojInfo& info, std::string& err) {
     if (info.projector_type != "lfm2") {
-        if (info.projector_type == "qwen2vl_merger" || info.projector_type == "qwen2vl" ||
-            info.projector_type == "qwen3vl_merger" || info.projector_type == "qwen3vl") {
-            err = "encoder de visao so implementado para projetor 'lfm2' neste build; "
-                  "visao Qwen2/3-VL nao implementada (projetor '" + info.projector_type +
-                  "'): falta o encoder ViT Qwen-VL — atencao com RoPE 2D (sem position_embd "
-                  "aprendido), FFN com gate (Qwen2.5-VL) ou fc1/fc2 (Qwen2-VL), e o projetor "
-                  "merger (mm.0/mm.2 + mm.input_norm, merge espacial 2x2) — e o LLM de um "
-                  "modelo VL de verdade e arch 'qwen2vl'/'qwen3vl' (mRoPE), nao 'qwen2'/'qwen3'. "
-                  "Ver MELHORIAS.md §22.5 para a lista completa do que falta.";
-            return false;
-        }
         err = "encoder de visao so implementado para projetor 'lfm2' (SigLIP2 + MLP GELU); "
               "este mmproj e do tipo '" + info.projector_type + "'.";
         return false;
     }
     g_ = &g;
-    info_ = info;
     embd_ = info.vision.embedding_length;
     ff_ = info.vision.feed_forward_length;
     heads_ = info.vision.head_count;

@@ -1,16 +1,26 @@
 # luna-lite
 
-> **Versão 2.0.0-beta — BETA, não é a estável.** A versão estável
-> continua sendo a 1.8.0 (branch `main`). Esta beta traz a mega
-> atualização: API compatível com OpenAI
-> (§22.6), busca semântica dentro do chat (§22.1), saída
-> estruturada em JSON (§22.7) e autenticação por token no servidor
-> (§22.8). Ver [MELHORIAS.md](MELHORIAS.md) §22. A visão Qwen2-VL
-> NÃO entrou (§22.5) e o servidor continua sem HTTPS.
-> A 1.8.0 continua documentada lá (§21): chat web novo no servidor: seletor de modelo,
-> temperatura e máximo de tokens, parar/regenerar/copiar, markdown
-> com blocos de código, troca de sessão e tema claro/escuro, tudo
-> embutido e sem internet. Ver [MELHORIAS.md](MELHORIAS.md) §21.
+> Versão 1.9.0-beta — cérebro na luna (opt-in): memória episódica,
+> emoção funcional nomeada, gate anti-invenção e palavras reconstruídas
+> em volta do modelo GGUF. Desligado por padrão (`--cerebro` liga,
+> `--sem-cerebro` desliga; dados em `~/.luna/cerebro`, comandos
+> `/cerebro`, `/palavras`, `luna cerebro`). Beta: main estável continua
+> 1.8.5 até aprovação. Ver CEREBRO-INTEGRACAO.md.
+> Versão 1.8.5 — prompt de sistema universal: um só para todos os modelos,
+> sem menção ao luna e sem o nome do modelo (ver [MELHORIAS.md](MELHORIAS.md) §26).
+> A 1.8.4 continua documentada lá (§25): ramificações — quando a conversa enche a janela de
+> contexto, o luna abre sozinho uma nova ramificação que herda um resumo
+> de tudo o que veio antes + os últimos turnos inteiros, em vez de
+> descartar o começo da conversa. Tudo só em memória, como desde a 1.8.2. A 1.8.3 continua documentada
+> lá (§24): o `<|im_end|>` no meio do pensamento do Qwen3 não corta
+> mais a resposta. A 1.8.2 continua documentada lá (§23): o cérebro
+> foi removido do projeto — não há mais memória de longo prazo, sessões
+> salvas nem recall automático — o modelo responde só com a pergunta e
+> a conversa atual, que vive só em memória enquanto o programa roda. Os
+> dados antigos em `~/.luna/brain/` não são apagados pelo código: quem
+> quiser, apaga à mão. Nenhuma outra funcionalidade muda.
+> A 1.8.1 continua documentada lá (§22): limpeza de código morto.
+> A 1.8.0 continua documentada lá (§21): chat web novo no servidor.
 > A 1.7.0 continua documentada lá (§20): embeddings e busca
 > semântica no cérebro. A 1.6.2 continua documentada lá (§19):
 > GPU corrigida (1 submit por forward, GEMV sem `shared`,
@@ -351,37 +361,10 @@ pelo nome, indicador "digitando..." e tema claro/escuro (escuro é o
 padrão). Tudo o que o usuário e o modelo escrevem é escapado antes de
 virar HTML na página — uma mensagem com `<script>` não executa nada.
 
-> ⚠️ **Sem token, o servidor continua sem autenticação** (como
-> antes): qualquer pessoa na mesma rede local pode abrir a página e
-> usar o modelo. Proteja com `--token` (abaixo) ou só rode em rede
-> que você confia. A página mostra esse aviso no rodapé.
-
-### Autenticação por token (2.0.0)
-
-```bash
-./build/luna serve -m qwen2.5 --port 8080 --token meu-segredo
-# ou: LUNA_TOKEN=meu-segredo ./build/luna serve -m qwen2.5 --port 8080
-```
-
-Com token, toda requisição precisa de `Authorization: Bearer
-meu-segredo` — a página pede o token no topo (guardado só no
-`sessionStorage` do navegador, some ao fechar a aba) e o `curl`
-precisa do header:
-
-```bash
-curl http://localhost:8080/api/models -H "Authorization: Bearer meu-segredo"
-curl -N -X POST http://localhost:8080/api/generate \
-  -H "Authorization: Bearer meu-segredo" \
-  -H "Content-Type: application/json" \
-  -d '{"prompt":"ola", "max_tokens":30}'
-```
-
-Sem o header ou com o token errado, o servidor responde `401
-{"error":"token invalido ou ausente"}`. A flag vence `LUNA_TOKEN`;
-`--token ""` desliga a autenticação (com aviso). **Limite honesto:**
-sem HTTPS, o token viaja em texto puro na rede local — protege
-contra uso casual, não contra interceptação. Detalhes em
-[MELHORIAS.md](MELHORIAS.md) §22.8.
+> ⚠️ **O servidor continua sem autenticação** (como antes): qualquer
+> pessoa na mesma rede local pode abrir a página e usar o modelo. Só
+> rode em rede que você confia, ou atrás de um proxy com senha. A
+> página mostra esse aviso no rodapé.
 
 O texto aparece token a token conforme é gerado (HTTP chunked transfer
 encoding de verdade, não um JSON único no final) — junto com o tempo real
@@ -415,58 +398,8 @@ efeito incremental mesmo o servidor mandando certo.)
 
 O `POST /api/generate` também aceita `"temp"` e `"max_tokens"` no
 corpo (a página manda os valores dos controles). Os endpoints antigos
-(`/api/identity`, `/api/history`, `/api/brain`, `/api/save`) não
+(`/api/identity`, `/api/history`, `/api/save`) não
 mudaram.
-
-### API compatível com OpenAI (2.0.0)
-
-O servidor também fala o protocolo da OpenAI — dá pra apontar
-qualquer cliente OpenAI (SDK, `curl`, ferramentas de chat) para
-`http://localhost:8080/v1` e usar o modelo local. O `id` do modelo é
-o nome do arquivo `.gguf`:
-
-```bash
-curl http://localhost:8080/v1/models
-
-# chat sem stream (resposta única, com usage):
-curl -X POST http://localhost:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model":"Qwen2.5-0.5B-Instruct-Q4_K_M.gguf","messages":[{"role":"system","content":"Responda em portugues."},{"role":"user","content":"o que e recursao?"}],"temperature":0.7,"max_tokens":200}'
-# {"id":"chatcmpl-...","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"..."},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":67,"total_tokens":109}}
-
-# chat com stream (SSE, um chunk por token + data: [DONE]):
-curl -N -X POST http://localhost:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"messages":[{"role":"user","content":"diga apenas: ola mundo"}],"stream":true}'
-# data: {"object":"chat.completion.chunk","choices":[{"delta":{"role":"assistant"},"finish_reason":null}]}
-# data: {"object":"chat.completion.chunk","choices":[{"delta":{"content":"Ol"},"finish_reason":null}]}
-# ...
-# data: [DONE]
-
-# embeddings (string ou array; no máximo 128 tokens por texto):
-curl -X POST http://localhost:8080/v1/embeddings \
-  -H "Content-Type: application/json" \
-  -d '{"input":["o gato dorme no sofa","o cachorro dorme na cama"]}'
-# {"object":"list","data":[{"object":"embedding","index":0,"embedding":[...]}],"usage":{"prompt_tokens":15,"total_tokens":15}}
-
-# o mesmo embedding no formato simples do luna:
-curl -X POST http://localhost:8080/api/embed \
-  -H "Content-Type: application/json" -d '{"text":"o gato dorme no sofa"}'
-# {"ok":true,"dim":896,"model":"Qwen2.5-0.5B-Instruct-Q4_K_M.gguf","embedding":[...]}
-```
-
-Regras que valem saber: a API OpenAI é **stateless** — cada
-requisição monta o contexto a partir do `messages` enviado, sem tocar
-na conversa da página web (nem no cérebro: sem recall e sem gravar
-episódio). O `system` do cliente vira um prefixo `"[Sistema]"` na
-primeira mensagem de usuário (o motor não troca o system prompt por
-requisição). Trocar de modelo pela API limpa a conversa web, como o
-`/api/model` faz. Erros no formato OpenAI: `messages` vazio → 400,
-modelo inexistente → 404 `model_not_found`, sem modelo carregado →
-503 `model_not_loaded`. E, como o resto do servidor, **sem
-HTTPS** — só em rede confiável. Com `--token` / `LUNA_TOKEN`, os
-endpoints OpenAI também exigem `Authorization: Bearer <token>`
-(ver a seção do servidor acima).
 
 `save_as` (ou o botão "salvar última resposta" na página) grava a
 resposta em `outputs/<nome>` — nome sanitizado, sem `/` nem `\`, então
@@ -544,7 +477,7 @@ também é o formato mais fiel ao treino.
 python3 tools/gerar_gguf_teste.py   # gera models/mini-gpt-teste.gguf (41 MB)
 python3 tools/gerar_gguf_teste.py --tipo Q8_1 --saida /tmp/teste-q8_1.gguf
 ./build/luna validate /tmp/teste-q8_1.gguf
-./build/luna run models/mini-gpt-teste.gguf "Era uma vez" --max 20 --temp 0.8 --no-brain
+./build/luna run models/mini-gpt-teste.gguf "Era uma vez" --max 20 --temp 0.8
 ./build/luna verify models/mini-gpt-teste.gguf
 ./build/luna bench models/mini-gpt-teste.gguf
 ```
@@ -637,16 +570,24 @@ e deixe o melhor fixo (`export LUNA_THREADS=4` no `~/.bashrc`).
 abre com um bloco `<think>` vazio, como o template oficial faz com
 `enable_thinking=false`) — senão ele gasta centenas de tokens "pensando" em
 inglês antes de responder. `--think` (ou `/think on` no chat) liga; o
-raciocínio é mostrado mas não vai pro histórico nem pro cérebro.
+raciocínio é mostrado mas não vai pro histórico. Desde a 1.8.3, se o
+modelo soltar um `<|im_end|>` no meio do pensamento, o luna ignora e
+continua gerando até o `</think>` fechar (ver MELHORIAS.md §24).
 
 **Prompt do sistema:** o prompt inicial é reprocessado a cada início de
-conversa, então cada token dele é latência. O padrão agora é curto; as
-variantes:
+conversa, então cada token dele é latência. Desde a 1.8.5 o padrão é UM SÓ
+para todos os modelos, sem menção ao luna e sem o nome do modelo:
+
+> Você é um assistente pessoal rodando localmente neste aparelho. Responda em português, de forma breve e direta, chamando o usuário de Senhor.
+
+As variantes:
 
 ```bash
-LUNA_SYS_PROMPT=full ./build/luna chat -m modelo   # versão verbosa (com a identidade do modelo)
+LUNA_SYS_PROMPT=full ./build/luna chat -m modelo   # universal + detalhes do modelo (nome, arquitetura, tamanho, quantização)
 LUNA_SYS_PROMPT="Você é um assistente útil." ./build/luna chat -m modelo   # prompt próprio
 ```
+
+Com contexto curto (MiniGPT, 128 tokens) o prompt continua vazio, como antes.
 
 
 ```bash
@@ -715,7 +656,7 @@ Mali-G52 só se confirma no celular. Meça no seu aparelho —
 prefill em lote na GPU superar a CPU, o padrão vira CPU e a GPU
 fica só para experimento. Detalhes: [MELHORIAS.md](MELHORIAS.md) §19.
 
-## Cérebro, sessões e contexto "sem limite"
+## Contexto e histórico (só em memória)
 
 Dois problemas diferentes, duas soluções diferentes:
 
@@ -728,39 +669,41 @@ no chat mostram a mesma ficha.
 
 **2. Contexto de 1 milhão de tokens não existe de verdade num celular.**
 O KV cache cresce com cada token (Qwen2.5-0.5B: ~24 KB por token, ou seja
-~24 GB para 1 M) e cada token novo custa mais que o anterior. Em vez de
-fingir uma janela gigante, o luna-lite usa um **cérebro externo**:
+~24 GB para 1 M) e cada token novo custa mais que o anterior. O luna-lite
+não finge uma janela gigante: usa a janela que o modelo e a RAM aguentam
+(`--ctx N`, padrão 2048, limitada pelo KV cache de cada modelo) e, quando
+ela enche, abre uma nova **ramificação** que herda um resumo de tudo o que
+veio antes + os últimos turnos inteiros — em vez de descartar o começo da
+conversa, como fazia até a 1.8.3.
 
-- Toda conversa e todo fato vão pra disco (`~/.luna/brain/memories.jsonl`,
-  só-acrescenta, sem limite prático — testado com 200 mil lembranças: busca
-  em <1 ms, reabrir em ~0,7 s).
-- A cada mensagem, as lembranças mais relevantes (BM25 por palavras, com
-  acento e plural normalizados) são buscadas e entregues ao modelo entre
-  `[Lembrancas relevantes]`. Desde a 1.7.0 a busca também pode ser
-  **semântica** (cosseno do embedding) ou **híbrida** (meio BM25, meio
-  cosseno) — ver "Embeddings e busca semântica" abaixo. O `chat` ainda
-  usa BM25 por padrão.
-- Frases como "lembre que ...", "meu nome é ...", "eu moro ..." viram
-  *fatos* de maior importância automaticamente. `/lembrar texto` grava na mão.
-- Quando a janela enche, os turnos mais antigos **saem da janela, não da
-  memória**: continuam na sessão e no cérebro e voltam por busca quando
-  forem relevantes. Antes o chat zerava tudo em 1024 tokens (e passava do
-  limite do LFM2, que só tem 512).
-- **Custo honesto:** compactar exige reprocessar a janela, e este motor não
-  faz prefill em lote — no celular pode levar dezenas de segundos de vez em
-  quando. `--ctx N` controla o tamanho da janela (padrão 2048, limitada pelo
-  KV cache de cada modelo).
+**Ramificações (1.8.4).** Quando a conversa está prestes a bater no teto
+da janela, o luna resume o que vai ficar para trás com o próprio modelo
+(em pt-BR, só o essencial: fatos, decisões e o fio da conversa) e abre a
+ramificação 2, depois a 3, a 4... Para você é uma conversa só: o terminal
+mostra uma marca discreta na troca (`[ramificação 2 — resumo + últimos
+turnos herdados]`) e o chat web mostra a mesma marca entre as mensagens.
+`/ramificacoes` lista as ramificações (quantos turnos cada uma tem, se
+herdou resumo) e `/ramificar` força a troca na hora. Os últimos turnos
+herdados são os que cabem em 40% do espaço livre da janela; o resto vive
+no resumo. Tudo só em memória: fechar o programa (ou reiniciar o
+servidor) apaga as ramificações junto com a conversa. Em janela muito
+curta (ex: MiniGPT, 128 tokens) o resumo nem cabe — a ramificação abre
+só com os últimos turnos e avisa. Detalhes em [MELHORIAS.md](MELHORIAS.md) §25.
 
-Sessões são conversas com nome, salvas em disco, que continuam de onde
-pararam:
+**O histórico vive só em memória.** Desde a 1.8.2 o projeto não tem mais
+cérebro (memória de longo prazo), sessões salvas nem recall automático:
+nada é gravado em disco, nada de conversas antigas entra sozinho na
+resposta, e fechar o programa (ou reiniciar o servidor) apaga a conversa.
+`/clear` no chat — ou "nova conversa" na página web — apaga a conversa
+atual na hora. Quem usava o cérebro: os dados antigos continuam em
+`~/.luna/brain/` no telefone, mas o luna não lê mais esse lugar; apague
+à mão (`rm -rf ~/.luna/brain`) se não quiser guardar nada. Detalhes em
+[MELHORIAS.md](MELHORIAS.md) §23.
 
-```bash
-./build/luna chat -m qwen2.5 --session trabalho   # retoma a sessão "trabalho"
-./build/luna sessions                             # lista as salvas
-./build/luna brain search "senha wifi"            # consulta o cérebro de fora do chat
-./build/luna brain add "o servidor de testes é o 192.168.0.10"
-./build/luna chat -m qwen2.5 --no-brain           # uma execução sem memória
-```
+**Custo honesto:** compactar exige reprocessar a janela, e este motor não
+faz prefill em lote — no celular pode levar dezenas de segundos de vez em
+quando. `--ctx N` controla o tamanho da janela (padrão 2048, limitada pelo
+KV cache de cada modelo).
 
 ## Embeddings e busca semântica (1.7.0)
 
@@ -775,34 +718,21 @@ certo para modelos causais) ou `mean`:
 ./build/luna similaridade -m qwen2.5-0.5b "gato" "carro"     # cosseno 0,796
 ```
 
-O cérebro guarda o embedding junto com cada lembrança e busca por
-sentido — `buscar` com `--modo semantico` (só cosseno) ou `--modo
-hibrido` (meio BM25, meio cosseno; o recomendado). Lembranças antigas
-sem vetor continuam valendo no léxico e ganham vetor no `reindexar`:
-
-```bash
-./build/luna brain add "meu gato se chama Mingau e dorme no sofa"
-./build/luna brain reindexar -m qwen2.5-0.5b
-./build/luna brain buscar "onde dorme o meu gato" --modo hibrido -m qwen2.5-0.5b
-./build/luna brain stats   # quantas lembranças têm embedding (e a dimensão)
-```
+Os embeddings são avulsos: `embed` calcula o vetor de um texto e
+`similaridade` compara dois textos na hora. Nada é guardado — desde a
+1.8.2 não existe mais o cérebro que guardava o embedding junto com
+cada lembrança (`brain add/buscar/stats/reindexar` saíram do projeto;
+ver [MELHORIAS.md](MELHORIAS.md) §23).
 
 **Limite honesto:** o Qwen2.5-0.5B é um modelo generativo, não um
 modelo de embedding dedicado — os cossenos correm altos até para textos
 sem relação (~0,7) e a ordem é o que vale (relacionado > não
-relacionado). O semântico puro pode empatar tópicos próximos; o
-híbrido compensa com o léxico. Scores reais e detalhes em
+relacionado). Scores reais e detalhes em
 [MELHORIAS.md](MELHORIAS.md) §20.
 
-`/clear` apaga a conversa atual mas **não** o cérebro. A memória é
-compartilhada entre sessões; mude o lugar com `--brain DIR` ou
-`LUNA_BRAIN_DIR`. O servidor web usa a sessão `web` e mostra a identidade,
-o histórico e as lembranças na própria página (`/api/identity`,
-`/api/history`, `/api/brain`).
-
-Limite conhecido: um modelo de 0,5B usa mal as lembranças que recebe — o
-cérebro entrega o contexto certo, mas a qualidade da resposta continua
-limitada pelo modelo.
+`/clear` apaga a conversa atual. O servidor web mostra a identidade e
+o histórico da conversa atual na própria página (`/api/identity`,
+`/api/history`).
 
 ## Carregamento inteligente
 
@@ -842,11 +772,8 @@ cmake --build build -j
 ./build/luna_testes   # row_bytes, dequantização com cauda, fp16,
                       # todas as quantizações (tamanho, bloco e vetor
                       # de dequantização por tipo), tokenizer por
-                      # caractere e BPE, sampler, cérebro/BM25 e GGUF
-                      # corrompido, embeddings e busca semântica/híbrida
-                      # (cosseno, .emb, reindexação, modelo real opcional),
-                      # servidor HTTP (página, /api/*, /v1/*, streaming,
-                      # autenticação por token) e CLI (--json, --token)
+                      # caractere e BPE, sampler e GGUF corrompido,
+                      # embeddings (cosseno, .emb, modelo real opcional)
 ```
 
 ## Estrutura
@@ -877,20 +804,18 @@ src/
   models.cpp        descoberta de .gguf + resolução de nome parcial,
                       scan de modelos (só .gguf, pastas de modelo, até
                       3 níveis) + seleção por número/nome parcial
-  engine.cpp        motor de chat compartilhado: identidade, contexto, recall (CLI + web)
-  brain.cpp         cérebro (memória em disco + busca BM25/semântica/híbrida) e sessões
+  engine.cpp        motor de chat compartilhado: identidade, contexto, histórico em memória (CLI + web)
   embed.cpp         embeddings (hidden final normalizado, cosseno, .emb)
   httpserver.cpp     servidor HTTP embutido (sockets puros) + página de chat
   factory.cpp       registro de arquiteturas, roteamento por família
-  main.cpp          CLI: run, chat, auto, scan/procurar, serve, about, brain, sessions, models, inspect, dump, tokenize, validate, mmproj, describe, gpu, embed, similaridade
+  main.cpp          CLI: run, chat, auto, scan/procurar, serve, about, models, inspect, dump, tokenize, validate, mmproj, describe, gpu, embed, similaridade
   backends/<nome>/  um backend por arquitetura (forward pass escalar)
 shaders/
-  gemm.comp         compute shader Vulkan do matmul (F32 e Q4_K)
+  gemv.comp         compute shader Vulkan do matmul (F32 e Q4_K)
 cmake/
   spv_to_header.cmake  embute o SPIR-V do shader no binario (build com Vulkan)
 tools/
   gerar_gguf_teste.py              GGUF GPT-2 mínimo do MiniGPT (pesos aleatórios, sem torch)
-  gerar_mmproj_teste.py            mmproj GGUF sintético pequeno (pesos zerados, só p/ validar)
   exportar_minigpt_para_gguf.py   exporta o .pt treinado para GGUF, com validação do tokenizer
 tests/
   teste_unidade.cpp   testes unitários (ver "Testes" acima)

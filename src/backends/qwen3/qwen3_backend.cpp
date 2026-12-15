@@ -182,19 +182,10 @@ void Qwen3Backend::kv_load(int layer, int pos, int which, int off, float* dst, i
     }
 }
 
-size_t Qwen3Backend::kv_bytes() const {
-    size_t n = 0;
-    for (auto& c : kv_chunks_)   n += c.size() * sizeof(uint16_t);
-    for (auto& c : kv_chunks32_) n += c.size() * sizeof(float);
-    return n;
-}
-
 void Qwen3Backend::reset() {
     // Nada para zerar: as posições serão sobrescritas na próxima janela.
     // (O código antigo zerava os 448 MB inteiros a cada reset.)
 }
-
-void Qwen3Backend::set_ctx_limit(int n) { ctx_limit_ = n; }
 
 // ===========================================================================
 // RoPE

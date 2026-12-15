@@ -5,7 +5,6 @@
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
-#include <cstring>
 #include <algorithm>
 
 namespace luna {

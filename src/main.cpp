@@ -8,9 +8,9 @@
 #include "luna/models.h"
 #include "luna/sysinfo.h"
 #include "luna/httpserver.h"
-#include "luna/brain.h"
 #include "luna/embed.h"
 #include "luna/pool.h"
+#include "luna/apikey.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -38,22 +38,18 @@ static void usage(const char* p) {
         "  %s run     [modelo|nome-parcial] [\"pergunta\"] [--max N] [--temp F] [--out arquivo.txt]\n"
         "             sem modelo: lista os .gguf achados e deixa voce escolher pelo numero\n"
         "  %s auto    [-m <modelo>] [--max N] [--temp F]  (escolhe o modelo e pergunta o que voce quer)\n"
-        "  %s chat    [-m <modelo|nome-parcial>] [--session NOME] [--ctx N] [--temp F] [--max N]\n"
+        "  %s chat    [-m <modelo|nome-parcial>] [--ctx N] [--temp F] [--max N]\n"
         "             sem -m: lista os .gguf achados e deixa voce escolher pelo numero\n"
         "  %s scan    [pasta...]           (procura .gguf nas pastas de modelo)\n"
         "  %s procurar [pasta...]          (mesmo que 'scan')\n"
-        "  %s serve   [-m <modelo>] [--port N] [--dir <pasta-de-modelos>] [--session NOME] [--json] [--token VALOR]\n"
+        "  %s serve   [-m <modelo>] [--port N] [--dir <pasta-de-modelos>]\n"
         "  %s bench   <modelo>             (mede tok/s; use com LUNA_THREADS=N pra achar o melhor N)\n"
         "  %s verify  <modelo> [--text T]  (confere: caminho em lote == caminho antigo?)\n"
         "  %s about   <modelo>             (quem e o modelo: nome, parametros, quantizacao, contexto)\n"
-        "  %s brain   stats | list [N] | search <termo> | add <texto> | forget <id>\n"
-        "             | buscar <pergunta> [--modo lexico|semantico|hibrido] [-m <modelo>] [-k N]\n"
-        "             | reindexar -m <modelo>  (calcula o embedding das lembrancas sem vetor)\n"
         "  %s embed   -m <modelo> [--pooling last|mean] [--max-tokens N] [--save arq.emb] \"texto\"\n"
         "             (embedding do texto: vetor normalizado, sem gerar texto)\n"
         "  %s similaridade -m <modelo> [--pooling last|mean] \"texto A\" \"texto B\"\n"
         "             (cosseno entre os embeddings dos dois textos)\n"
-        "  %s sessions                     (conversas salvas)\n"
         "  %s models  [pasta] [--all|--scan] (lista .gguf; --all procura em todas as pastas de modelo)\n"
         "  %s inspect <modelo>\n"
         "  %s dump    <modelo> [filtro]\n"
@@ -65,6 +61,7 @@ static void usage(const char* p) {
         "              Fotos grandes usam tiling 512 + thumbnail (ate 10 tiles + 256 tokens/vista).\n"
         "              So funciona com LLM LFM2/LFM3 + projetor lfm2 — ver MELHORIAS.md §13)\n"
         "  %s families                    (quais familias de modelos locais sao suportadas)\n"
+        "  %s cerebro [palavras]          (estado do cerebro beta, sem carregar modelo)\n"
         "  %s gpu [bench]                 (GPU Vulkan: dispositivo e disponibilidade;\n"
         "             'gpu bench' compara GPU vs CPU num matmul sintetico — ver MELHORIAS.md §17)\n"
         "\n"
@@ -76,26 +73,12 @@ static void usage(const char* p) {
         "Ele le so o cabecalho do GGUF (nome, tamanho, arquitetura, suporte);\n"
         "nao le outros tipos de arquivo nem varre o sistema inteiro.\n"
         "\n"
-        "Opcoes de memoria (run/chat/serve/brain):\n"
-        "  --brain DIR    pasta do cerebro (padrao: ~/.luna/brain, ou $LUNA_BRAIN_DIR)\n"
-        "  --no-brain     nao busca nem grava lembrancas nessa execucao\n"
-        "  --session NOME conversa salva com esse nome (chat usa 'padrao' se omitido)\n"
+        "Opcoes (run/chat/serve):\n"
         "  --ctx N        janela de contexto em tokens (padrao 2048, limitada pelo modelo)\n"
         "  --think        Qwen3: deixa o modelo pensar antes de responder (mais lento; padrao: desligado)\n"
-        "  --recall MODO  modo do recall no chat: hibrido (padrao), lexico ou semantico\n"
-        "                 (alias: --recall-modo; tambem vale LUNA_RECALL_MODO com os mesmos valores;\n"
-        "                  sem embeddings no cerebro, cai para o lexico — ver MELHORIAS.md §22)\n"
-        "  --json         saida estruturada (run/chat/serve): a resposta e SO um objeto JSON\n"
-        "                 valido — a geracao para no primeiro objeto que fechar e o texto\n"
-        "                 antes do primeiro '{' e descartado. Sem JSON valido dentro de\n"
-        "                 --max, o run falha (saida 1) e a API avisa (ver MELHORIAS.md §22.7).\n"
-        "                 No chat, /json on|off liga/desliga no meio da conversa; no serve,\n"
-        "                 vira o padrao do servidor (a requisicao pode desligar).\n"
-        "  --token VALOR  serve: exige 'Authorization: Bearer VALOR' em toda requisicao\n"
-        "                 (pagina, /api/*, /v1/*; OPTIONS nao exige). Vale tambem LUNA_TOKEN;\n"
-        "                 a flag vence a env; --token \"\" desliga (sem autenticacao, com aviso).\n"
-        "                 Sem HTTPS, o token viaja em texto puro na rede local — protege\n"
-        "                 contra uso casual, nao contra interceptacao (ver MELHORIAS.md §22.8).\n"
+        "  --cerebro      liga o cerebro beta (memoria/emocao/gate em ~/.luna/cerebro; padrao: desligado)\n"
+        "  --sem-cerebro  desliga o cerebro (ultima flag vence)\n"
+        "  --cerebro-dir D  diretorio do cerebro (ou $LUNA_CEREBRO_DIR)\n"
         "\n"
         "<modelo> pode ser um caminho completo OU um pedaco do nome do arquivo\n"
         "(ex: \"qwen2.5-0.5b\") -- procura em ./models/ e na pasta atual.\n"
@@ -105,15 +88,12 @@ static void usage(const char* p) {
         "      LUNA_BATCH=N tokens por lote no prefill (padrao 32; 1 = modo antigo).\n"
         "      LUNA_KV_F16=0 guarda o KV cache em f32 em vez de f16.\n"
         "      LUNA_SYS_PROMPT=full | \"texto\" troca o prompt de sistema.\n"
-        "      LUNA_RECALL=N quantas lembrancas entram no chat (0 = nenhuma).\n"
-        "      LUNA_RECALL_MODO=hibrido|lexico|semantico muda o modo do recall (padrao: hibrido).\n"
         "      LUNA_GPU=auto | 0 | 1 liga/desliga/exige a GPU Vulkan (padrao: auto;\n"
         "      sem GPU, cai para a CPU em silencio). LUNA_GPU_CACHE=0 desliga o\n"
         "      cache de pesos da GPU (sobe o peso a cada matmul — mais lento).\n"
         "      LUNA_GPU_MIN_MACS=N muda o limiar de offload (padrao 8M MACs);\n"
-        "      LUNA_GPU_GEMV=1 reativa o offload do decode (lote 1).\n"
-        "      LUNA_TOKEN=<valor> token do serve (mesmo que --token; a flag vence).\n",
-        p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p);
+        "      LUNA_GPU_GEMV=1 reativa o offload do decode (lote 1).\n",
+        p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p);
 }
 
 static bool resolve_or_report(const std::string& query, std::string& out_path) {
@@ -491,20 +471,15 @@ static int cmd_families() {
 }
 
 // ===========================================================================
-// Opções comuns + cérebro
+// Opções comuns
 // ===========================================================================
 struct Opts {
     std::string model;
-    std::string brain_dir = default_brain_dir();
-    std::string session;
     std::string out;
     std::string models_dir = "models";
-    std::string recall;          // --recall MODO (vazio = nao passado)
-    std::string token;           // --token VALOR (serve; vazio = nao passado ou "")
-    bool  token_given = false;   // distingue "--token ''" de "sem --token"
-    bool  use_brain = true;
     bool  think = false;
-    bool  json = false;      // --json: saida estruturada (so um objeto JSON valido)
+    bool  cerebro = false;
+    std::string cerebro_dir;
     int   ctx = 0;
     float temp = 0.7f;
     int   max_tokens = 200;
@@ -526,44 +501,23 @@ static void parse_opts(int argc, char** argv, int start, Opts& o) {
         else if (a == "--out")      o.out = next();
         else if (a == "--port")     { const char* v = next(); if (*v) { o.port = std::atoi(v); if (o.port < 1) o.port = 8080; if (o.port > 65535) o.port = 65535; } }
         else if (a == "--dir")      o.models_dir = next();
-        else if (a == "--brain")    o.brain_dir = next();
-        else if (a == "--session")  o.session = next();
         else if (a == "--ctx")      { const char* v = next(); if (*v) { o.ctx = std::atoi(v); if (o.ctx < 0) o.ctx = 0; if (o.ctx > 32768) o.ctx = 32768; } }
-        else if (a == "--no-brain") o.use_brain = false;
         else if (a == "--think")    o.think = true;
-        else if (a == "--json")     o.json = true;
-        else if (a == "--token")    { o.token = next(); o.token_given = true; }
-        else if (a == "--recall" || a == "--recall-modo") o.recall = next();
+        else if (a == "--cerebro")     o.cerebro = true;
+        else if (a == "--sem-cerebro") o.cerebro = false;
+        else if (a == "--cerebro-dir") o.cerebro_dir = next();
         else if (a == "--help" || a == "-h") { /* tratado no main */ }
     }
 }
 
-static Brain g_brain;
-
-static void attach_brain(ChatState& S, const Opts& o) {
-    S.brain_dir = o.brain_dir;
+static void apply_opts(ChatState& S, const Opts& o) {
     S.ctx_budget = o.ctx;
     S.think = o.think;
-    S.json_mode = o.json;
+    S.cerebro = o.cerebro;
+    S.cerebro_dir = o.cerebro_dir;
     S.sampling.temperature = o.temp;
     S.sampling.repeat_penalty = 1.25f;
     S.max_tokens = o.max_tokens;
-    // Modo de recall do chat (2.0.0): a flag vence LUNA_RECALL_MODO; sem
-    // flag, o modo vem da env (ou do padrão híbrido) — ver engine.cpp.
-    if (!o.recall.empty()) {
-        SearchMode m;
-        if (recall_mode_from_string(o.recall, m)) {
-            S.recall_mode = m;
-            S.recall_mode_explicit = true;
-        } else {
-            std::fprintf(stderr, "[aviso] --recall '%s' desconhecido (use lexico, semantico ou hibrido) -- usando hibrido\n",
-                         o.recall.c_str());
-        }
-    }
-    if (o.use_brain) {
-        if (g_brain.open(o.brain_dir)) S.brain = &g_brain;
-        else std::fprintf(stderr, "[cerebro] nao consegui abrir '%s' -- seguindo sem memoria\n", o.brain_dir.c_str());
-    }
 }
 
 static std::string one_line(std::string t, size_t n) {
@@ -572,46 +526,21 @@ static std::string one_line(std::string t, size_t n) {
     return t;
 }
 
-static void print_recalls(const std::vector<Recall>& rs, bool with_score) {
-    if (rs.empty()) { std::printf("  (nada)\n"); return; }
-    for (auto& r : rs) {
-        if (with_score) {
-            std::printf("  [%llu] %-8s %.2f", (unsigned long long)r.id, r.kind.c_str(), r.score);
-            // Componentes (1.7.0): no modo semântico/híbrido, mostra de
-            // onde veio o score; no léxico, cos_sim é 0 e some.
-            if (r.cos_sim != 0.f) std::printf("  cos %.2f", r.cos_sim);
-            if (r.cos_sim != 0.f && r.bm25 != 0.f) std::printf("  bm25 %.2f", r.bm25);
-            std::printf("  %s\n", one_line(r.text, 100).c_str());
-        }
-        else std::printf("  [%llu] %-8s %s\n", (unsigned long long)r.id, r.kind.c_str(), one_line(r.text, 110).c_str());
-    }
-}
-
 static int chat_loop(ChatState& S);
 
 // ---------- run ----------
 // Carrega o modelo e responde uma pergunta só (usado por `run` e `auto`).
 static int run_with_model(const std::string& path, Opts& o, const std::string& prompt) {
     ChatState S;
-    attach_brain(S, o);
+    apply_opts(S, o);
     bool to_stdout = o.out.empty();
     if (!load_model_smart(S, path, /*verbose=*/!to_stdout)) return 1;
-    if (!o.session.empty()) set_session(S, o.session);
+    S.cerebro_origem = "run";
+    cerebro_preparar(S, true);
     chat_init(S, false);
 
-    std::string text = chat_reply(S, prompt, to_stdout && !o.json, /*live_stats=*/true);
-    // Modo JSON: sem stream no stdout — a saída é só o JSON final (ou
-    // o erro, no stderr, com saída 1). Com --out, o JSON vai para o
-    // arquivo; sem JSON válido, nada é escrito.
-    if (o.json && !S.json_ok) {
-        std::fprintf(stderr, "[erro] o modelo nao formou um JSON valido dentro de %d tokens -- "
-                             "tente aumentar --max ou reformular o pedido (ex: 'responda apenas com um JSON'). "
-                             "O modo JSON depende do modelo cooperar; o modelo de teste (pesos aleatorios) nunca forma JSON.\n",
-                     o.max_tokens);
-        return 1;
-    }
-    if (o.json && to_stdout) std::printf("%s\n", text.c_str());
-    else if (to_stdout) std::printf("\n");
+    std::string text = chat_reply(S, prompt, to_stdout, /*live_stats=*/true);
+    if (to_stdout) std::printf("\n");
 
     if (!o.out.empty()) {
         if (save_text_to_file(o.out, text))
@@ -679,17 +608,13 @@ static int cmd_auto(int argc, char** argv) {
     if (!prompt.empty()) return run_with_model(path, o, prompt);
 
     // Enter vazio: chat com o modelo escolhido.
-    if (o.session.empty()) o.session = "padrao";
     ChatState S;
-    attach_brain(S, o);
+    apply_opts(S, o);
     if (!load_model_smart(S, path, true)) return 1;
-    set_session(S, o.session);
+    cerebro_preparar(S, true);
     chat_init(S, true);
     std::printf("\n=== Luna Chat ===\n%s\n", identity_report(S).c_str());
-    if (!S.history.empty())
-        std::printf("Sessao '%s' retomada: %zu turnos anteriores.\n", S.session.c_str(), S.history.size());
-    std::printf("Comandos: /quem /lembrar txt /memorias [termo] /esquecer id /cerebro /sessao nome /sessoes\n"
-                "          /think on|off /json on|off /clear /temp F /max N /save arq /exit /help\n\n");
+    std::printf("Comandos: /quem /cerebro on|off /palavras /think on|off /clear /temp F /max N /save arq /ramificacoes /ramificar /exit /help\n\n");
     return chat_loop(S);
 }
 
@@ -707,14 +632,9 @@ static int chat_loop(ChatState& S) {
         if (line == "/exit" || line == "/quit") break;
         if (line == "/help") {
             std::printf("/quem            quem e o modelo carregado\n"
-                        "/lembrar txt     grava uma lembranca (fato) no cerebro\n"
-                        "/memorias [t]    lista lembrancas recentes ou busca por termo\n"
-                        "/esquecer id     apaga uma lembranca\n"
-                        "/cerebro         estatisticas do cerebro\n"
-                        "/sessao nome     troca/abre uma conversa salva\n"
-                        "/sessoes         lista conversas salvas\n"
-                        "/clear           apaga a conversa atual (o cerebro fica)\n"
-                        "/json on|off     saida estruturada: so um objeto JSON valido\n"
+                        "/clear           apaga a conversa atual\n"
+                        "/ramificacoes    lista as ramificacoes da conversa\n"
+                        "/ramificar       força a troca de ramificação agora\n"
                         "/temp F /max N /save arq.txt /exit\n");
             continue;
         }
@@ -729,58 +649,31 @@ static int chat_loop(ChatState& S) {
             std::printf("pensamento (<think>): %s\n\n", S.think ? "ligado" : "desligado");
             continue;
         }
-        if (line.rfind("/json", 0) == 0) {
-            std::string v = line.size() > 6 ? line.substr(6) : "";
-            if (v == "on" || v == "off") S.json_mode = (v == "on");
-            std::printf("modo JSON: %s (a resposta para no primeiro objeto JSON completo; o texto antes do '{' e descartado)\n\n",
-                        S.json_mode ? "ligado" : "desligado");
-            continue;
-        }
         if (line == "/quem") { std::printf("%s\n", identity_report(S).c_str()); continue; }
-        if (line == "/cerebro") {
-            if (!S.brain) { std::printf("cerebro desligado (--no-brain)\n\n"); continue; }
-            std::printf("%zu lembrancas, %.1f KB em %s\n\n", S.brain->size(), S.brain->file_bytes() / 1024.0, S.brain->dir().c_str());
+        if (line == "/cerebro" || line.rfind("/cerebro ", 0) == 0) {
+            std::string v = line.size() > 9 ? line.substr(9) : "";
+            if (v == "on") { S.cerebro = true; cerebro_preparar(S, true); S.initialized = false; chat_init(S, true); }
+            else if (v == "off") { cerebro_desligar(S); chat_init(S, true); }
+            if (S.cerebro_estado) std::printf("%s\n", cerebro::relatorio(*S.cerebro_estado).c_str());
+            else std::printf("cerebro desligado (padrao). Ligue com /cerebro on ou --cerebro.\n\n");
             continue;
         }
-        if (line.rfind("/lembrar", 0) == 0) {
-            std::string t = line.size() > 9 ? line.substr(9) : "";
-            if (!S.brain) { std::printf("cerebro desligado\n\n"); continue; }
-            uint64_t id = t.empty() ? 0 : remember(S, t);
-            if (id) std::printf("lembrado [%llu]\n\n", (unsigned long long)id);
-            else    std::printf("nada gravado (vazio ou ja existe igual)\n\n");
+        if (line == "/custo") { std::printf("%s\n", S.custo.relatorio().c_str()); continue; }
+        if (line == "/palavras") {
+            if (S.cerebro_estado) std::printf("%s\n", cerebro::palavras(*S.cerebro_estado).c_str());
+            else std::printf("cerebro desligado -- sem palavras reconstruidas.\n\n");
             continue;
         }
-        if (line.rfind("/memorias", 0) == 0) {
-            if (!S.brain) { std::printf("cerebro desligado\n\n"); continue; }
-            std::string t = line.size() > 10 ? line.substr(10) : "";
-            print_recalls(t.empty() ? S.brain->recent(10) : S.brain->search(t, 10, 0.f), !t.empty());
-            std::printf("\n");
-            continue;
-        }
-        if (line.rfind("/esquecer", 0) == 0) {
-            uint64_t id = line.size() > 10 ? std::strtoull(line.c_str() + 10, nullptr, 10) : 0;
-            std::printf(S.brain && id && S.brain->forget(id) ? "esquecido [%llu]\n\n" : "nao achei [%llu]\n\n", (unsigned long long)id);
-            continue;
-        }
-        if (line == "/sessoes") {
-            for (auto& n : session_list(S.brain_dir))
-                std::printf("  %s (%zu turnos)%s\n", n.c_str(), session_load(S.brain_dir, n).size(), n == S.session ? "  <- atual" : "");
-            std::printf("\n");
-            continue;
-        }
-        if (line.rfind("/sessao", 0) == 0) {
-            std::string n = line.size() > 8 ? line.substr(8) : "";
-            if (n.empty()) { std::printf("sessao atual: %s\n\n", S.session.c_str()); continue; }
-            set_session(S, n);
-            S.backend->reset();
-            chat_init(S, true);
-            std::printf("sessao '%s': %zu turnos carregados\n\n", S.session.c_str(), S.history.size());
+        if (line == "/ramificacoes") { std::printf("%s\n", branches_report(S).c_str()); continue; }
+        if (line == "/ramificar") {
+            if (force_branch(S, true)) std::printf("[%s]\n\n", S.branch_note.c_str());
+            else std::printf("a conversa ainda cabe na janela — nada para ramificar\n\n");
             continue;
         }
         if (line == "/clear") {
             reset_conversation(S);
             chat_init(S, true);
-            std::printf("conversa apagada (o cerebro continua com as lembrancas)\n\n");
+            std::printf("conversa apagada\n\n");
             continue;
         }
         if (line.rfind("/temp", 0) == 0) {
@@ -813,8 +706,7 @@ static int chat_loop(ChatState& S) {
         std::printf("\033[32mluna > \033[0m");
         std::fflush(stdout);
         last_reply = chat_reply(S, line, /*stream_stdout=*/true, /*live_stats=*/true);
-        if (S.json_mode && !S.json_ok)
-            std::printf("[aviso] a resposta nao formou um JSON valido dentro do limite de tokens\n");
+        if (!S.branch_note.empty()) std::printf("[%s]\n", S.branch_note.c_str());
         std::printf("\n\n");
     }
 
@@ -827,7 +719,6 @@ static int chat_loop(ChatState& S) {
 static int cmd_chat(int argc, char** argv) {
     Opts o;
     parse_opts(argc, argv, 2, o);
-    if (o.session.empty()) o.session = "padrao";
 
     std::string path;
     if (o.model.empty()) {
@@ -837,16 +728,13 @@ static int cmd_chat(int argc, char** argv) {
     } else if (!resolve_or_report(o.model, path)) return 1;
 
     ChatState S;
-    attach_brain(S, o);
+    apply_opts(S, o);
     if (!load_model_smart(S, path, true)) return 1;
-    set_session(S, o.session);
+    cerebro_preparar(S, true);
     chat_init(S, true);
 
     std::printf("\n=== Luna Chat ===\n%s\n", identity_report(S).c_str());
-    if (!S.history.empty())
-        std::printf("Sessao '%s' retomada: %zu turnos anteriores.\n", S.session.c_str(), S.history.size());
-    std::printf("Comandos: /quem /lembrar txt /memorias [termo] /esquecer id /cerebro /sessao nome /sessoes\n"
-                "          /think on|off /json on|off /clear /temp F /max N /save arq /exit /help\n\n");
+    std::printf("Comandos: /quem /cerebro on|off /palavras /think on|off /clear /temp F /max N /save arq /ramificacoes /ramificar /exit /help\n\n");
 
     return chat_loop(S);
 }
@@ -1007,8 +895,6 @@ static int cmd_gpu(int argc, char** argv) {
 // ---------- bench: velocidade real deste aparelho ----------
 static int cmd_bench(int argc, char** argv) {
     if (argc < 3) { usage(argv[0]); return 1; }
-    Opts o;
-    parse_opts(argc, argv, 3, o);
     std::string path;
     if (!resolve_or_report(argv[2], path)) return 1;
     ChatState S;
@@ -1052,8 +938,6 @@ static int cmd_bench(int argc, char** argv) {
 // ---------- verify: o caminho em lote dá o mesmo resultado do caminho antigo? ----------
 static int cmd_verify(int argc, char** argv) {
     if (argc < 3) { usage(argv[0]); return 1; }
-    Opts o;
-    parse_opts(argc, argv, 3, o);
     std::string path;
     if (!resolve_or_report(argv[2], path)) return 1;
 
@@ -1220,8 +1104,7 @@ static int cmd_describe(int argc, char** argv) {
     if (!resolve_any(modelo, mpath)) return 1;
     ChatState S;
     Opts o;
-    attach_brain(S, o);
-    S.brain = nullptr;  // describe não grava lembranças
+    apply_opts(S, o);
     if (!load_model_smart(S, mpath, false)) return 1;
     if (!S.backend->supports_forward_embd()) {
         std::fprintf(stderr, "visao: o backend '%s' nao tem injecao de embeddings (forward_embd) — "
@@ -1477,11 +1360,10 @@ static int cmd_validate(const char* model_arg) {
 static int cmd_about(int argc, char** argv) {
     if (argc < 3) { usage(argv[0]); return 1; }
     Opts o;
-    parse_opts(argc, argv, 3, o);
     std::string path;
     if (!resolve_or_report(argv[2], path)) return 1;
     ChatState S;
-    attach_brain(S, o);
+    apply_opts(S, o);
     if (!load_model_smart(S, path, false)) return 1;
     std::printf("%s", identity_report(S).c_str());
     return 0;
@@ -1492,8 +1374,7 @@ static int cmd_about(int argc, char** argv) {
 // fica vivo no chamador (o backend aponta para o GGUF dele).
 static bool load_for_embed(const std::string& path, ChatState& S) {
     Opts o;
-    o.use_brain = false;
-    attach_brain(S, o);
+    apply_opts(S, o);
     if (!load_model_smart(S, path, false)) return false;
     if (!S.backend || S.backend->hidden_size() <= 0) {
         std::fprintf(stderr, "este modelo nao expoe hidden state (sem suporte a embeddings)\n");
@@ -1609,167 +1490,10 @@ static int cmd_similaridade(int argc, char** argv) {
     return 0;
 }
 
-// ---------- brain ----------
-static int cmd_brain(int argc, char** argv) {
-    if (argc < 3) { usage(argv[0]); return 1; }
-    Opts o;
-    parse_opts(argc, argv, 3, o);
-    std::string sub = argv[2];
-
-    // Opções próprias do brain (1.7.0): modelo p/ embutir, modo de busca,
-    // pooling e k — os valores delas NÃO entram no texto livre.
-    std::string model, modo = "lexico", pooling = "last";
-    int k = 10, max_tokens = 128;
-    std::string rest;
-    for (int i = 3; i < argc; ++i) {
-        std::string a = argv[i];
-        auto next = [&]() -> const char* {
-            if (i + 1 >= argc) { std::fprintf(stderr, "opcao '%s' sem valor -- ignorada\n", a.c_str()); return ""; }
-            return argv[++i];
-        };
-        if (a == "-m")            model = next();
-        else if (a == "--modo")    modo = next();
-        else if (a == "--pooling") pooling = next();
-        else if (a == "-k")        { const char* v = next(); if (*v) k = std::atoi(v); }
-        else if (a == "--max-tokens") { const char* v = next(); if (*v) max_tokens = std::atoi(v); }
-        else if (a == "--brain" || a == "--ctx" || a == "--session") { ++i; continue; }
-        else if (a == "--no-brain" || a == "--think") continue;
-        else { if (!rest.empty()) rest += ' '; rest += a; }
-    }
-
-    Brain b;
-    if (!b.open(o.brain_dir)) { std::fprintf(stderr, "nao consegui abrir o cerebro em '%s'\n", o.brain_dir.c_str()); return 1; }
-
-    if (sub == "stats") {
-        std::printf("pasta       : %s\nlembrancas  : %zu\ntamanho     : %.1f KB\nsessoes     : %zu\n",
-                    b.dir().c_str(), b.size(), b.file_bytes() / 1024.0, session_list(o.brain_dir).size());
-        std::printf("embeddings  : %zu de %zu lembrancas", b.embedding_count(), b.size());
-        if (b.embedding_dim() > 0) std::printf(" (dim %d)\n", b.embedding_dim());
-        else std::printf(" — rode 'luna brain reindexar -m <modelo>'\n");
-        return 0;
-    }
-    if (sub == "list") { print_recalls(b.recent(rest.empty() ? 20 : std::atoi(rest.c_str())), false); return 0; }
-    if (sub == "search" && !rest.empty()) { print_recalls(b.search(rest, 10, 0.f), true); return 0; }
-    if (sub == "buscar" && !rest.empty()) {
-        if (modo != "lexico" && modo != "semantico" && modo != "hibrido") {
-            std::fprintf(stderr, "modo '%s' desconhecido (use lexico, semantico ou hibrido)\n", modo.c_str());
-            return 1;
-        }
-        if (k < 1) k = 10;
-        if (modo == "lexico") {
-            print_recalls(b.search(rest, k, 0.f), true);
-            return 0;
-        }
-        // Semântico e híbrido precisam do embedding da pergunta.
-        if (model.empty()) {
-            std::fprintf(stderr, "o modo '%s' precisa de um modelo: use -m <modelo>\n", modo.c_str());
-            return 1;
-        }
-        std::string path;
-        if (!resolve_or_report(model, path)) return 1;
-        ChatState S;
-        if (!load_for_embed(path, S)) return 1;
-        Embedding q;
-        std::string err;
-        if (!embed_text(*S.backend, rest, max_tokens, pooling, q, &err)) {
-            std::fprintf(stderr, "nao consegui embutir a pergunta: %s\n", err.c_str());
-            return 1;
-        }
-        if (b.embedding_count() == 0)
-            std::fprintf(stderr, "[aviso] nenhuma lembranca tem embedding ainda — rode 'luna brain reindexar -m %s'\n", model.c_str());
-        SearchMode m = (modo == "semantico") ? SearchMode::Semantic : SearchMode::Hybrid;
-        print_recalls(b.search_mode(rest, k, 0.f, m, &q.vec), true);
-        return 0;
-    }
-    if (sub == "reindexar") {
-        if (model.empty()) {
-            std::fprintf(stderr, "uso: luna brain reindexar -m <modelo> [--pooling last|mean]\n");
-            return 1;
-        }
-        if (pooling != "last" && pooling != "mean") {
-            std::fprintf(stderr, "pooling '%s' desconhecido (use 'last' ou 'mean')\n", pooling.c_str());
-            return 1;
-        }
-        std::string path;
-        if (!resolve_or_report(model, path)) return 1;
-        ChatState S;
-        if (!load_for_embed(path, S)) return 1;
-        const std::string model_name = S.backend->model_name();
-        size_t failed = 0, total = b.size();
-        size_t done = b.reindex_missing(
-            [&](const std::string& text) {
-                Embedding e;
-                std::string err;
-                if (!embed_text(*S.backend, text, max_tokens, pooling, e, &err)) {
-                    std::fprintf(stderr, "[reindexar] falhou em '%.40s...': %s\n", text.c_str(), err.c_str());
-                    return std::vector<float>{};
-                }
-                return e.vec;
-            }, model_name, &failed);
-        std::printf("reindexado: %zu de %zu lembrancas (modelo %s, pooling %s, dim %d)\n",
-                    done, total, model_name.c_str(), pooling.c_str(), S.backend->hidden_size());
-        if (failed) std::printf("falhas    : %zu (seguem sem embedding, busca lexica continua valendo)\n", failed);
-        return 0;
-    }
-    if (sub == "add" && !rest.empty()) {
-        uint64_t id = b.add("fato", rest, 2.0f);
-        if (id) std::printf("lembrado [%llu]\n", (unsigned long long)id);
-        else    std::printf("nada gravado (ja existe igual?)\n");
-        return id ? 0 : 1;
-    }
-    if (sub == "forget" && !rest.empty()) {
-        uint64_t id = std::strtoull(rest.c_str(), nullptr, 10);
-        std::printf(b.forget(id) ? "esquecido [%llu]\n" : "nao achei [%llu]\n", (unsigned long long)id);
-        return 0;
-    }
-    usage(argv[0]);
-    return 1;
-}
-
-static int cmd_sessions(int argc, char** argv) {
-    Opts o;
-    parse_opts(argc, argv, 2, o);
-    auto names = session_list(o.brain_dir);
-    if (names.empty()) { std::printf("nenhuma sessao salva em '%s'\n", o.brain_dir.c_str()); return 0; }
-    for (auto& n : names) std::printf("  %-20s %zu turnos\n", n.c_str(), session_load(o.brain_dir, n).size());
-    return 0;
-}
-
 // ---------- serve ----------
 static int cmd_serve(int argc, char** argv) {
     Opts o;
     parse_opts(argc, argv, 2, o);
-    if (o.session.empty()) o.session = "web";
-
-    // O servidor usa um ChatState global (g_state) que o main não alcança:
-    // o modo vai pela variável de ambiente, que o recall lê a cada turno
-    // (a flag vence LUNA_RECALL_MODO — ver engine.cpp).
-    if (!o.recall.empty()) {
-        SearchMode m;
-        if (recall_mode_from_string(o.recall, m)) {
-#ifdef _WIN32
-            _putenv_s("LUNA_RECALL_MODO", o.recall.c_str());
-#else
-            setenv("LUNA_RECALL_MODO", o.recall.c_str(), 1);
-#endif
-        } else {
-            std::fprintf(stderr, "[aviso] --recall '%s' desconhecido (use lexico, semantico ou hibrido) -- usando hibrido\n",
-                         o.recall.c_str());
-        }
-    }
-
-    // Token de autenticação (2.0.0, frente 4): flag > LUNA_TOKEN.
-    // --token "" explícito desliga a autenticação (a env não é
-    // consultada) e avisa. Sem nenhum dos dois, sem autenticação.
-    std::string token;
-    if (o.token_given) {
-        token = o.token;
-        if (token.empty())
-            std::fprintf(stderr, "[aviso] --token vazio: servidor sobe sem autenticacao\n");
-    } else {
-        const char* env = std::getenv("LUNA_TOKEN");
-        if (env) token = env;
-    }
 
     std::string path;
     if (!o.model.empty()) {
@@ -1784,7 +1508,45 @@ static int cmd_serve(int argc, char** argv) {
             return 1;
         }
     }
-    return run_http_server(o.port, path, o.models_dir, o.brain_dir, o.session, o.ctx, o.use_brain, o.json, token);
+    if (o.cerebro) std::fprintf(stderr, "[cerebro] aviso: serve ainda nao usa o cerebro (fase 2) -- servindo sem ele\n");
+    return run_http_server(o.port, path, o.models_dir, o.ctx);
+}
+
+static int cmd_chave(int argc, char** argv) {
+    if (argc >= 3 && std::string(argv[2]) == "gerar") {
+        std::string chave = apikey_gerar_e_salvar("");
+        if (chave.empty()) { std::printf("nao consegui gerar a chave\n"); return 1; }
+        std::printf("chave de API (mostrada uma unica vez, guarde agora):\n%s\n", chave.c_str());
+        std::printf("uso: Authorization: Bearer %s\n", apikey_mascara(chave).c_str());
+        return 0;
+    }
+    std::printf(apikey_existe("") ? "chave de API: ativa (hash em ~/.luna/api_key.hash)\n"
+                                   : "chave de API: nenhuma. Gere com: luna chave gerar\n");
+    return 0;
+}
+static int cmd_custo(int argc, char** argv) {
+    CalculadoraCusto c;
+    c.carregar_config("");
+    if (argc >= 5 && std::string(argv[2]) == "preco") {
+        PrecoTokens pr; pr.entrada_por_mil = std::atof(argv[3]); pr.saida_por_mil = std::atof(argv[4]);
+        if (argc >= 6) pr.moeda = argv[5];
+        c.definir_preco(pr);
+        if (!c.salvar_config("")) { std::printf("nao consegui salvar o preco\n"); return 1; }
+        std::printf("preco salvo.\n");
+    }
+    std::printf("%s", c.relatorio().c_str());
+    std::printf("uso na conversa: comando /custo no chat, GET /api/custo no serve.\n");
+    return 0;
+}
+static int cmd_cerebro(int argc, char** argv) {
+    Opts o; parse_opts(argc, argv, 2, o);
+    std::string dir = cerebro::dir_padrao(o.cerebro_dir);
+    cerebro::Integracao ig;
+    // somente leitura na pratica: abrir cria dir/arquivos versionados se faltarem
+    if (!cerebro::abrir(ig, dir, false)) { std::printf("cerebro: nao consegui abrir '%s'\n", dir.c_str()); return 1; }
+    if (argc >= 3 && std::string(argv[2]) == "palavras") std::printf("%s\n", cerebro::palavras(ig).c_str());
+    else std::printf("%s", cerebro::relatorio(ig).c_str());
+    return 0;
 }
 
 int main(int argc, char** argv) {
@@ -1793,7 +1555,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { usage(argv[0]); return 1; }
     std::string cmd = argv[1];
     if (cmd == "--help" || cmd == "-h" || cmd == "help") { usage(argv[0]); return 0; }
-    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 2.0.0-beta (C++20, sem dependencias de ML)\n"); return 0; }
+    if (cmd == "--version" || cmd == "version") { std::printf("luna-lite 1.9.0-beta (C++20, sem dependencias de ML)\n"); return 0; }
     if (cmd == "embed")                 return cmd_embed(argc, argv);
     if (cmd == "similaridade")          return cmd_similaridade(argc, argv);
     if (cmd == "gpu")                   return cmd_gpu(argc, argv);
@@ -1805,12 +1567,13 @@ int main(int argc, char** argv) {
     if (cmd == "validate" && argc >= 3) return cmd_validate(argv[2]);
     if (cmd == "run")                   return cmd_run(argc, argv);
     if (cmd == "chat")                  return cmd_chat(argc, argv);
+    if (cmd == "cerebro")               return cmd_cerebro(argc, argv);
+    if (cmd == "chave")                 return cmd_chave(argc, argv);
+    if (cmd == "custo")                 return cmd_custo(argc, argv);
     if (cmd == "serve")                 return cmd_serve(argc, argv);
     if (cmd == "about")                 return cmd_about(argc, argv);
     if (cmd == "bench")                 return cmd_bench(argc, argv);
     if (cmd == "verify")                return cmd_verify(argc, argv);
-    if (cmd == "brain")                 return cmd_brain(argc, argv);
-    if (cmd == "sessions")              return cmd_sessions(argc, argv);
     if (cmd == "models")                return cmd_models(argc, argv);
     if (cmd == "inspect" && argc >= 3)  return cmd_inspect(argv[2]);
     if (cmd == "dump" && argc >= 3)     return cmd_dump(argv[2], argc >= 4 ? argv[3] : nullptr);

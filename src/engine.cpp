@@ -1,10 +1,8 @@
 #include <map>
 #include "luna/engine.h"
-#include "luna/embed.h"
 #include "luna/gpu.h"
 #include "luna/sysinfo.h"
 #include "luna/quant.h"
-#include "luna/jsonval.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -96,13 +94,10 @@ std::string identity_report(const ChatState& S) {
     if (d.ctx_train > 0) ctx += "; treinado p/ " + std::to_string(d.ctx_train);
     line("contexto", ctx);
     line("vocabulario", std::to_string(d.vocab) + " tokens");
-    if (S.brain) {
-        std::snprintf(buf, sizeof(buf), "%zu lembrancas, %.1f KB em %s",
-                      S.brain->size(), S.brain->file_bytes() / 1024.0, S.brain->dir().c_str());
-        line("cerebro", buf);
-    } else line("cerebro", "desligado");
-    if (!S.session.empty())
-        line("sessao", S.session + " (" + std::to_string(S.history.size()) + " turnos)");
+    std::string conv = std::to_string(S.history.size()) + " turnos (só em memória";
+    if (S.branch > 1) conv += ", ramificação " + std::to_string(S.branch);
+    conv += ")";
+    line("conversa", conv);
     return o;
 }
 
@@ -230,9 +225,13 @@ static void prefill(ChatState& S, const std::vector<int32_t>& toks, int start, i
 }
 
 // O prompt de sistema é reprocessado a CADA início de conversa — logo, cada
-// token dele é latência. O padrão é curto; LUNA_SYS_PROMPT=full traz a versão
-// verbosa (com todos os detalhes do modelo) e LUNA_SYS_PROMPT="texto" usa um
-// prompt próprio.
+// token dele é latência. O padrão é UM SÓ para todos os modelos (1.8.5): não
+// menciona o luna nem o nome do modelo. LUNA_SYS_PROMPT=full traz o universal
+// + os detalhes do modelo, e LUNA_SYS_PROMPT="texto" usa um prompt próprio.
+static const char* kSysPromptUniversal =
+    "Você é um assistente pessoal rodando localmente neste aparelho. "
+    "Responda em português, de forma breve e direta, chamando o usuário de Senhor.";
+
 static bool is_gpt2_model(const ChatState& S) {
     return arch_family(S.identity.arch) == "gpt2";
 }
@@ -240,23 +239,19 @@ static bool is_gpt2_model(const ChatState& S) {
 static std::string sys_text(const ChatState& S) {
     const ModelIdentity& d = S.identity;
     const char* custom = std::getenv("LUNA_SYS_PROMPT");
+    const std::string sz = d.size_label.empty() ? "~" + params_str(d.params) : d.size_label;
     std::string body;
     if (custom && *custom) {
         if (std::strcmp(custom, "full") == 0) {
-            body = "Voce e " + d.name + ", modelo " + d.arch + " (~" + params_str(d.params) +
-                   " parametros, " + d.quant + ") rodando localmente neste aparelho via luna-lite. "
-                   "Responda em portugues, de forma breve. Lembrancas de conversas passadas aparecem em "
-                   "[Lembrancas relevantes]; use-as e nao invente outras.";
+            body = std::string(kSysPromptUniversal) + " Você é o modelo " + d.name +
+                   " (" + d.arch + ", " + sz + ", " + d.quant + ").";
         } else {
             body = custom;
         }
     } else {
-        const std::string sz = d.size_label.empty() ? "~" + params_str(d.params) : d.size_label;
-        body = "Voce e " + d.name + ", modelo " + d.arch + " (" + sz + " parametros, " + d.quant +
-               ") rodando localmente neste aparelho via luna-lite. "
-               "Responda em portugues, de forma breve. "
-               "Lembrancas passadas vem em [Lembrancas relevantes]; use-as e nao invente outras.";
+        body = kSysPromptUniversal;
     }
+    if (S.cerebro_estado) body += " " + cerebro::sinal_sistema(*S.cerebro_estado);
     // GPT-2 (ex: MiniGPT) não tem tokens <|im_start|>/<|im_end|>: eles
     // virariam pedaços de BPE / seriam descartados e comeriam o contexto
     // curto (128 tokens) à toa. Usa texto puro, que o tokenizer por
@@ -273,6 +268,9 @@ static std::string sys_text(const ChatState& S) {
     std::string pre = (t == "lfm2" || t == "lfm3") ? "<|startoftext|>" : "";
     return pre + "<|im_start|>system\n" + body + "<|im_end|>\n";
 }
+
+// Texto do prompt de sistema (ver sys_text) — exposto para os testes.
+std::string system_prompt_text(const ChatState& S) { return sys_text(S); }
 
 // Qwen3 "pensa" por padrão. Desligar = abrir a resposta com um bloco <think> vazio,
 // que é o que o template oficial faz com enable_thinking=false.
@@ -292,7 +290,16 @@ static std::string turn_text(const ChatState& S, const Turn& t) {
     return user_chunk_for(S, t.user) + t.assistant + "<|im_end|>\n";
 }
 
-// Tira o raciocínio (<think>...</think>) do que vai pro histórico e pro cérebro.
+// Texto do resumo herdado que entra na janela (como bloco de sistema,
+// logo depois do prompt de sistema). Vazio quando não há resumo.
+// É contexto interno: nunca aparece no histórico exibido.
+static std::string branch_block_text(const ChatState& S) {
+    if (S.branch_summary.empty()) return "";
+    if (is_gpt2_model(S)) return "[Resumo da conversa anterior: " + S.branch_summary + "]\n";
+    return "<|im_start|>system\nResumo da conversa anterior: " + S.branch_summary + "\n<|im_end|>\n";
+}
+
+// Tira o raciocínio (<think>...</think>) do que vai pro histórico.
 static std::string strip_think(const std::string& s) {
     std::string o = s;
     for (;;) {
@@ -352,46 +359,6 @@ static std::string utf8_cut(const std::string& s, size_t max_bytes) {
     return s.substr(0, n);
 }
 
-static std::string episode_text(const Turn& t) {
-    return "Usuario: " + utf8_cut(t.user, 500) + "\nAssistente: " + utf8_cut(t.assistant, 500);
-}
-
-// Frases que viram "fato" explícito no cérebro.
-static bool extract_user_fact(const std::string& msg, std::string& fact, float& imp) {
-    std::string f = brain_fold(msg);
-    struct Lead { const char* phrase; int words; };
-    static const Lead leads[] = {
-        {"lembre que", 2}, {"lembra que", 2}, {"lembre se que", 3}, {"anote que", 2},
-        {"guarde que", 2}, {"memorize que", 2}, {"nao esqueca que", 3},
-    };
-    for (auto& l : leads) {
-        if (f.rfind(l.phrase, 0) == 0) {
-            size_t p = 0;
-            for (int i = 0; i < l.words && p != std::string::npos; ++i) {
-                p = msg.find(' ', p);
-                if (p != std::string::npos) ++p;
-            }
-            if (p == std::string::npos || p >= msg.size()) return false;
-            fact = msg.substr(p);
-            imp = 2.0f;
-            return true;
-        }
-    }
-    static const char* self[] = {"meu nome e", "me chamo", "eu me chamo", "eu moro", "eu trabalho",
-                                 "eu gosto", "eu odeio", "eu tenho", "meu aniversario", "minha idade"};
-    if (msg.size() < 300 && msg.find('?') == std::string::npos) {
-        for (auto s : self) {
-            if (f.rfind(s, 0) == 0) { fact = msg; imp = 1.5f; return true; }
-        }
-    }
-    return false;
-}
-
-uint64_t remember(ChatState& S, const std::string& text, float importance) {
-    if (!S.brain) return 0;
-    return S.brain->add("fato", text, importance);
-}
-
 // ===========================================================================
 // Janela de contexto
 // ===========================================================================
@@ -404,8 +371,8 @@ static int reserve_for(const ChatState& S, int budget) {
 
 // Reconstrói a janela: system + turnos recentes que cabem (no máximo 40%
 // do espaço livre, pra não recompor a cada mensagem), deixando `incoming`
-// tokens de folga pra mensagem que vai entrar. O resto continua na sessão e
-// no cérebro — sai da janela, não da memória.
+// tokens de folga pra mensagem que vai entrar. O resto sai da janela e é
+// esquecido (não há mais memória de longo prazo).
 static void rebuild_context(ChatState& S, int incoming, bool verbose) {
     const Tokenizer& tok = S.backend->tokenizer();
     int budget = context_budget(S);
@@ -419,7 +386,13 @@ static void rebuild_context(ChatState& S, int incoming, bool verbose) {
         sys_ids.resize(std::max(0, budget - reserve));
     }
     S.sys_tokens = (int)sys_ids.size();
+    // O resumo herdado entra na janela junto com o sistema e conta no
+    // espaço livre antes dos turnos (se não couber, é cortado — nunca
+    // pode estourar a janela nem comer o espaço da resposta).
+    auto sum_ids = tok.encode(branch_block_text(S));
     int free_space = budget - S.sys_tokens - reserve;
+    if ((int)sum_ids.size() > free_space) sum_ids.resize(std::max(0, free_space));
+    free_space -= (int)sum_ids.size();
     int keep_budget = std::max(0, std::min(free_space - incoming, free_space * 2 / 5));
 
     std::vector<std::vector<int32_t>> kept;
@@ -436,10 +409,11 @@ static void rebuild_context(ChatState& S, int incoming, bool verbose) {
     S.active_from = from;
 
     S.tokens_seen = sys_ids;
+    S.tokens_seen.insert(S.tokens_seen.end(), sum_ids.begin(), sum_ids.end());
     for (auto& k : kept) S.tokens_seen.insert(S.tokens_seen.end(), k.begin(), k.end());
 
     if (verbose && !S.history.empty())
-        std::fprintf(stderr, "[ctx] recompondo janela: %zu tokens a reprocessar (%zu turnos recentes; %zu antigos ficam so no cerebro/sessao) -- pode demorar\n",
+        std::fprintf(stderr, "[ctx] recompondo janela: %zu tokens a reprocessar (%zu turnos recentes; %zu antigos saem da janela) -- pode demorar\n",
                      S.tokens_seen.size(), S.history.size() - from, from);
 
     const bool slow = S.tokens_seen.size() > 48;
@@ -464,174 +438,230 @@ void chat_init(ChatState& S, bool verbose) {
 void reset_conversation(ChatState& S) {
     S.history.clear();
     S.active_from = 0;
-    if (!S.session.empty()) session_clear(S.brain_dir, S.session);
     S.tokens_seen.clear();
     S.cached_pos = 0;
     S.initialized = false;
+    // Ramificações voltam para a 1 (o resumo herdado some junto).
+    S.branch = 1;
+    S.branch_summary.clear();
+    S.branch_from = 0;
+    S.branch_starts = {0};
+    S.branch_summaries = {""};
+    S.branch_note.clear();
+    S.cerebro_rebuild_pendente = false;
+    S.cerebro_gate_nota.clear();
     if (S.backend) S.backend->reset();
 }
 
-void set_session(ChatState& S, const std::string& name) {
-    S.session = session_sanitize(name);
-    S.history = session_load(S.brain_dir, S.session);
-    S.active_from = 0;
-    S.tokens_seen.clear();
-    S.cached_pos = 0;
-    S.initialized = false;
+// ===========================================================================
+// Ramificações (1.8.4)
+// ===========================================================================
+
+// Gera texto com o modelo a partir de um prompt pronto (ids), sem tocar
+// no histórico nem na janela da conversa. Só para o resumo da troca de
+// ramificação: sem stream, sem estatísticas, para no fim de turno ou no
+// teto de tokens. Devolve "" se não gerar nada útil.
+// (Loop próprio, menor que o de chat_reply, de propósito: o caminho do
+// pensamento da 1.8.3 não é tocado — aqui o fim de turno sempre para.)
+static std::string generate_once(ChatState& S, const std::vector<int32_t>& prompt_ids, int max_tokens) {
+    const Tokenizer& tok = S.backend->tokenizer();
+    const int hard_limit = std::min(context_budget(S), S.backend->max_seq_len()) - 2;
+    if ((int)prompt_ids.size() >= hard_limit || max_tokens < 1) return "";
+    S.backend->reset();
+    prefill(S, prompt_ids, 0, (int)prompt_ids.size());
+    int pos = (int)prompt_ids.size();
+
+    // Resumo é fato, não criação: gera guloso (temperatura 0) para o
+    // resumo sair o mais determinístico e enxuto possível, e devolve a
+    // temperatura original depois.
+    const float temp_guardada = S.sampling.temperature;
+    S.sampling.temperature = 0.f;
+    Sampler sampler(S.sampling);
+    S.sampling.temperature = temp_guardada;
+    sampler.set_special_ids(tok.bos_id(), tok.eos_id());
+    std::vector<float> logits(S.backend->vocab_size());
+    std::string out;
+    const int32_t eos_id = tok.eos_id();
+    const int32_t im_end_id = tok.id_of("<|im_end|>");
+    for (int s = 0; s < max_tokens && pos < hard_limit; ++s) {
+        std::memcpy(logits.data(), S.backend->logits(), logits.size() * sizeof(float));
+        int32_t nx = sampler.sample(logits, S.backend->vocab_size(), prompt_ids);
+        const std::string& ts = tok.token_str(nx);
+        bool is_stop = (nx == eos_id || nx == im_end_id) ||
+            ts == "<|endoftext|>" || ts == "<|im_end|>" || ts == "<|eot_id|>" ||
+            ts == "<|startoftext|>" || ts == "<start_of_turn>" || ts == "<end_of_turn>";
+        if (is_stop) break;
+        S.backend->forward(nx, pos);
+        ++pos;
+        out += tok.decode({nx}, false);
+    }
+    // O resumo não pode vazar marcadores especiais pro contexto (o
+    // tokenizer os trataria como tokens de controle): troca < > por ( ).
+    for (char& c : out) if (c == '<') c = '('; else if (c == '>') c = ')';
+    if (S.think) out = strip_think(out);
+    size_t a = out.find_first_not_of(" \n\r\t");
+    if (a == std::string::npos) return "";
+    size_t b = out.find_last_not_of(" \n\r\t");
+    return out.substr(a, b - a + 1);
+}
+
+// Texto dos turnos history[from..to) para o prompt do resumo, em ordem.
+// Se não couber no teto de tokens, ficam os turnos MAIS RECENTES (os mais
+// antigos caem fora — o resumo anterior já cobre o começo da conversa).
+static std::string dropped_turns_text(const ChatState& S, size_t from, size_t to, int token_cap) {
+    const Tokenizer& tok = S.backend->tokenizer();
+    std::string out;
+    for (size_t i = to; i-- > from;) {
+        std::string t = "usuário: " + S.history[i].user + "\nassistente: " + S.history[i].assistant + "\n";
+        if ((int)tok.encode(t + out).size() > token_cap) break;
+        out = t + out;
+    }
+    return out;
+}
+
+// Resume os turnos history[from..to) (mais o resumo anterior, se houver)
+// com o próprio modelo. "" = falhou ou não dá pra resumir nesta janela.
+static std::string summarize_turns(ChatState& S, size_t from, size_t to, bool verbose) {
+    const int budget = context_budget(S);
+    // Janela curta demais (ex: MiniGPT, 128 tokens): o prompt do resumo
+    // nem cabe — nem tenta; a ramificação herda só os últimos turnos.
+    if (budget < 512) return "";
+    const Tokenizer& tok = S.backend->tokenizer();
+    const int reserve = reserve_for(S, budget);
+    // Resumo curto, mas com espaço para terminar a frase: 64 tokens
+    // cortavam o resumo no meio ("...o assistência seria:"). Em janela
+    // grande, até 160; em janela pequena, 64 no mínimo.
+    const int summary_max = std::min(160, std::max(64, budget / 6));
+    const int prompt_cap = budget - reserve - summary_max;
+    if (prompt_cap < 64) return "";
+
+    std::string instrucao =
+        "Resuma a conversa abaixo em poucas frases curtas, em português. "
+        "Escreva só fatos e decisões (quem, o quê, nomes, números). "
+        "Não faça perguntas, não responda à conversa, não invente nada.\n\n";
+    if (!S.branch_summary.empty())
+        instrucao += "Resumo anterior: " + S.branch_summary + "\n\n";
+
+    // O corpo encolhe (metade a cada tentativa) até o prompt caber.
+    int body_cap = std::max(0, prompt_cap - (int)tok.encode(instrucao).size() - 64);
+    for (int tent = 0; tent < 4; ++tent) {
+        std::string corpo = dropped_turns_text(S, from, to, body_cap);
+        // "Resumo:" já abre a resposta do assistente: ancora o modelo no
+        // modo resumo em vez de deixar ele responder à conversa como se
+        // fosse mais um turno (o 0.5B começava com "Gostei da ideia...").
+        auto prompt_ids = tok.encode(user_chunk_for(S, instrucao + corpo) + "Resumo:");
+        if ((int)prompt_ids.size() <= prompt_cap) {
+            if (verbose)
+                std::fprintf(stderr, "[ramificacao] resumindo %zu turno(s) da ramificacao %d com o modelo...\n",
+                             to - from, S.branch);
+            return generate_once(S, prompt_ids, summary_max);
+        }
+        body_cap /= 2;
+    }
+    return "";
+}
+
+// Abre uma nova ramificação: resume os turnos history[branch_from..keep_from)
+// (mais o resumo anterior) e faz a nova ramificação começar em keep_from.
+// Se não houver nada para resumir, não faz nada. Devolve true se abriu.
+static bool open_branch(ChatState& S, size_t keep_from, bool verbose) {
+    if (keep_from <= S.branch_from) return false;
+    size_t dropped = keep_from - S.branch_from;
+    std::string novo_resumo = summarize_turns(S, S.branch_from, keep_from, verbose);
+    bool resumo_ok = !novo_resumo.empty();
+    // Quando o resumo novo falha, o resumo anterior continua valendo: a
+    // ramificação nova herda ele + os últimos turnos (os turnos resumidos
+    // sem sucesso se perdem do mesmo jeito que se perdiam antes da 1.8.4).
+    if (resumo_ok) S.branch_summary = novo_resumo;
+    S.branch_starts.push_back(keep_from);
+    S.branch_summaries.push_back(S.branch_summary);
+    S.branch = (int)S.branch_starts.size();
+    S.branch_from = keep_from;
+    if (resumo_ok)
+        S.branch_note = "ramificação " + std::to_string(S.branch) + " — resumo + últimos turnos herdados";
+    else if (context_budget(S) < 512)
+        S.branch_note = "ramificação " + std::to_string(S.branch) + " — janela curta demais para resumir; só os últimos turnos foram herdados";
+    else
+        S.branch_note = "ramificação " + std::to_string(S.branch) + " — resumo falhou; só os últimos turnos foram herdados";
+    if (verbose)
+        std::fprintf(stderr, "[ramificacao] %s (%zu turno(s) da ramificacao anterior fora da janela)\n",
+                     S.branch_note.c_str(), dropped);
+    return true;
+}
+
+bool maybe_branch(ChatState& S, int incoming, bool verbose) {
+    rebuild_context(S, incoming, verbose);
+    if (S.active_from > S.branch_from) {
+        open_branch(S, S.active_from, verbose);
+        rebuild_context(S, incoming, verbose);
+        return true;
+    }
+    return false;
+}
+
+bool force_branch(ChatState& S, bool verbose) {
+    if (S.history.empty()) return false;
+    return maybe_branch(S, 0, verbose);
+}
+
+std::string branches_report(const ChatState& S) {
+    std::string o;
+    for (size_t i = 0; i < S.branch_starts.size(); ++i) {
+        size_t ini = S.branch_starts[i];
+        size_t fim = (i + 1 < S.branch_starts.size()) ? S.branch_starts[i + 1] : S.history.size();
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "ramificação %zu: %zu turno(s)%s%s\n", i + 1, fim - ini,
+                      S.branch_summaries[i].empty() ? " (sem resumo herdado)" : " (com resumo herdado)",
+                      i + 1 == S.branch_starts.size() ? "  <- atual" : "");
+        o += buf;
+    }
+    return o;
 }
 
 // ===========================================================================
 // Geração
 // ===========================================================================
-
-// "lexico"|"semantico"|"hibrido" -> SearchMode (2.0.0). Usado pela flag
-// --recall (main.cpp) e por LUNA_RECALL_MODO (aqui).
-bool recall_mode_from_string(const std::string& s, SearchMode& out) {
-    if (s == "lexico")    { out = SearchMode::Lexical;  return true; }
-    if (s == "semantico") { out = SearchMode::Semantic; return true; }
-    if (s == "hibrido")   { out = SearchMode::Hybrid;   return true; }
-    return false;
-}
-
-static const char* recall_mode_name(SearchMode m) {
-    switch (m) {
-        case SearchMode::Semantic: return "semantico";
-        case SearchMode::Hybrid:   return "hibrido";
-        default:                   return "lexico";
-    }
-}
-
-// Modo efetivo do recall neste turno. Precedência: flag --recall (já
-// resolvida em S.recall_mode com recall_mode_explicit) > LUNA_RECALL_MODO
-// > padrão do ChatState (híbrido). Valor inválido na env é ignorado.
-static SearchMode effective_recall_mode(const ChatState& S) {
-    if (S.recall_mode_explicit) return S.recall_mode;
-    if (const char* e = std::getenv("LUNA_RECALL_MODO")) {
-        SearchMode m;
-        if (recall_mode_from_string(e, m)) return m;
-    }
-    return S.recall_mode;
-}
-
-static std::string build_recall_block(ChatState& S, const std::string& user_msg) {
-    // LUNA_RECALL=N limita quantas lembrancas entram na mensagem (0 = nenhuma).
-    // Cada uma custa ~80-90 tokens de prefill (varios segundos num celular) e
-    // fica na janela de contexto; num modelo pequeno lembranca fora de hora
-    // tambem pode atrapalhar a resposta.
-    S.last_recalls.clear();
-    S.last_recall_mode = SearchMode::Lexical;
-    int k = S.recall_k;
-    if (const char* e = std::getenv("LUNA_RECALL")) k = std::atoi(e);
-    // Cérebro vazio ou recall desligado: zero custo — nem o embedding da
-    // pergunta é calculado (o comportamento de antes, sem forward extra).
-    if (!S.brain || k <= 0 || S.brain->size() == 0) return "";
-
-    const SearchMode mode = effective_recall_mode(S);
-    const bool want_semantic = mode != SearchMode::Lexical;
-    const bool has_emb = S.brain->embedding_count() > 0;
-
-    std::vector<Recall> hits;
-    if (want_semantic && has_emb && S.backend) {
-        // Um forward por turno (sem LM head): o embedding da pergunta.
-        // ATENÇÃO — embed_tokens dá reset() no backend e processa a
-        // pergunta nas posições 0..n-1 do KV cache, por cima do que o
-        // chat_init já tinha pré-preenchido (prompt do sistema +
-        // histórico). Por isso o prefill deste turno reprocessa a janela
-        // inteira (cached_pos = 0): sem isso a geração leria K/V da
-        // pergunta no lugar do prompt do sistema. Custa um prefill a
-        // mais por turno; só acontece quando o recall semântico/híbrido
-        // realmente roda (cérebro com embeddings e recall ligado).
-        Embedding q;
-        std::string err;
-        const bool ok = embed_text(*S.backend, user_msg, 128, "last", q, &err);
-        S.cached_pos = 0;
-        if (ok) {
-            // O score combinado do híbrido é 0..1 (o do léxico é BM25
-            // bruto, sem teto): o limiar do léxico (0.6) barraria até
-            // um acerto semântico forte (cos 0.85, sem palavra em comum,
-            // dá ~0.46). No híbrido usa-se metade do limiar; no
-            // semântico puro o limiar é o cosseno mínimo, direto.
-            const float min_score = (mode == SearchMode::Hybrid)
-                                        ? S.recall_min_score * 0.5f
-                                        : S.recall_min_score;
-            hits = S.brain->search_mode(user_msg, k + 4, min_score, mode, &q.vec);
-            S.last_recall_mode = mode;
-        } else {
-            std::fprintf(stderr, "[cerebro] nao consegui embutir a pergunta (%s) -- recall lexico\n",
-                         err.c_str());
-            hits = S.brain->search(user_msg, k + 4, S.recall_min_score);
-        }
-    } else {
-        // Sem embeddings (cérebro antigo, sem `reindexar`) ou sem modelo:
-        // o híbrido/semântico cai para o léxico, sem erro. O semântico
-        // puro avisa, porque nele o léxico muda o que a busca significa;
-        // no híbrido (padrão) o aviso seria ruído a cada turno.
-        if (want_semantic && !has_emb && mode == SearchMode::Semantic)
-            std::fprintf(stderr, "[cerebro] modo semantico pedido, mas nenhuma lembranca tem embedding -- recall lexico (rode 'luna brain reindexar -m <modelo>')\n");
-        hits = S.brain->search(user_msg, k + 4, S.recall_min_score);
-    }
-    if (hits.empty()) return "";
-
-    // Não repete o que já está dentro da janela (turnos ativos recentes).
-    std::vector<std::string> in_window;
-    for (size_t i = S.active_from; i < S.history.size(); ++i) in_window.push_back(episode_text(S.history[i]));
-
-    std::string block;
-    int n = 0;
-    for (auto& h : hits) {
-        if (n >= k) break;
-        if (std::find(in_window.begin(), in_window.end(), h.text) != in_window.end()) continue;
-        std::string t = h.text;
-        for (auto& c : t) if (c == '\n') c = '|';
-        block += "- " + utf8_cut(t, 280) + "\n";
-        S.last_recalls.push_back(h);   // as que de fato foram injetadas
-        ++n;
-    }
-    if (block.empty()) { S.last_recalls.clear(); return ""; }
-    return "[Lembrancas relevantes]\n" + block + "[Fim das lembrancas]\n";
-}
-
 std::string chat_reply(ChatState& S, const std::string& user_msg_in,
                         bool stream_stdout, bool live_stats,
                         const TokenCallback& on_token) {
+    S.branch_note.clear();   // só vale se ESTE turno trocar de ramificação
+    S.cerebro_gate_nota.clear();
+    if (S.cerebro_rebuild_pendente) { S.initialized = false; S.cerebro_rebuild_pendente = false; }
     chat_init(S, live_stats);
     const Tokenizer& tok = S.backend->tokenizer();
     const int budget = context_budget(S);
     const int reserve = reserve_for(S, budget);
     const int max_in = std::max(16, budget - S.sys_tokens - reserve);
 
-    // 1) lembranças -> mensagem aumentada
+    // 1) só a pergunta do usuário (sem injeção de lembranças: o recall
+    // automático foi removido na 1.8.2 junto com o cérebro inteiro —
+    // a resposta usa só a pergunta e o histórico em memória).
     std::string user_msg = user_msg_in;
-    std::string recall = build_recall_block(S, user_msg);
-    if (live_stats && !recall.empty()) {
-        // Modo efetivo: só mostra quando não foi o léxico de sempre.
-        std::fprintf(stderr, "[cerebro] %d lembranca(s) relevante(s) injetada(s)%s\n",
-                     (int)S.last_recalls.size(),
-                     S.last_recall_mode != SearchMode::Lexical
-                         ? (std::string(" (") + recall_mode_name(S.last_recall_mode) + ")").c_str()
-                         : "");
+    std::string cerebro_contexto;
+    if (S.cerebro_estado && context_budget(S) >= 512) {
+        std::string sinal = cerebro::sinal_turno(*S.cerebro_estado, user_msg_in, cerebro_contexto);
+        if (!sinal.empty()) {
+            user_msg = "[sinais do cerebro]\n" + sinal + "[fala do usuario]\n" + user_msg_in;
+            S.cerebro_rebuild_pendente = true;  // bloco efemero nao fica na janela
+        }
     }
-    auto encode_user = [&](const std::string& rec, const std::string& msg) {
-        return tok.encode(user_chunk_for(S, rec + msg));
+    auto encode_user = [&](const std::string& msg) {
+        return tok.encode(user_chunk_for(S, msg));
     };
-    auto user_ids = encode_user(recall, user_msg);
+    auto user_ids = encode_user(user_msg);
 
-    // 2) mensagem grande demais pra janela: tira lembranças, depois encurta
+    // 2) mensagem grande demais pra janela: encurta
     const int cap = max_in;
-    if ((int)user_ids.size() > cap && !recall.empty()) {
-        recall.clear();
-        S.last_recalls.clear();   // não foram injetadas, não são "usadas"
-        user_ids = encode_user(recall, user_msg);
-    }
     while ((int)user_ids.size() > cap && user_msg.size() > 32) {
         user_msg = utf8_cut(user_msg, user_msg.size() * 8 / 10) + " [...]";
-        user_ids = encode_user(recall, user_msg);
+        user_ids = encode_user(user_msg);
         if (live_stats) std::fprintf(stderr, "[ctx] mensagem maior que a janela -- encurtada pra caber\n");
     }
 
-    // 3) janela cheia: compacta (turnos antigos saem da janela, ficam no cérebro)
+    // 3) janela cheia: nova ramificação (resumo + últimos turnos
+    // herdados) em vez de descartar os turnos antigos.
     if ((int)S.tokens_seen.size() + (int)user_ids.size() + reserve > budget)
-        rebuild_context(S, (int)user_ids.size(), live_stats);
+        maybe_branch(S, (int)user_ids.size(), live_stats);
 
     S.tokens_seen.insert(S.tokens_seen.end(), user_ids.begin(), user_ids.end());
     const int new_tok = (int)S.tokens_seen.size() - S.cached_pos;
@@ -650,16 +680,14 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
     sampler.set_special_ids(tok.bos_id(), tok.eos_id());
     std::vector<float> logits(S.backend->vocab_size());
     std::string out;
-    // Modo JSON (2.0.0, frente 3): o rastreador acompanha o texto
-    // gerado e a geração para no primeiro objeto que fechar; `raw`
-    // guarda tudo que o modelo gerou (inclusive o preâmbulo antes do
-    // '{') para depuração quando o JSON não se forma. json_ok é
-    // reescrito a cada turno — fora do modo JSON não tem sentido.
-    S.json_ok = false;
-    JsonTracker json_tracker;
-    std::string raw;
     const int32_t eos_id = tok.eos_id();
     const int32_t im_end_id = tok.id_of("<|im_end|>");
+    // Ids dos marcadores de pensamento (<think>...</think>). Os
+    // backends que pensam (qwen3, lfm2, lfm3) já expõem os ids; nos
+    // outros, -1 (o modelo nunca abre um bloco, e nada muda).
+    const int32_t think_open_id = S.backend->think_open_id();
+    const int32_t think_close_id = S.backend->think_close_id();
+    bool think_open = false;  // true entre <think> e </think>
     const int hard_limit = std::min(budget, S.backend->max_seq_len()) - 2;
 
     auto t1 = std::chrono::steady_clock::now();
@@ -679,6 +707,18 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
         bool is_stop = (nx == eos_id || nx == im_end_id) ||
             ts == "<|endoftext|>" || ts == "<|im_end|>" || ts == "<|eot_id|>" ||
             ts == "<|startoftext|>" || ts == "<start_of_turn>" || ts == "<end_of_turn>";
+        if (is_stop && S.think && think_open) {
+            // Qwen3 (principalmente o 0.6B) às vezes emite <|im_end|>
+            // no meio do próprio pensamento: não é fim de turno.
+            // Ignora o token e continua gerando até o </think>
+            // fechar ou o max_tokens acabar. O token já entrou no
+            // KV/contexto (o forward acima já rodou), mas NÃO entra
+            // no texto exibido, nem no histórico: o `continue`
+            // pula o decode/emit abaixo. O bloco do "\n" de fim de
+            // turno (que alimenta o próximo turno) também não roda
+            // aqui — só roda no fim de turno de verdade.
+            continue;
+        }
         if (is_stop) {
             if (ts == "<|im_end|>" && pos < hard_limit && !is_gpt2_model(S)) {
                 for (int32_t nid : tok.encode("\n")) {
@@ -692,39 +732,24 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
             break;
         }
 
+        // Acompanha o bloco de pensamento pelos ids dos marcadores
+        // (<think> e </think> são tokens únicos no vocab do Qwen3;
+        // quando o backend não expõe os ids, think_open nunca liga
+        // e o comportamento é o de antes).
+        if (nx == think_open_id) think_open = true;
+        else if (nx == think_close_id) think_open = false;
+
         std::string piece = tok.decode({nx}, false);
-        ++gen;
-        raw += piece;
-
-        auto now = std::chrono::steady_clock::now();
-        double dt_ms = std::chrono::duration<double, std::milli>(now - t_prev).count();
-        t_prev = now;
-
-        if (S.json_mode) {
-            json_tracker.feed(piece);
-            if (!json_tracker.started()) {
-                // Preâmbulo antes do primeiro '{' (ex: "Aqui está o
-                // JSON:"): descartado — não vai para a saída, para o
-                // stream nem para o callback. O on_token vazio mantém
-                // a contagem de tokens gerados (usage) correta.
-                if (on_token) on_token("", gen, dt_ms);
-                continue;
-            }
-            // Só os bytes novos DO OBJETO seguem adiante: nada depois
-            // do '}' final vaza para a saída ou para o stream.
-            piece = json_tracker.take_new();
-            if (piece.empty()) {
-                if (on_token) on_token("", gen, dt_ms);
-                if (json_tracker.complete()) break;
-                continue;
-            }
-        }
-
         out += piece;
+        ++gen;
         pending += piece;
         size_t cut = utf8_complete_prefix(pending);
         std::string emit = pending.substr(0, cut);
         pending.erase(0, cut);
+
+        auto now = std::chrono::steady_clock::now();
+        double dt_ms = std::chrono::duration<double, std::milli>(now - t_prev).count();
+        t_prev = now;
 
         if (stream_stdout && !emit.empty()) { std::fputs(emit.c_str(), stdout); std::fflush(stdout); }
         if (on_token) on_token(emit, gen, dt_ms);
@@ -750,11 +775,6 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
             std::fprintf(stderr, "  [%3d] %-18s %6.0fms   (media ate aqui: %.1f tok/s)\n",
                          gen, shown.c_str(), dt_ms, avg > 0 ? gen / avg : 0);
         }
-
-        // JSON completo: para aqui — o resto que o modelo diria não
-        // interessa (e o rastreador já ignoraria o que viesse depois
-        // do '}').
-        if (S.json_mode && json_tracker.complete()) break;
     }
     if (!pending.empty() && stream_stdout) { std::fputs(pending.c_str(), stdout); std::fflush(stdout); }
     if (live_stats) {
@@ -762,39 +782,50 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
         if (stream_stdout) { std::fputc('\n', stdout); std::fflush(stdout); }  // resumo em linha propria
         std::fprintf(stderr, "[inf] %d tokens em %.2fs = %.2f tok/s\n", gen, el, el > 0 ? gen / el : 0);
     }
-    // Modo JSON: o rastreador para no primeiro fechamento que zera o
-    // saldo, mas só o validador diz se o texto é JSON de verdade (ex:
-    // {"a":]} zera o saldo e é inválido). Sem JSON válido, a resposta
-    // é o texto parcial cru (para depuração) e json_ok fica false —
-    // o chamador avisa, em vez de entregar JSON quebrado como válido.
-    if (S.json_mode) {
-        if (json_tracker.complete() && json_is_valid(json_tracker.json())) {
-            out = json_tracker.json();
-            S.json_ok = true;
-        } else {
-            out = raw;
-        }
-    }
-    // Sem o guarda, um "<think>...</think>" dentro de um VALOR string
-    // do JSON seria apagado; no modo JSON o preâmbulo (onde o
-    // pensamento mora) já foi descartado pelo rastreador.
-    if (S.think && !S.json_mode) out = strip_think(out);
+    if (S.think) out = strip_think(out);
 
-    // 4) memória: sessão + cérebro
-    if (!out.empty()) {
-        Turn turn{user_msg_in, out};
-        S.history.push_back(turn);
-        if (!S.session.empty()) session_append(S.brain_dir, S.session, turn);
-        if (S.brain) {
-            S.brain->add("episodio", episode_text(turn), 0.8f);
-            std::string fact; float imp = 1.f;
-            if (extract_user_fact(user_msg_in, fact, imp)) {
-                if (S.brain->add("fato", fact, imp) && live_stats)
-                    std::fprintf(stderr, "[cerebro] fato guardado: %s\n", utf8_cut(fact, 80).c_str());
-            }
+    // 4) cérebro: gate pós-geração + aprendizado (streaming já saiu;
+    // nota honesta é anexada e o histórico guarda a versão honesta).
+    std::string honesta = out;
+    if (S.cerebro_estado && !out.empty()) {
+        bool fatos_mudaram = false;
+        std::string nota = cerebro::pos_turno(*S.cerebro_estado, user_msg_in, out,
+                                              cerebro_contexto, S.cerebro_origem,
+                                              honesta, fatos_mudaram);
+        if (!nota.empty()) {
+            S.cerebro_gate_nota = nota;
+            if (stream_stdout) { std::printf("\n[cerebro/gate] %s\n", nota.c_str()); std::fflush(stdout); }
+            out += "\n[cerebro/gate] " + nota;
+            S.cerebro_rebuild_pendente = true;
         }
+        if (fatos_mudaram) S.cerebro_rebuild_pendente = true;
+    }
+    S.custo.registrar(S.identity.name, (long long)user_ids.size(), gen);
+    // 5) guarda o turno no histórico (só em memória).
+    if (!out.empty()) {
+        Turn turn{user_msg_in, honesta};
+        S.history.push_back(turn);
     }
     return out;
+}
+
+bool cerebro_preparar(ChatState& S, bool verbose) {
+    if (!S.cerebro) return false;
+    if (S.cerebro_estado) return true;
+    auto ig = std::make_unique<cerebro::Integracao>();
+    if (!cerebro::abrir(*ig, cerebro::dir_padrao(S.cerebro_dir), verbose)) {
+        S.cerebro = false;
+        return false;
+    }
+    S.cerebro_estado = std::move(ig);
+    S.initialized = false;
+    return true;
+}
+void cerebro_desligar(ChatState& S) {
+    S.cerebro = false;
+    S.cerebro_estado.reset();
+    S.cerebro_rebuild_pendente = false;
+    S.initialized = false;
 }
 
 bool save_text_to_file(const std::string& path, const std::string& text) {
