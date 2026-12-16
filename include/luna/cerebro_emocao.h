@@ -19,6 +19,8 @@ struct EstadoEmocional {
     double valencia = 0.1;       // -1.0 (negativa) a 1.0 (positiva);
                                  // calma basal é levemente positiva
     std::string motivo;          // regra que nomeou o estado (transparência)
+    long long atualizado = 0;    // epoch da última atualização (0 = arquivo antigo)
+    bool de_sessao_anterior = false;  // restaurado do disco, ainda sem turno novo
 };
 
 // Peça "emoção" do cérebro da Luna: estado atual + persistência em
@@ -37,6 +39,16 @@ public:
     bool salvar() const;
 
     EstadoEmocional atual() const;
+
+    // Decaimento na retomada: estado restaurado de sessão anterior
+    // não é o estado "de agora" com motivo velho (telefone:
+    // "diversão / alegria — saudação na fala" respondido no dia
+    // seguinte). A intensidade decai com o tempo sem conversa
+    // (0,1/hora); cruzando o limiar, volta à calma basal com motivo
+    // de retomada. Sem carimbo (arquivo antigo), aplica um passo.
+    // Devolve true se algo mudou (e persiste). `agora` injetável
+    // para teste; abrir() chama com o relógio real.
+    bool decair_na_retomada(long long agora);
 
     // Resposta afirmativa a "vc tem sentimentos/emoções?": consulta o
     // estado ATUAL do próprio motor (nome da lista de 29, intensidade e

@@ -169,7 +169,16 @@ static std::string frase_estado(const EstadoEmocional& estado) {
                          ? "positiva"
                          : (estado.valencia <= -0.2 ? "negativa" : "neutra")) +
                     ").";
-    if (!motivo.empty()) o += " Motivo registrado: " + motivo + ".";
+    if (!motivo.empty()) {
+        if (estado.de_sessao_anterior &&
+            motivo.find("retomada") == std::string::npos &&
+            motivo.find("sessão anterior") == std::string::npos &&
+            motivo.find("sessao anterior") == std::string::npos)
+            o += " Motivo registrado na sessão anterior: " + motivo +
+                 "; estado decaindo na retomada.";
+        else
+            o += " Motivo registrado: " + motivo + ".";
+    }
     return o;
 }
 

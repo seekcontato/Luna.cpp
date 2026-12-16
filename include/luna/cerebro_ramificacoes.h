@@ -21,6 +21,15 @@ namespace luna::cerebro {
 // Persistência: ramificacoes.tsv no diretório do cérebro, cabeçalho de
 // versão, escrita atômica (temporário + rename). Teto de turnos por galho:
 // os mais antigos viram resumo extrativo curto, nunca crescem sem limite.
+//
+// Retomada barata (prova no telefone, 2026-12-15): retomar o galho com
+// 9 turnos reprocessou 654 tokens / 73,7s só na abertura. Por isso a
+// retomada compacta ANTES de montar a janela: só os últimos
+// kTurnosRetomada turnos inteiros + resumo extrativo curto dos
+// anteriores (o motor ainda aplica um teto de tokens sobre
+// resumo+turnos na primeira janela — ver engine.cpp). Fatos e
+// lembranças episódicas continuam no cérebro e voltam pelo sinal
+// quando relevantes; o que sai da janela não some do cérebro.
 struct Galho {
     std::string id;      // slug estável (ex.: "principal", "jogo-python")
     std::string nome;    // nome/tema como o usuário escreveu
@@ -56,6 +65,24 @@ public:
 
     // Slug estável a partir do nome ("Jogo em Python!" -> "jogo-em-python").
     static std::string slug(const std::string& nome);
+
+    // Tetos da retomada: turnos inteiros que voltam pra janela e
+    // tamanho (caracteres) do resumo extrativo dos anteriores.
+    static constexpr std::size_t kTurnosRetomada = 4;
+    static constexpr std::size_t kResumoRetomada = 600;
+
+    // Resumo extrativo curto dos turnos dados, somado ao resumo atual
+    // e cortado no teto de caracteres (fica a parte mais recente).
+    // Só o que o usuário disse: fato/decisão mora na fala dele, e
+    // nada é inventado.
+    static std::string resumo_extrativo(
+        const std::vector<std::pair<std::string, std::string>>& turnos,
+        const std::string& resumo_atual, std::size_t teto_caracteres);
+
+    // Compacta um galho para retomar: últimos kTurnosRetomada turnos
+    // inteiros; os anteriores viram resumo extrativo curto. Galho já
+    // pequeno volta igual (resumo só é cortado no teto).
+    static Galho compactar_retomada(Galho galho);
 
 private:
     bool gravar() const;

@@ -8,6 +8,9 @@ class Lfm2Backend : public IArchBackend {
 public:
     bool load(GgufFile& g) override;
     void forward(int32_t token, int pos) override;
+    // Prefill: LM head só no último token do lote (estado sequencial
+    // idêntico ao token a token; shortconv continua em ordem).
+    void forward_batch(const int32_t* tokens, int n, int start_pos) override;
     void forward_embd(const float* emb, int pos) override;
     bool supports_forward_embd() const override { return true; }
     void reset() override;

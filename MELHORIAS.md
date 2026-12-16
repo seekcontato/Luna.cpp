@@ -3483,3 +3483,48 @@ Serve ainda sem cérebro (aviso explícito; fase 2).
   cria afeto; sem memória com a coisa, não há afeto.
 - Testes com frases exatas e sinal exato: suíte 868 → 884 verificações
   ok, build limpo Release sem warnings. Nada publicado.
+
+## 33. Retomada barata do galho + emoção que decai (beta, local)
+
+Prova no telefone (2026-12-15): "vc tem sentimentos?" respondeu certo
+pelo gate ("diversão / alegria", 60%, valência positiva, verificando
+o estado do motor), mas retomar o galho principal com 9 turnos
+reprocessou **654 tokens em 73,7s só na abertura**, e o motivo da
+emoção era velho ("saudação na fala", de sessão anterior).
+
+- **Retomada compactada:** ao retomar/trocar de galho, só os últimos
+  4 turnos inteiros voltam; os anteriores viram resumo extrativo
+  curto (<= 600 caracteres, só falas do usuário, nada inventado).
+  Guardado por galho: teto 60 -> 12 turnos, resumo 1600 -> 800
+  caracteres. Na primeira janela retomada, teto de tokens próprio:
+  resumo+turnos <= 224 além do sistema (resumo <= 80); turno cortado
+  pelo teto deixa a fala no resumo da janela, e o último turno entra
+  cortado em vez de sumir se sozinho estourar o teto. O teto não
+  abre ramificação e limpa depois do primeiro turno respondido.
+  Fatos/lembranças episódicas seguem no cérebro e voltam pelo sinal.
+- **Prefill em lote maior quando seguro:** lote 64 em prefill grande
+  (>= 128 tokens; `LUNA_BATCH` força, teto 64, `=1` volta ao antigo).
+  `MAX_BATCH` 32 -> 64 no Qwen2/Qwen3 (buffers dimensionados pela
+  constante); LFM2/LFM3 ganharam `forward_batch` com LM head só no
+  último token (estado sequencial idêntico). `luna verify` com 57
+  tokens: lote == 1 token/vez, max |dlogit| = 0.
+- **Emoção decai na retomada:** `emocao.txt` ganhou carimbo
+  `atualizado=` (arquivo antigo sem carimbo continua lendo). Estado
+  restaurado decai 0,1 de intensidade por hora sem conversa antes
+  de qualquer turno; cruzando o limiar, volta à calma basal com
+  motivo de retomada. Sem carimbo, um passo de decaimento. Estado
+  que sobrevive é apresentado com motivo "da sessão anterior" /
+  "decaindo na retomada", nunca como motivo deste turno; turno novo
+  limpa a marca. Retomada rápida (< 15 min) mantém o estado.
+- **Medido local** (mesmo cenário semeado do telefone: galho com 9
+  turnos longos + emoção antiga sem carimbo, Qwen2.5-0.5B-Instruct,
+  VM): abertura **673 tokens / 85,3s -> 304 tokens / 38,7s**
+  (-55% nos dois; sistema 98 + resumo/turnos 206, dentro do teto
+  de 224). A/B do lote no mesmo cenário: 32 -> 35,1s, 64 -> 34,0s
+  na abertura já compactada (ganho pequeno/ruído na VM; o ganho
+  grande é o teto de tokens). "vc tem sentimentos?" passou a
+  responder calma basal com motivo de retomada, sem o motivo velho.
+  Projeção pro telefone pela razão de tokens: ~33s de abertura
+  (não medido no A32 ainda).
+- Testes: suíte 884 -> **916 verificações ok**, build limpo Release
+  sem warnings. Nada publicado.

@@ -70,6 +70,12 @@ struct ChatState {
     bool galho_retomar = true;    // chat retoma; run avulso não
     std::string galho_id;         // galho atual ("" = sem cérebro/sem galho)
     std::string galho_nome;
+    // Primeira janela depois de retomar um galho: resumo+turnos têm
+    // teto de tokens próprio (retomada barata — no telefone, retomar
+    // 9 turnos custou 654 tokens / 73,7s só na abertura). Limpa no
+    // fim do primeiro turno respondido; rebuilds seguintes voltam à
+    // regra normal da janela.
+    bool galho_retomada_pendente = false;
     // ---- reaproveitamento de prefixo/KV entre turnos e galhos ----
     std::vector<int32_t> prefixo_ids;    // tokens do sistema já no KV
     std::vector<float> prefixo_estado;   // estado recorrente no fim do prefixo

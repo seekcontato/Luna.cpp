@@ -190,16 +190,22 @@ bool load_model_smart(ChatState& S, const std::string& path, bool verbose) {
 // ===========================================================================
 
 // Tamanho do lote de prefill: quantos tokens são processados de uma vez.
-// 1 = comportamento antigo (um token por vez). 32 = padrão.
-static int prefill_batch() {
-    static int cached = -1;
-    if (cached < 0) {
+// 1 = comportamento antigo (um token por vez). Padrão: 32; prefill
+// grande (>= 128 tokens, ex.: retomada de galho / janela recomposta)
+// usa 64 quando o backend aguenta (MAX_BATCH dos backends em lote é
+// 64, buffers dimensionados por ele) — cada peso é lido da RAM uma
+// vez por lote, então lote maior amortiza a leitura onde ela domina.
+// LUNA_BATCH força um valor (teto 64); LUNA_BATCH=1 volta ao antigo.
+static int prefill_batch(int total = 0) {
+    static int forcado = -2;  // -2 = sem LUNA_BATCH; senão o valor pedido
+    if (forcado == -2) {
         const char* e = std::getenv("LUNA_BATCH");
-        cached = (e && *e) ? std::atoi(e) : 32;
-        if (cached < 1) cached = 1;
-        if (cached > 32) cached = 32;   // = MAX_BATCH dos backends
+        forcado = (e && *e) ? std::atoi(e) : -1;
+        if (forcado > 64) forcado = 64;   // = MAX_BATCH dos backends
+        if (forcado == 0) forcado = 1;
     }
-    return cached;
+    if (forcado > 0) return forcado;
+    return total >= 128 ? 64 : 32;
 }
 
 // Processa tokens[start..end) em lotes. Com lote > 1, os pesos do modelo são
@@ -212,7 +218,7 @@ static void prefill(ChatState& S, const std::vector<int32_t>& toks, int start, i
     const int limite = S.backend ? S.backend->max_seq_len() : 0;
     if (end > limite) end = limite;
     if (start >= end) return;
-    const int batch = prefill_batch();
+    const int batch = prefill_batch(end - start);
     int pos = start;
     if (batch <= 1) {
         for (int i = start; i < end; ++i) S.backend->forward(toks[i], pos++);
@@ -294,10 +300,14 @@ static std::string turn_text(const ChatState& S, const Turn& t) {
 // Texto do resumo herdado que entra na janela (como bloco de sistema,
 // logo depois do prompt de sistema). Vazio quando não há resumo.
 // É contexto interno: nunca aparece no histórico exibido.
+static std::string branch_block_text(const ChatState& S,
+                                     const std::string& resumo) {
+    if (resumo.empty()) return "";
+    if (is_gpt2_model(S)) return "[Resumo da conversa anterior: " + resumo + "]\n";
+    return "<|im_start|>system\nResumo da conversa anterior: " + resumo + "\n<|im_end|>\n";
+}
 static std::string branch_block_text(const ChatState& S) {
-    if (S.branch_summary.empty()) return "";
-    if (is_gpt2_model(S)) return "[Resumo da conversa anterior: " + S.branch_summary + "]\n";
-    return "<|im_start|>system\nResumo da conversa anterior: " + S.branch_summary + "\n<|im_end|>\n";
+    return branch_block_text(S, S.branch_summary);
 }
 
 // Tira o raciocínio (<think>...</think>) do que vai pro histórico.
@@ -392,22 +402,66 @@ static void rebuild_context(ChatState& S, int incoming, bool verbose) {
     // pode estourar a janela nem comer o espaço da resposta).
     auto sum_ids = tok.encode(branch_block_text(S));
     int free_space = budget - S.sys_tokens - reserve;
+    // Retomada de galho: teto próprio e bem menor sobre resumo+turnos.
+    // A abertura não pode custar a conversa inteira de novo (telefone:
+    // 654 tokens / 73,7s antes do primeiro turno). Meta: resumo+turnos
+    // <= 224 tokens além do sistema — a conversa continua pelos
+    // últimos turnos + resumo curto, e fato/lembrança voltam pelo
+    // sinal do cérebro quando a fala pede.
+    const bool retomada = S.galho_retomada_pendente;
+    constexpr int kRetomadaTokens = 224;   // resumo + turnos, sem o sistema
+    constexpr int kRetomadaResumo = 80;    // teto do resumo dentro disso
+    if (retomada && (int)sum_ids.size() > kRetomadaResumo)
+        sum_ids.resize(kRetomadaResumo);
     if ((int)sum_ids.size() > free_space) sum_ids.resize(std::max(0, free_space));
     free_space -= (int)sum_ids.size();
     int keep_budget = std::max(0, std::min(free_space - incoming, free_space * 2 / 5));
+    std::size_t max_turnos = S.history.size();
+    if (retomada) {
+        // Reserva o espaço do resumo mesmo se ele ainda vai nascer
+        // das falas dos turnos cortados pelo teto (abaixo).
+        keep_budget = std::min(keep_budget,
+                               kRetomadaTokens - kRetomadaResumo);
+        max_turnos = cerebro::Ramificacoes::kTurnosRetomada;
+    }
 
     std::vector<std::vector<int32_t>> kept;
     int used = 0;
     size_t from = S.history.size();
     for (size_t i = S.history.size(); i-- > 0;) {
+        if (kept.size() >= max_turnos) break;
         auto ids = tok.encode(turn_text(S, S.history[i]));
         if (used + (int)ids.size() > keep_budget) break;
         used += (int)ids.size();
         kept.push_back(std::move(ids));
         from = i;
     }
+    if (kept.empty() && retomada && !S.history.empty() && keep_budget >= 32) {
+        // Último turno sozinho maior que o teto: entra cortado (fala
+        // dele inteira + começo da resposta) em vez de sumir — é o
+        // turno que ancora a continuação da conversa.
+        auto ids = tok.encode(turn_text(S, S.history.back()));
+        ids.resize((std::size_t)keep_budget);
+        kept.push_back(std::move(ids));
+        from = S.history.size() - 1;
+    }
     std::reverse(kept.begin(), kept.end());
     S.active_from = from;
+    if (retomada && from > S.branch_from) {
+        // Turno cortado pelo teto não some da janela sem deixar
+        // rastro: a fala dele entra no resumo curto desta janela
+        // (cauda = falas mais recentes primeiro no corte).
+        std::vector<std::pair<std::string, std::string>> cortados;
+        for (std::size_t i = S.branch_from; i < from; ++i)
+            cortados.emplace_back(S.history[i].user, S.history[i].assistant);
+        const std::string resumo_janela =
+            cerebro::Ramificacoes::resumo_extrativo(
+                cortados, S.branch_summary,
+                cerebro::Ramificacoes::kResumoRetomada);
+        sum_ids = tok.encode(branch_block_text(S, resumo_janela));
+        if ((int)sum_ids.size() > kRetomadaResumo)
+            sum_ids.resize(kRetomadaResumo);
+    }
 
     S.tokens_seen = sys_ids;
     S.tokens_seen.insert(S.tokens_seen.end(), sum_ids.begin(), sum_ids.end());
@@ -428,9 +482,10 @@ static void rebuild_context(ChatState& S, int incoming, bool verbose) {
         S.backend->reset();
     }
     if (verbose && !S.history.empty())
-        std::fprintf(stderr, "[ctx] recompondo janela: %zu tokens a reprocessar (%zu turnos recentes; %zu antigos saem da janela)%s\n",
+        std::fprintf(stderr, "[ctx] recompondo janela: %zu tokens a reprocessar (%zu turnos recentes; %zu antigos saem da janela)%s%s\n",
                      S.tokens_seen.size() - (size_t)inicio_prefill,
                      S.history.size() - from, from,
+                     retomada ? " -- retomada do galho com teto (resumo curto + ultimos turnos)" : "",
                      reaproveita ? " -- prefixo reaproveitado do KV" : "");
 
     const int a_processar = (int)S.tokens_seen.size() - inicio_prefill;
@@ -451,7 +506,7 @@ static void rebuild_context(ChatState& S, int incoming, bool verbose) {
     if (slow) {
         const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
         std::fprintf(stderr, "[ctx] contexto pronto em %.1fs (%.1f tok/s, lote %d)\n",
-                     dt, dt > 0 ? a_processar / dt : 0, prefill_batch());
+                     dt, dt > 0 ? a_processar / dt : 0, prefill_batch(a_processar));
     }
 }
 
@@ -475,6 +530,7 @@ void reset_conversation(ChatState& S) {
     S.branch_summaries = {""};
     S.branch_note.clear();
     S.cerebro_rebuild_pendente = false;
+    S.galho_retomada_pendente = false;
     S.cerebro_gate_nota.clear();
     S.prefixo_valido = false;
     if (S.backend) S.backend->reset();
@@ -619,6 +675,10 @@ static bool open_branch(ChatState& S, size_t keep_from, bool verbose) {
 
 bool maybe_branch(ChatState& S, int incoming, bool verbose) {
     rebuild_context(S, incoming, verbose);
+    // Na retomada, turnos fora da janela é o teto barato agindo, não
+    // janela cheia: não abrir ramificação (nem gastar geração
+    // resumindo) por causa dele.
+    if (S.galho_retomada_pendente) return false;
     if (S.active_from > S.branch_from) {
         open_branch(S, S.active_from, verbose);
         rebuild_context(S, incoming, verbose);
@@ -872,6 +932,7 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
         S.history.push_back(turn);
     }
     galho_salvar(S);  // galho persistente: sai e retoma com o contexto
+    S.galho_retomada_pendente = false;  // teto vale só pra 1ª janela retomada
     return out;
 }
 
@@ -880,7 +941,12 @@ std::string chat_reply(ChatState& S, const std::string& user_msg_in,
 // retomáveis entre execuções e entre modelos (o módulo troca, o galho
 // fica). Fatos/identidade/emoção são do cérebro e valem em todo galho;
 // histórico/resumo/lembranças episódicas são do galho e não misturam.
-static void galho_aplicar(ChatState& S, const cerebro::Galho& g) {
+static void galho_aplicar(ChatState& S, const cerebro::Galho& g_bruto) {
+    // Retomada compactada: últimos turnos inteiros + resumo extrativo
+    // curto dos anteriores. Sem isso, abrir o chat reprocessava a
+    // conversa inteira (telefone: 9 turnos, 654 tokens, 73,7s).
+    const cerebro::Galho g =
+        cerebro::Ramificacoes::compactar_retomada(g_bruto);
     S.galho_id = g.id;
     S.galho_nome = g.nome;
     if (S.cerebro_estado) S.cerebro_estado->galho_id = g.id;
@@ -894,6 +960,7 @@ static void galho_aplicar(ChatState& S, const cerebro::Galho& g) {
     S.branch_starts = {0};
     S.branch_summaries = {g.resumo};
     S.branch_note.clear();
+    S.galho_retomada_pendente = !g.turnos.empty() || !g.resumo.empty();
     S.tokens_seen.clear();
     S.cached_pos = 0;
     S.initialized = false;  // janela recomposta (prefixo reaproveitado se der)
@@ -930,6 +997,7 @@ void galho_limpar(ChatState& S) {
     S.branch_summaries = {""};
     S.branch = 1;
     S.active_from = 0;
+    S.galho_retomada_pendente = false;
     galho_salvar(S);
 }
 
@@ -983,9 +1051,9 @@ bool cerebro_preparar(ChatState& S, bool verbose) {
         galho_aplicar(S, g);
         S.cerebro_estado->ramificacoes.salvar_galho(g, /*tornar_ativo=*/true);
         if (verbose && (!g.turnos.empty() || !g.resumo.empty()))
-            std::fprintf(stderr, "[cerebro] galho '%s' retomado: %zu turno(s)%s\n",
+            std::fprintf(stderr, "[cerebro] galho '%s' retomado: %zu turno(s) guardado(s), janela com os ultimos %zu + resumo curto (teto de retomada)\n",
                          g.nome.c_str(), g.turnos.size(),
-                         g.resumo.empty() ? "" : " + resumo");
+                         S.history.size());
     }
     return true;
 }

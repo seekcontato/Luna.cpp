@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <system_error>
@@ -225,6 +227,8 @@ bool Emocao::abrir(const std::string& dir) {
             }
         } else if (chave == "motivo") {
             lido.motivo = valor;
+        } else if (chave == "atualizado") {
+            lido.atualizado = std::atoll(valor.c_str());
         }
     }
     // Nome fora da lista — ou um dos cinco só-vocabulário — nunca é
@@ -238,6 +242,39 @@ bool Emocao::abrir(const std::string& dir) {
     if (lido.nome != "calma" && lido.valencia == EstadoEmocional{}.valencia)
         lido.valencia = valencia_do_estado(lido.nome);
     estado_ = lido;
+    estado_.de_sessao_anterior = true;
+    // Motivo velho não vira "agora": decai pelo tempo sem conversa
+    // antes de qualquer turno/resposta desta sessão.
+    decair_na_retomada((long long)std::time(nullptr));
+    return true;
+}
+
+bool Emocao::decair_na_retomada(long long agora) {
+    if (!estado_.de_sessao_anterior) return false;
+    double horas;
+    if (estado_.atualizado <= 0) {
+        horas = 1.0;  // arquivo antigo, sem carimbo: um passo
+    } else {
+        const long long dt = agora - estado_.atualizado;
+        if (dt < 900) return false;  // retomou logo: estado ainda vale
+        horas = (double)dt / 3600.0;
+    }
+    if (estado_.nome == "calma") return false;  // basal já é o repouso
+    const double nova = estado_.intensidade - 0.1 * horas;
+    if (nova <= 0.55) {
+        estado_.nome = "calma";
+        estado_.intensidade = 0.5;
+        estado_.valencia = valencia_do_estado("calma");
+        estado_.motivo =
+            "regra: tempo sem conversa; retorno à calma basal na retomada";
+    } else {
+        estado_.intensidade = nova;
+        estado_.motivo =
+            "regra: estado da sessão anterior decaindo com o tempo "
+            "sem conversa";
+    }
+    estado_.atualizado = agora;
+    if (!dir_.empty()) salvar();
     return true;
 }
 
@@ -264,7 +301,8 @@ bool Emocao::salvar() const {
             << "nome=" << estado_.nome << "\n"
             << "intensidade=" << intensidade << "\n"
             << "valencia=" << estado_.valencia << "\n"
-            << "motivo=" << motivo << "\n";
+            << "motivo=" << motivo << "\n"
+            << "atualizado=" << estado_.atualizado << "\n";
         out.flush();
         if (!out) {
             fs::remove(temporario, ec);
@@ -393,6 +431,8 @@ EstadoEmocional Emocao::atualizar(const std::string& fala,
         definir("calma", 0.5, "regra: estado basal, sem gatilho emocional");
     }
 
+    estado_.de_sessao_anterior = false;
+    estado_.atualizado = (long long)std::time(nullptr);
     if (!dir_.empty()) salvar();
     return estado_;
 }
@@ -405,8 +445,18 @@ std::string Emocao::resposta_estado(const EstadoEmocional& estado) {
         "estado atual, agora é \"" +
         estado.nome + "\" (intensidade " + std::to_string(porcento) +
         "%, valência " + rotulo_valencia(estado.valencia) + ").";
-    if (!estado.motivo.empty())
-        o += " Motivo registrado: " + estado.motivo + ".";
+    if (!estado.motivo.empty()) {
+        // Estado restaurado ainda sem turno novo: o motivo é da
+        // sessão anterior (ou do decaimento na retomada), nunca
+        // apresentado como se fosse deste turno.
+        if (estado.de_sessao_anterior &&
+            estado.motivo.find("retomada") == std::string::npos &&
+            estado.motivo.find("sessão anterior") == std::string::npos)
+            o += " Motivo registrado na sessão anterior: " + estado.motivo +
+                 "; o estado está decaindo na retomada até o próximo turno.";
+        else
+            o += " Motivo registrado: " + estado.motivo + ".";
+    }
     o +=
         " É o estado funcional do meu próprio motor, nomeado por regras "
         "para modular meu tom — não é sentimento humano.";

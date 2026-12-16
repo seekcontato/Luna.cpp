@@ -12,8 +12,8 @@ namespace {
 
 constexpr const char* kCabecalho = "# luna-cerebro-ramificacoes v1";
 constexpr const char* kArquivo = "ramificacoes.tsv";
-constexpr std::size_t kMaxTurnos = 60;     // por galho; o resto vira resumo
-constexpr std::size_t kMaxResumo = 1600;   // caracteres
+constexpr std::size_t kMaxTurnos = 12;     // guardados por galho; o resto vira resumo
+constexpr std::size_t kMaxResumo = 800;    // caracteres
 constexpr std::size_t kMaxGalhos = 64;
 
 std::string escapar(const std::string& t) {
@@ -52,23 +52,51 @@ std::vector<std::string> campos(const std::string& linha) {
 }
 long long agora() { return (long long)std::time(nullptr); }
 
-// Resumo extrativo dos turnos que saem do teto: só o que o usuário disse
-// (fato/decisão mora na fala dele), curto e sem inventar nada.
-std::string resumir_extrativo(const std::vector<std::pair<std::string, std::string>>& velhos,
-                              const std::string& resumo_atual) {
-    std::string o = resumo_atual;
-    for (auto& t : velhos) {
-        std::string fala = t.first;
-        if (fala.size() > 120) fala = fala.substr(0, 120) + "...";
-        if (!o.empty()) o += ' ';
-        o += "Ele disse: " + fala;
-        if (o.size() > kMaxResumo) break;
-    }
-    if (o.size() > kMaxResumo) o = o.substr(o.size() - kMaxResumo);
-    return o;
+// Corta mantendo a cauda (parte mais recente) sem partir um
+// caractere UTF-8 no meio.
+std::string cauda_utf8(const std::string& s, std::size_t teto) {
+    if (s.size() <= teto) return s;
+    std::size_t ini = s.size() - teto;
+    while (ini < s.size() && ((unsigned char)s[ini] & 0xC0) == 0x80) ++ini;
+    // Não começar no meio de uma palavra se der pra achar um espaço.
+    std::size_t esp = s.find(' ', ini);
+    if (esp != std::string::npos && esp + 1 < s.size()) ini = esp + 1;
+    return s.substr(ini);
 }
 
 } // namespace
+
+std::string Ramificacoes::resumo_extrativo(
+    const std::vector<std::pair<std::string, std::string>>& turnos,
+    const std::string& resumo_atual, std::size_t teto_caracteres) {
+    std::string o = resumo_atual;
+    for (auto& t : turnos) {
+        std::string fala = t.first;
+        if (fala.size() > 120) {
+            std::size_t n = 120;
+            while (n > 0 && ((unsigned char)fala[n] & 0xC0) == 0x80) --n;
+            fala = fala.substr(0, n) + "...";
+        }
+        if (!o.empty()) o += ' ';
+        o += "Ele disse: " + fala;
+    }
+    return cauda_utf8(o, teto_caracteres);
+}
+
+Galho Ramificacoes::compactar_retomada(Galho galho) {
+    if (galho.turnos.size() > kTurnosRetomada) {
+        std::size_t excesso = galho.turnos.size() - kTurnosRetomada;
+        std::vector<std::pair<std::string, std::string>> velhos(
+            galho.turnos.begin(), galho.turnos.begin() + (long)excesso);
+        galho.resumo = resumo_extrativo(velhos, galho.resumo,
+                                        kResumoRetomada);
+        galho.turnos.erase(galho.turnos.begin(),
+                           galho.turnos.begin() + (long)excesso);
+    } else if (galho.resumo.size() > kResumoRetomada) {
+        galho.resumo = cauda_utf8(galho.resumo, kResumoRetomada);
+    }
+    return galho;
+}
 
 std::string Ramificacoes::slug(const std::string& nome) {
     std::string o;
@@ -154,11 +182,11 @@ bool Ramificacoes::salvar_galho(Galho galho, bool tornar_ativo) {
         std::size_t excesso = galho.turnos.size() - kMaxTurnos;
         std::vector<std::pair<std::string, std::string>> velhos(
             galho.turnos.begin(), galho.turnos.begin() + (long)excesso);
-        galho.resumo = resumir_extrativo(velhos, galho.resumo);
+        galho.resumo = resumo_extrativo(velhos, galho.resumo, kMaxResumo);
         galho.turnos.erase(galho.turnos.begin(), galho.turnos.begin() + (long)excesso);
     }
     if (galho.resumo.size() > kMaxResumo)
-        galho.resumo = galho.resumo.substr(galho.resumo.size() - kMaxResumo);
+        galho.resumo = cauda_utf8(galho.resumo, kMaxResumo);
     galho.atualizada = agora();
     bool achou = false;
     for (auto& g : galhos_)

@@ -34,6 +34,7 @@
 #include <string>
 #include <thread>
 #include <chrono>
+#include <ctime>
 #include <vector>
 #ifndef _WIN32
 #include <sys/socket.h>
@@ -2598,6 +2599,59 @@ static void teste_cerebro() {
             "oi", "Olá, Pipoca! Como posso ajudar?", ctx);
         CHECA(!g4.aceita && g4.nota.find("Caio") != std::string::npos);
     }
+    // Decaimento na retomada (telefone: "diversao / alegria --
+    // saudacao na fala" respondido na sessao seguinte, motivo velho).
+    {
+        std::string dir_e = "/tmp/luna_teste_emocao_retomada";
+        fs::remove_all(dir_e);
+        fs::create_directories(dir_e);
+        auto grava = [&](const std::string& conteudo) {
+            std::ofstream f(dir_e + "/emocao.txt");
+            f << conteudo;
+        };
+        // arquivo antigo sem carimbo: um passo de decaimento -> calma
+        // basal com motivo de retomada, sem "saudacao" como motivo atual
+        grava("luna-cerebro-emocao 1\nnome=diversão / alegria\n"
+              "intensidade=0.600\nvalencia=0.85\n"
+              "motivo=regra: saudação na fala\n");
+        luna::cerebro::Emocao em;
+        CHECA(em.abrir(dir_e));
+        CHECA(em.atual().nome == "calma");
+        CHECA(em.atual().motivo.find("retomada") != std::string::npos);
+        CHECA(em.resposta_estado().find("saudação na fala") ==
+              std::string::npos);
+        CHECA(em.atual().atualizado > 0);  // carimbo gravado
+        // estado forte de 30 min atras: decai mas mantem o nome, e o
+        // motivo e apresentado como da sessao anterior
+        long long agora = (long long)std::time(nullptr);
+        grava("luna-cerebro-emocao 1\nnome=raiva\nintensidade=0.700\n"
+              "valencia=-0.85\nmotivo=regra: hostilidade na fala\n"
+              "atualizado=" + std::to_string(agora - 1800) + "\n");
+        luna::cerebro::Emocao em2;
+        CHECA(em2.abrir(dir_e));
+        CHECA(em2.atual().nome == "raiva");
+        CHECA(em2.atual().intensidade < 0.7 &&
+              em2.atual().intensidade > 0.55);
+        CHECA(em2.resposta_estado().find("sessão anterior") !=
+              std::string::npos);
+        // retomou logo (<15 min): estado vale, sem decair
+        grava("luna-cerebro-emocao 1\nnome=satisfação\n"
+              "intensidade=0.750\nvalencia=0.75\n"
+              "motivo=regra: elogio ou agradecimento na fala\n"
+              "atualizado=" + std::to_string(agora - 60) + "\n");
+        luna::cerebro::Emocao em3;
+        CHECA(em3.abrir(dir_e));
+        CHECA(em3.atual().nome == "satisfação" &&
+              em3.atual().intensidade > 0.74);
+        CHECA(em3.resposta_estado().find("sessão anterior") !=
+              std::string::npos);
+        // turno novo limpa a marca de sessao anterior
+        em3.atualizar("obrigado, muito bom!", "de nada");
+        CHECA(!em3.atual().de_sessao_anterior);
+        CHECA(em3.resposta_estado().find("sessão anterior") ==
+              std::string::npos);
+        fs::remove_all(dir_e);
+    }
     // persistencia: reabrir mantem fatos
     luna::cerebro::Integracao ig2;
     CHECA(luna::cerebro::abrir(ig2, dir, false));
@@ -2643,7 +2697,30 @@ static void teste_galhos_contexto() {
         grande.turnos.emplace_back("fala numero " + std::to_string(i), "ok");
     CHECA(r2.salvar_galho(grande, false));
     const auto* gg = r2.obter("grande");
-    CHECA(gg && gg->turnos.size() == 60 && !gg->resumo.empty());
+    CHECA(gg && gg->turnos.size() == 12 && !gg->resumo.empty() &&
+          gg->resumo.size() <= 800);
+    // retomada compactada (telefone: 9 turnos = 654 tokens/73,7s na
+    // abertura): so os ultimos 4 turnos inteiros + resumo curto dos
+    // anteriores, com a fala antiga preservada no resumo.
+    {
+        luna::cerebro::Galho nove;
+        nove.id = "nove"; nove.nome = "nove";
+        nove.turnos.emplace_back("a senha do cofre e girassol", "Anotado.");
+        for (int i = 1; i < 9; ++i)
+            nove.turnos.emplace_back(
+                "pergunta numero " + std::to_string(i) + " sobre o projeto",
+                std::string(300, 'x'));
+        auto comp = luna::cerebro::Ramificacoes::compactar_retomada(nove);
+        CHECA(comp.turnos.size() ==
+              luna::cerebro::Ramificacoes::kTurnosRetomada);
+        CHECA(comp.turnos.back().first.find("numero 8") != std::string::npos);
+        CHECA(comp.resumo.find("girassol") != std::string::npos);
+        CHECA(comp.resumo.size() <=
+              luna::cerebro::Ramificacoes::kResumoRetomada);
+        // galho pequeno volta igual
+        auto pequeno = luna::cerebro::Ramificacoes::compactar_retomada(a);
+        CHECA(pequeno.turnos.size() == 1 && pequeno.resumo.empty());
+    }
     // recall episodico filtrado por galho (integracao)
     luna::cerebro::Integracao ig;
     CHECA(luna::cerebro::abrir(ig, dir, false));
@@ -2656,6 +2733,63 @@ static void teste_galhos_contexto() {
     ig.galho_id = "receita";
     std::string sinal_receita = luna::cerebro::sinal_turno(ig, "qual a senha do cofre?", ctx);
     CHECA(sinal_receita.find("girassol") == std::string::npos);
+    fs::remove_all(dir);
+}
+
+// Retomada barata no motor: galho guardado com 9 turnos longos abre
+// com teto de tokens (resumo+turnos <= 224 alem do sistema), so os
+// ultimos 4 turnos no historico, emocao velha decaida pra calma, e
+// o teto nao abre ramificacao nem dura alem do primeiro turno.
+static void teste_retomada_galho() {
+    namespace fs = std::filesystem;
+    std::string dir = "/tmp/luna_teste_retomada";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    {
+        luna::cerebro::Ramificacoes r;
+        CHECA(r.abrir(dir));
+        luna::cerebro::Galho g;
+        g.id = "principal"; g.nome = "principal";
+        g.turnos.emplace_back("a senha do cofre e girassol", "Anotado.");
+        for (int i = 1; i < 9; ++i)
+            g.turnos.emplace_back(
+                "pergunta numero " + std::to_string(i) + " sobre o projeto",
+                std::string(300, 'x'));
+        CHECA(r.salvar_galho(g, true));
+        std::ofstream f(dir + "/emocao.txt");
+        f << "luna-cerebro-emocao 1\nnome=diversão / alegria\n"
+             "intensidade=0.600\nvalencia=0.85\n"
+             "motivo=regra: saudação na fala\n";
+    }
+    Tokenizer tok = tokenizer_roteiro();
+    std::vector<int32_t> roteiro;
+    for (int k = 0; k < 4; ++k) {
+        auto p = tok.encode("resposta");
+        roteiro.insert(roteiro.end(), p.begin(), p.end());
+        roteiro.push_back(tok.eos_id());
+    }
+    ChatState S;
+    S.backend = std::make_unique<BackendRoteiro>(tok, roteiro, 2048);
+    S.identity = ModelIdentity{"roteiro-qwen3", "roteiro.gguf", "qwen3",
+                               "Q4_K", "0.6B", 0, 0, 2048, 0};
+    S.ctx_budget = 2048;
+    S.max_tokens = 20;
+    S.sampling.temperature = 0.f;
+    S.cerebro = true;
+    S.cerebro_dir = dir;
+    CHECA(cerebro_preparar(S, false));
+    CHECA(S.history.size() == 4);
+    CHECA(S.branch_summary.find("girassol") != std::string::npos);
+    CHECA(S.galho_retomada_pendente);
+    CHECA(S.cerebro_estado->emocao.atual().nome == "calma");
+    chat_init(S, false);
+    // janela da abertura: sistema + no maximo 224 de resumo/turnos
+    CHECA((int)S.tokens_seen.size() <= S.sys_tokens + 224);
+    CHECA(S.branch == 1);
+    std::string r = chat_reply(S, "vc tem sentimentos?", false, false);
+    CHECA(!r.empty());
+    CHECA(!S.galho_retomada_pendente);
+    CHECA(S.branch == 1);
     fs::remove_all(dir);
 }
 
@@ -2682,6 +2816,7 @@ int main() {
     teste_httpserver();
     teste_cerebro();
     teste_galhos_contexto();
+    teste_retomada_galho();
     if (falhas) {
         std::printf("\n%d teste(s) FALHARAM\n", falhas);
         return 1;
