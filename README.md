@@ -640,15 +640,16 @@ LUNA_GPU=0 ./build/luna bench qwen2.5   # so CPU, para comparar
 
 Dois limites para não criar expectativa errada: a GPU do celular
 usa a **mesma RAM** que a CPU (memória unificada), então modelo
-grande demais continua não cabendo; e a 1.6.2 ainda não foi medida
-numa GPU de verdade — o shader novo foi validado quanto à correção
-numa GPU por software (SwiftShader: F32 diff 4,3e-05, Q4_K diff
-relativo 2e-04; e com x em F32 o Q4_K dá 1,07e-04), e o diagnóstico
-prova 3x menos submits (30 soltos vs 10 em grupo), mas o ganho no
-Mali-G52 só se confirma no celular. Meça no seu aparelho —
-`luna gpu bench` e `luna bench` com e sem `LUNA_GPU=0`. Se nem o
-prefill em lote na GPU superar a CPU, o padrão vira CPU e a GPU
-fica só para experimento. Detalhes: [MELHORIAS.md](MELHORIAS.md) §19.
+grande demais continua não cabendo; e ainda não há neste repositório
+uma medição de inferência da 1.6.2 em GPU física. O shader foi validado
+quanto à correção em GPU por software (SwiftShader: F32 diff 4,3e-05,
+Q4_K diff relativo 2e-04; e com x em F32 o Q4_K dá 1,07e-04), e o
+diagnóstico prova 3x menos submits (30 soltos vs 10 em grupo), mas isso
+não mede desempenho de inferência. Para coletar resultado reproduzível
+em hardware físico, use `tools/benchmark_vulkan.py`; instruções e a
+revisão exata da 1.6.2 estão em [MELHORIAS.md](MELHORIAS.md) §19.6.
+Até esse teste ser executado no aparelho, os números de software servem
+somente para validar o shader. Detalhes técnicos: [MELHORIAS.md](MELHORIAS.md) §19.
 
 ## Contexto e histórico (só em memória)
 

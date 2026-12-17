@@ -2371,6 +2371,63 @@ LUNA_GPU_GEMV=1 LUNA_GPU_MIN_MACS=1000000 LUNA_GPU_PREFILL=0 ./build/luna bench 
 LUNA_GPU_F16_X=0 ./build/luna gpu bench
 ```
 
+### 19.6 Coleta reproduzível em GPU física — issue #2
+
+O repositório agora inclui `tools/benchmark_vulkan.py`. Ele valida que o
+executável é a versão esperada, identifica a disponibilidade Vulkan,
+recusa renderizadores conhecidos por software (llvmpipe, lavapipe e
+SwiftShader), confirma F32 e Q4_K com `luna gpu bench` e compara `luna
+bench` com `LUNA_GPU=0` e `LUNA_GPU=1` no mesmo GGUF e dispositivo. O
+padrão é uma execução de aquecimento e cinco medições por modo, com a
+ordem alternada; o relatório registra mediana, faixa min–máx, saídas
+brutas, modelo, revisão, dispositivo, driver, API Vulkan, configuração
+do CMake, sistema, CPU, threads e condições disponíveis no Android.
+
+Para medir exatamente o código marcado como 1.6.2, use a revisão
+`0e7051bb47dcdf23178ec89971bfe07df0047560` (não há tag de release):
+
+```bash
+git worktree add --detach /tmp/luna-1.6.2 0e7051bb47dcdf23178ec89971bfe07df0047560
+git -C /tmp/luna-1.6.2 apply --unidiff-zero "$(pwd)/tools/benchmark_vulkan_1.6.2_diagnostics.patch"
+cmake -S /tmp/luna-1.6.2 -B /tmp/luna-1.6.2/build-vulkan \
+  -DCMAKE_BUILD_TYPE=Release -DLUNA_VULKAN=ON
+cmake --build /tmp/luna-1.6.2/build-vulkan -j$(nproc)
+python3 tools/benchmark_vulkan.py \
+  --binary /tmp/luna-1.6.2/build-vulkan/luna \
+  --model /caminho/para/Qwen2.5-0.5B-Q4_K_M.gguf \
+  --source-revision 0e7051bb47dcdf23178ec89971bfe07df0047560
+```
+
+O script precisa ser executado do checkout que contém `tools/benchmark_vulkan.py`;
+o executável pode ser o da worktree histórica. O modelo é um caminho GGUF
+completo e deve ser o mesmo nos dois modos. `--threads N` fixa as threads;
+sem essa opção, o programa usa seu padrão e o relatório registra o valor
+observado. Os resultados são gravados em `benchmark-results/` (ignorado
+pelo Git). `--allow-software` serve apenas para testar o coletor: um
+relatório obtido assim não é evidência de desempenho em GPU física.
+
+Se o nome/tipo Vulkan do aparelho não for reconhecido automaticamente,
+confirme primeiro que `luna gpu`/`vulkaninfo` mostram um Mali, Adreno ou
+outra GPU física; então use `--assume-physical`. Essa opção registra a
+confirmação manual no relatório e nunca permite um renderizador conhecido
+como software.
+
+Antes de compilar a worktree histórica, aplique o patch de diagnóstico
+incluído no repositório. Ele apenas zera/lê `GpuStats` em volta do prefill
+em lote e imprime submits, dispatches e tempos; não altera shaders, pesos,
+cálculo ou política de offload. O coletor exige esse contador e interrompe
+a coleta se o modo CPU tiver submits Vulkan ou se o modo Vulkan não fizer
+nenhum submit na inferência.
+
+No benchmark de inferência, o prefill em lote é a métrica Vulkan relevante;
+o prefill 1x1 e o decode permanecem na CPU pela política padrão da 1.6.2
+(`LUNA_GPU_GEMV=0`). A seção sintética confirma o shader no dispositivo,
+mas não substitui os tok/s de inferência. O executável também registra a
+versão e o relatório guarda as saídas completas, permitindo verificar se
+o teste foi feito na revisão correta. Ainda não há aqui uma coleta feita
+em GPU física; até alguém executar o script em hardware real, não se deve
+preencher resultados ou alterar a decisão da §19.5 com números de software.
+
 ## 20. Embeddings e busca semântica no cérebro — versão 1.7.0 (2026-12-05)
 
 O cérebro do luna só buscava por palavra (BM25): "cachorro" achava
