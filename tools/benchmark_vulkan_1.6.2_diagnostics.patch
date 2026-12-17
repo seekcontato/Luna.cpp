@@ -1,0 +1,15 @@
+diff --git a/src/main.cpp b/src/main.cpp
+index 0d8d94b..79af14d 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -955,0 +956 @@ static int cmd_bench(int argc, char** argv) {
++    gpu_stats_reset();
+@@ -958,0 +960 @@ static int cmd_bench(int argc, char** argv) {
++    GpuStats prefill_gpu_stats = gpu_stats();
+@@ -975,0 +978,6 @@ static int cmd_bench(int argc, char** argv) {
++    std::printf("vulkan_prefill: matmuls=%llu submits=%llu dispatches=%llu kernel_us=%llu host_submit_wait_us=%llu\n",
++                (unsigned long long)prefill_gpu_stats.matmuls_done,
++                (unsigned long long)prefill_gpu_stats.submits,
++                (unsigned long long)prefill_gpu_stats.dispatches,
++                (unsigned long long)prefill_gpu_stats.kernel_us,
++                (unsigned long long)prefill_gpu_stats.submit_wait_us);

@@ -6,3 +6,4 @@ models/*
 !models/.gitkeep
 outputs/
 tools/__pycache__/
+benchmark-results/
