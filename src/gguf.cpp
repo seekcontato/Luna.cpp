@@ -152,10 +152,18 @@ bool GgufFile::load(const std::string& path) {
                 throw std::runtime_error("gguf: offset de tensor fora do arquivo (arquivo truncado?)");
         }
 
-        // Alinhamento: o padrao e 32, mas o arquivo pode declarar outro em
-        // general.alignment (antes era fixo em 32).
-        size_t align = (size_t)get_int("general.alignment", 32);
-        if (align == 0 || (align & (align - 1)) != 0) align = 32;
+        // Alinhamento: segue o leitor C++ do ggml. Se ausente, usa 32;
+        // se presente, o metadado precisa ser uint32 e potência de dois.
+        size_t align = 32;
+        auto alignment_it = meta_.find("general.alignment");
+        if (alignment_it != meta_.end()) {
+            const auto* alignment_u32 = std::get_if<uint32_t>(&alignment_it->second);
+            if (!alignment_u32)
+                throw std::runtime_error("gguf: general.alignment deve ser uint32");
+            align = (size_t)*alignment_u32;
+            if (align == 0 || (align & (align - 1)) != 0)
+                throw std::runtime_error("gguf: general.alignment deve ser uma potencia de dois");
+        }
         size_t consumed = (size_t)(p - mmap_base_);
         size_t aligned  = (consumed + align - 1) & ~(align - 1);
         for (auto& ti : tensors_) {
