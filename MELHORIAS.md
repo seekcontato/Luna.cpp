@@ -3423,3 +3423,16 @@ A especificação GGUF exige que cada `offset` de tensor, relativo ao início da
 ### Verificação
 - Configuração Release e build CMake concluídos; `./build/luna_testes`: **772 verificações, todas passaram**; `git diff --check` passou.
 - O teste HTTP foi pulado por falta de `models/mini-gpt-teste.gguf`. CTest não tem testes registrados neste checkout.
+
+
+## 29. Rejeita NUL embutido em nomes de tensor GGUF
+
+O leitor upstream do llama.cpp recusa nomes de tensor com NUL embutido antes de convertê-los para o nome C (`ggml_set_name`) ([parser GGUF upstream](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/gguf.cpp)). Sem a validação, o `std::string` do Luna podia reter bytes após o NUL, enquanto consumidores de APIs C veriam um nome truncado, criando divergência de identidade. `GgufFile::load` agora rejeita esse nome explicitamente; o teste usa um tensor válido em todos os demais campos para isolar a condição.
+
+### Arquivos alterados
+- `src/gguf.cpp`: valida o nome do tensor contra NUL embutido antes da detecção de duplicatas.
+- `tests/teste_unidade.cpp`: estende a fixture GGUF mínima e cobre um nome binário com NUL.
+
+### Verificação
+- Build Release concluído; `./build/luna_testes`: **773 verificações, todas passaram**, incluindo a regressão de nome com NUL.
+- `git diff --check` passou. O teste HTTP permanece condicionado à presença de `models/mini-gpt-teste.gguf`.

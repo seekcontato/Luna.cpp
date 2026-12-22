@@ -116,6 +116,8 @@ bool GgufFile::load(const std::string& path) {
         for (uint64_t i = 0; i < tcount; ++i) {
             TensorInfo& ti = tensors_[i];
             ti.name = read_string(p, end);
+            if (ti.name.find('\0') != std::string::npos)
+                throw std::runtime_error("gguf: nome de tensor contem NUL");
             if (!tensor_names.insert(ti.name).second)
                 throw std::runtime_error("gguf: nome de tensor duplicado '" + ti.name + "'");
             need(4);

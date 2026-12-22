@@ -1895,7 +1895,8 @@ static void teste_gpu() {
     CHECA(gpu_cache_bytes() == 0);
 }
 
-static void escreve_gguf_com_offset_tensor(const std::string& caminho, uint64_t offset) {
+static void escreve_gguf_com_offset_tensor(const std::string& caminho, uint64_t offset,
+                                           const std::string& nome = "w") {
     std::ofstream f(caminho, std::ios::binary);
     auto u32 = [&](uint32_t v) { f.write((const char*)&v, 4); };
     auto u64 = [&](uint64_t v) { f.write((const char*)&v, 8); };
@@ -1903,8 +1904,8 @@ static void escreve_gguf_com_offset_tensor(const std::string& caminho, uint64_t 
     u32(3);       // versão
     u64(1);       // um tensor
     u64(0);       // sem metadados; alinhamento padrão = 32
-    u64(1);       // nome "w"
-    f.put('w');
+    u64(nome.size());
+    f.write(nome.data(), (std::streamsize)nome.size());
     u32(1);       // uma dimensão
     u64(1);       // um elemento F32
     u32(0);       // GgmlType::F32
@@ -1952,6 +1953,13 @@ static void teste_gguf_corrompido() {
     escreve_gguf_com_offset_tensor("/tmp/luna_testes_offset_ruim.gguf", 4);
     GgufFile desalinhado;
     CHECA(!desalinhado.load("/tmp/luna_testes_offset_ruim.gguf"));
+
+    // O upstream também rejeita nomes binários com NUL embutido: convertê-los
+    // depois para C string poderia truncar e colidir com outro nome.
+    const std::string nome_com_nul("w\0x", 3);
+    escreve_gguf_com_offset_tensor("/tmp/luna_testes_nome_nul.gguf", 32, nome_com_nul);
+    GgufFile nome_nul;
+    CHECA(!nome_nul.load("/tmp/luna_testes_nome_nul.gguf"));
 }
 
 
