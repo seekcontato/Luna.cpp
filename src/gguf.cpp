@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <unordered_set>
 #include <unistd.h>
 
 namespace luna {
@@ -104,9 +105,12 @@ bool GgufFile::load(const std::string& path) {
         }
 
         tensors_.resize(tcount);
+        std::unordered_set<std::string> tensor_names;
         for (uint64_t i = 0; i < tcount; ++i) {
             TensorInfo& ti = tensors_[i];
             ti.name = read_string(p, end);
+            if (!tensor_names.insert(ti.name).second)
+                throw std::runtime_error("gguf: nome de tensor duplicado '" + ti.name + "'");
             need(4);
             uint32_t nd; std::memcpy(&nd, p, 4); p += 4;
             if (nd > 4) throw std::runtime_error("gguf: tensor com mais de 4 dimensoes");
