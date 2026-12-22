@@ -29,6 +29,7 @@ private:
     std::mt19937_64    rng_;
     std::vector<int>   idx_;
     std::vector<float> probs_;
+    std::vector<int32_t> seen_;
     int32_t bos_ = -1, eos_ = -1;
 };
 

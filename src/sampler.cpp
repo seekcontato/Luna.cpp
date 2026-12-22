@@ -39,20 +39,27 @@ int32_t Sampler::sample(std::vector<float>& logits, int n,
     int start = (int)history.size() - p_.repeat_last_n;
     if (start < 0) start = 0;
 
-    if (p_.presence_penalty != 0.0f)
-        for (int i = start; i < (int)history.size(); ++i) {
-            int32_t t = history[i];
-            if (t >= 0 && t < n && !is_special(t, n, bos_, eos_))
-                logits[t] -= p_.presence_penalty;
-        }
+    // Presence e repetition são propriedades de cada token presente no
+    // histórico, não da quantidade de vezes que ele apareceu. Deduplicar
+    // evita que um token repetido seja penalizado exponencialmente a cada
+    // ocorrência; seen_ é mantido no Sampler para reutilizar sua capacidade.
+    seen_.clear();
+    for (int i = start; i < (int)history.size(); ++i) {
+        int32_t t = history[i];
+        if (t >= 0 && t < n && !is_special(t, n, bos_, eos_))
+            seen_.push_back(t);
+    }
+    std::sort(seen_.begin(), seen_.end());
+    seen_.erase(std::unique(seen_.begin(), seen_.end()), seen_.end());
 
-    if (p_.repeat_penalty != 1.0f)
-        for (int i = start; i < (int)history.size(); ++i) {
-            int32_t t = history[i];
-            if (t < 0 || t >= n || is_special(t, n, bos_, eos_)) continue;
+    for (int32_t t : seen_) {
+        if (p_.presence_penalty != 0.0f)
+            logits[t] -= p_.presence_penalty;
+        if (p_.repeat_penalty != 1.0f) {
             if (logits[t] > 0) logits[t] /= p_.repeat_penalty;
             else               logits[t] *= p_.repeat_penalty;
         }
+    }
 
     // temperatura <= 0 = guloso (argmax). Antes caia aqui sem dividir e
     // amostrava em T=1, ou seja, "--temp 0" ficava MAIS aleatorio.
