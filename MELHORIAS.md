@@ -3353,3 +3353,16 @@ A resolução de subversões agora escolhe o prefixo válido mais longo, sem dep
 ### Verificação
 - Configuração Release com `LUNA_BUILD_TESTS=ON` e compilação CMake concluídas com sucesso.
 - `./build/luna_testes`: **769 verificações, todas passaram**; inclui as formas separadas de Qwen3.5 e confirma que não recebem backend Qwen3.
+
+
+## 28. Valida offsets de tensor GGUF
+
+A especificação GGUF exige que cada `offset` de tensor, relativo ao início da seção de dados, seja múltiplo de `general.alignment` ([documentação oficial](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md#file-structure)). O parser já calculava o endereço e verificava se os bytes cabiam no arquivo, mas aceitava descritores com offset desalinhado. Agora valida cada offset antes de expor os pesos; o alinhamento padrão continua sendo 32 quando o metadado não aparece. Esta mudança só endurece a validação do formato, sem alterar backends, geração ou contexto.
+
+### Arquivos alterados
+- `src/gguf.cpp`: rejeita offset de tensor não múltiplo do alinhamento efetivo, com diagnóstico do tensor e do tamanho exigido.
+- `tests/teste_unidade.cpp`: fixture mínima confirma que offset 32 é aceito e offset 4 é recusado, embora ambos tenham dados suficientes no arquivo.
+
+### Verificação
+- Configuração Release e build CMake concluídos; `./build/luna_testes`: **772 verificações, todas passaram**; `git diff --check` passou.
+- O teste HTTP foi pulado por falta de `models/mini-gpt-teste.gguf`. CTest não tem testes registrados neste checkout.
