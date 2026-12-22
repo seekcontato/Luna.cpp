@@ -63,6 +63,11 @@ incluindo as famílias que o luna **reconhece mas não roda** (ex:
 no `inspect` e no `models` com o motivo em português, em vez de
 caírem num backend errado. Detalhes em [MELHORIAS.md](MELHORIAS.md) §7.
 
+**Qwen3.5 é uma arquitetura diferente**, não uma sub-versão do Qwen3.
+O GGUF usa o nome `qwen35`; as grafias `qwen3.5`, `qwen3_5` e `qwen3-5`
+também são reconhecidas, mas recusadas sem backend — nunca encaminhadas
+ao backend Qwen3.
+
 (Gemma e Llama ficaram de fora dessa versão enxuta — o Llama tinha um bug
 conhecido de degradação no projeto original e o Gemma nunca foi testado a
 fundo. Dá pra portar de volta se precisar.)

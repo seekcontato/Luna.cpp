@@ -3395,3 +3395,18 @@ Texto fixo, igual para qualquer modelo:
 - **O `full` repete "Você é".** O universal já diz "Você é um assistente
   pessoal..." e o `full` acrescenta "Você é o modelo ..." — redundante,
   mas foi a forma pedida (universal + detalhes).
+
+
+## 27. Guarda de compatibilidade para Qwen3.5
+
+O nome de arquitetura GGUF usado pelo upstream é `qwen35` ([registro de arquiteturas do llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/src/llama-arch.cpp)). Esse nome já era reconhecido sem backend. A resolução genérica, porém, também podia interpretar formas com separador — `qwen3.5`, `qwen3_5` e `qwen3-5` — como subversões do Qwen3 e encaminhá-las ao backend incompatível.
+
+A resolução de subversões agora escolhe o prefixo válido mais longo, sem depender da ordem da tabela. As três formas separadas (e suas subversões numéricas, como `qwen3.5.1`) ficam classificadas como Qwen3.5 reconhecido, mas sem backend; o formato GGUF canônico `qwen35` continua coberto. Nenhuma camada de geração, contexto ou KV cache foi alterada.
+
+### Arquivos alterados
+- `include/luna/backend.h`: aliases de Qwen3.5 como família sem backend e casamento de prefixo mais longo.
+- `tests/teste_unidade.cpp`: regressões para aliases, subversões, estado de suporte e criação de backend.
+
+### Verificação
+- Configuração Release com `LUNA_BUILD_TESTS=ON` e compilação CMake concluídas com sucesso.
+- `./build/luna_testes`: **769 verificações, todas passaram**; inclui as formas separadas de Qwen3.5 e confirma que não recebem backend Qwen3.

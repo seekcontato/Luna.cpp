@@ -178,6 +178,12 @@ static void teste_familias() {
     CHECA(arch_family("qwen1") == "qwen");
     CHECA(arch_family("qwen1.5") == "qwen");
     CHECA(arch_family("qwen35") == "qwen35");
+    CHECA(arch_family("qwen3.5") == "qwen35");
+    CHECA(arch_family("qwen3.5.1") == "qwen35");
+    CHECA(arch_family("qwen3_5") == "qwen35");
+    CHECA(arch_family("qwen3_5.1") == "qwen35");
+    CHECA(arch_family("qwen3-5") == "qwen35");
+    CHECA(arch_family("qwen3-5.1") == "qwen35");
     CHECA(arch_family("qwen2moe") == "qwen2moe");
     CHECA(arch_family("qwen2vl") == "qwen2vl");
     CHECA(arch_family("qwen3moe") == "qwen3moe");
@@ -208,6 +214,7 @@ static void teste_familias() {
     CHECA(arch_support("qwen") == ArchSupport::RecognizedNoBackend);
     CHECA(arch_support("qwen1.5") == ArchSupport::RecognizedNoBackend);
     CHECA(arch_support("qwen35") == ArchSupport::RecognizedNoBackend);
+    CHECA(arch_support("qwen3.5.1") == ArchSupport::RecognizedNoBackend);
     CHECA(arch_support("llama") == ArchSupport::RecognizedNoBackend);
     CHECA(arch_support("gemma3") == ArchSupport::RecognizedNoBackend);
     CHECA(arch_support("modelo-inexistente") == ArchSupport::Unknown);
@@ -223,6 +230,7 @@ static void teste_familias() {
     CHECA(!is_arch_supported("qwen"));
     CHECA(!is_arch_supported("qwen1.5"));
     CHECA(!is_arch_supported("qwen35"));
+    CHECA(!is_arch_supported("qwen3.5"));
     CHECA(!is_arch_supported("llama"));
     CHECA(!is_arch_supported("modelo-inexistente"));
     CHECA(create_backend("qwen2.5") != nullptr);
@@ -231,6 +239,7 @@ static void teste_familias() {
     CHECA(create_backend("lfm1.2") == nullptr);
     CHECA(create_backend("qwen") == nullptr);
     CHECA(create_backend("qwen35") == nullptr);
+    CHECA(create_backend("qwen3.5.1") == nullptr);
 
     // Mensagem em pt-BR: vazia quando suporta, clara quando não suporta.
     CHECA(arch_support_message("qwen2.5").empty());
