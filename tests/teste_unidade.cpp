@@ -139,6 +139,24 @@ static void teste_sampler() {
     int r = s2.sample(lg, 3, hist);
     CHECA(r == 1);  // 10/2=5 < 9, então o argmax muda para o id 1
 
+    // A penalidade de repetição é aplicada uma vez por ID distinto,
+    // não uma vez para cada ocorrência do mesmo token no histórico.
+    SamplingParams p3;
+    p3.temperature = 0.f;
+    p3.repeat_penalty = 2.0f;
+    Sampler s4(p3);
+    std::vector<float> repeated_logits = {10.f, 3.f};
+    std::vector<int32_t> repeated_hist = {0, 0};
+    CHECA(s4.sample(repeated_logits, 2, repeated_hist) == 0);
+
+    // Presence penalty também depende de presença, não de frequência.
+    SamplingParams p4;
+    p4.temperature = 0.f;
+    p4.presence_penalty = 3.f;
+    Sampler s5(p4);
+    std::vector<float> presence_logits = {10.f, 5.f};
+    CHECA(s5.sample(presence_logits, 2, repeated_hist) == 0);
+
     // Logits inválidos não derrubam o sampler.
     Sampler s3(p);
     std::vector<float> vazio;
