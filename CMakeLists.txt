@@ -131,4 +131,6 @@ option(LUNA_BUILD_TESTS "Compilar os testes unitarios (tests/teste_unidade.cpp)"
 if(LUNA_BUILD_TESTS)
   add_executable(luna_testes tests/teste_unidade.cpp)
   target_link_libraries(luna_testes PRIVATE luna_core)
+  add_executable(luna_memoria_testes tests/teste_memoria.cpp)
+  target_link_libraries(luna_memoria_testes PRIVATE luna_core)
 endif()
