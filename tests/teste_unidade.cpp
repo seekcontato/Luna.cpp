@@ -1960,6 +1960,16 @@ static void teste_gguf_corrompido() {
     escreve_gguf_com_offset_tensor("/tmp/luna_testes_nome_nul.gguf", 32, nome_com_nul);
     GgufFile nome_nul;
     CHECA(!nome_nul.load("/tmp/luna_testes_nome_nul.gguf"));
+
+    // GGML_MAX_NAME inclui o NUL terminador: 63 bytes cabem, 64 não.
+    escreve_gguf_com_offset_tensor("/tmp/luna_testes_nome_63.gguf", 32,
+                                   std::string(63, 'x'));
+    GgufFile nome_limite;
+    CHECA(nome_limite.load("/tmp/luna_testes_nome_63.gguf"));
+    escreve_gguf_com_offset_tensor("/tmp/luna_testes_nome_64.gguf", 32,
+                                   std::string(64, 'x'));
+    GgufFile nome_longo;
+    CHECA(!nome_longo.load("/tmp/luna_testes_nome_64.gguf"));
 }
 
 

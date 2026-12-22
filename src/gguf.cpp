@@ -11,6 +11,9 @@
 namespace luna {
 
 static constexpr uint32_t GGUF_MAGIC = 0x46554747u;
+// O upstream usa char name[GGML_MAX_NAME] com GGML_MAX_NAME = 64;
+// um byte fica reservado ao terminador C.
+static constexpr size_t GGML_TENSOR_NAME_BUFFER_SIZE = 64;
 
 std::string GgufFile::read_string(const uint8_t*& p, const uint8_t* end) {
     if (p + 8 > end) throw std::runtime_error("gguf: str header overflow");
@@ -118,6 +121,8 @@ bool GgufFile::load(const std::string& path) {
             ti.name = read_string(p, end);
             if (ti.name.find('\0') != std::string::npos)
                 throw std::runtime_error("gguf: nome de tensor contem NUL");
+            if (ti.name.size() >= GGML_TENSOR_NAME_BUFFER_SIZE)
+                throw std::runtime_error("gguf: nome de tensor excede o limite de 63 bytes");
             if (!tensor_names.insert(ti.name).second)
                 throw std::runtime_error("gguf: nome de tensor duplicado '" + ti.name + "'");
             need(4);

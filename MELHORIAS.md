@@ -3436,3 +3436,16 @@ O leitor upstream do llama.cpp recusa nomes de tensor com NUL embutido antes de 
 ### Verificação
 - Build Release concluído; `./build/luna_testes`: **773 verificações, todas passaram**, incluindo a regressão de nome com NUL.
 - `git diff --check` passou. O teste HTTP permanece condicionado à presença de `models/mini-gpt-teste.gguf`.
+
+
+## 30. Limita nomes de tensor ao buffer GGML
+
+O upstream define `GGML_MAX_NAME` como 64 bytes para `char name[GGML_MAX_NAME]` e o parser GGUF recusa nomes com comprimento `>= 64` ([constante no cabeçalho GGML](https://github.com/ggml-org/ggml/blob/master/include/ggml.h), [validação no leitor llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/gguf.cpp)). Isso deixa 63 bytes como o maior nome efetivamente aceito, reservando espaço para o terminador C. O Luna agora aplica a mesma fronteira: aceita 63 bytes e rejeita 64, sem alterar nomes comuns nem a semântica dos tensores.
+
+### Arquivos alterados
+- `src/gguf.cpp`: valida comprimento de nome antes de inserir no conjunto de nomes únicos.
+- `tests/teste_unidade.cpp`: testa os dois lados da fronteira com fixtures GGUF equivalentes.
+
+### Verificação
+- Build Release concluído; `./build/luna_testes`: **775 verificações, todas passaram**; casos de 63 e 64 bytes cobertos.
+- `git diff --check` passou.
