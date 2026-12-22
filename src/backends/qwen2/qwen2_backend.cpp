@@ -5,10 +5,15 @@
 #include "luna/fastmm.h"
 #include "luna/gpu.h"
 #include "luna/simd.h"
+#include "luna/sysinfo.h"
+#include "../qwen_context.h"
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <limits>
+#include <new>
+#include <stdexcept>
 
 namespace luna {
 
@@ -39,12 +44,26 @@ bool Qwen2Backend::load(GgufFile& g) {
     cfg_.intermediate_size = gi("feed_forward_length", 4864);
     cfg_.rms_norm_eps      = gf("attention.layer_norm_rms_epsilon", 1e-6f);
     cfg_.rope_theta        = gf("rope.freq_base", 1000000.0f);
-    cfg_.max_seq_len       = 2048;
 
+    if (cfg_.n_heads <= 0) {
+        std::fprintf(stderr, "[qwen2] numero de heads invalido\n");
+        return false;
+    }
     // head_dim inferido
     if (auto* qw = g.tensor("blk.0.attn_q.weight"))
         cfg_.head_dim = (int)(qw->dims[1] / cfg_.n_heads);
     else cfg_.head_dim = 64;
+
+    cfg_.max_seq_len = qwen_detail::context_limit(
+        g.get_int(arch + ".context_length", qwen_detail::kDefaultContext));
+    if (cfg_.n_layers <= 0 || cfg_.n_heads <= 0 || cfg_.n_kv_heads <= 0 ||
+        cfg_.n_heads % cfg_.n_kv_heads != 0 || cfg_.head_dim < 2 ||
+        cfg_.head_dim % 2 != 0 ||
+        cfg_.n_heads > std::numeric_limits<int>::max() / cfg_.head_dim ||
+        cfg_.n_kv_heads > std::numeric_limits<int>::max() / cfg_.head_dim) {
+        std::fprintf(stderr, "[qwen2] dimensoes invalidas para contexto/KV\n");
+        return false;
+    }
 
     model_name_ = g.get_str("general.name", "Qwen2.5");
 
@@ -103,6 +122,45 @@ bool Qwen2Backend::load(GgufFile& g) {
     int KV = cfg_.n_kv_heads * cfg_.head_dim;
     int FF = cfg_.intermediate_size;
 
+    const int trained_context = cfg_.max_seq_len;
+    const int workers = global_pool().size();
+    const MemInfo mem = get_mem_info();
+    if (mem.ok) {
+        const uint64_t available_bytes = qwen_detail::sat_mul(mem.available_mb,
+                                                               qwen_detail::kMiB);
+        cfg_.max_seq_len = qwen_detail::context_that_fits(
+            trained_context, available_bytes, [&](int tokens) {
+                return qwen_detail::qwen2_context_bytes(
+                    tokens, cfg_.n_layers, KV, cfg_.n_heads, workers);
+            });
+    } else {
+        // Sem leitura confiável da RAM, preserva o teto histórico em vez de
+        // habilitar um cache grande sem orçamento verificável.
+        cfg_.max_seq_len = std::min(trained_context, qwen_detail::kDefaultContext);
+        std::fprintf(stderr, "[qwen2] RAM indisponivel; mantendo contexto conservador\n");
+    }
+    if (cfg_.max_seq_len <= 0) {
+        std::fprintf(stderr, "[qwen2] RAM disponivel insuficiente para alocar KV cache\n");
+        return false;
+    }
+    const uint64_t kv_bytes = qwen_detail::qwen2_kv_bytes(
+        cfg_.max_seq_len, cfg_.n_layers, KV);
+    const uint64_t total_context_bytes = qwen_detail::qwen2_context_bytes(
+        cfg_.max_seq_len, cfg_.n_layers, KV, cfg_.n_heads, workers);
+    const uint64_t score_count = qwen_detail::sat_mul(
+        (uint64_t)cfg_.n_heads, (uint64_t)cfg_.max_seq_len);
+    const uint64_t kv_count = kv_bytes / sizeof(float);
+    if (kv_bytes == qwen_detail::kOverflow ||
+        total_context_bytes == qwen_detail::kOverflow ||
+        score_count > std::numeric_limits<size_t>::max() ||
+        kv_count > std::numeric_limits<size_t>::max()) {
+        std::fprintf(stderr, "[qwen2] dimensoes excedem os limites de alocacao\n");
+        return false;
+    }
+    if (cfg_.max_seq_len < trained_context)
+        std::fprintf(stderr, "[qwen2] contexto limitado por RAM: %d -> %d tokens\n",
+                     trained_context, cfg_.max_seq_len);
+
     x_.resize(H);
     xb_.resize(H);
     q_.resize(Q);
@@ -116,13 +174,23 @@ bool Qwen2Backend::load(GgufFile& g) {
     logits_.resize(cfg_.vocab_size);
     norm_w_.resize(H);
     pr_buf_.resize(H);
-    attn_scores_.resize((size_t)cfg_.n_heads * cfg_.max_seq_len);
-    row_buf_.resize(std::max(H, std::max(Q, FF)));
+    try {
+        attn_scores_.resize((size_t)score_count);
+        row_buf_.resize(std::max(H, std::max(Q, FF)));
+        kv_cache_.assign((size_t)kv_count, 0.f);
+    } catch (const std::bad_alloc&) {
+        std::fprintf(stderr, "[qwen2] memoria insuficiente ao alocar KV/scores para %d tokens\n",
+                     cfg_.max_seq_len);
+        return false;
+    } catch (const std::length_error&) {
+        std::fprintf(stderr, "[qwen2] tamanho de KV/scores invalido para %d tokens\n",
+                     cfg_.max_seq_len);
+        return false;
+    }
 
-    kv_cache_.assign((size_t)cfg_.n_layers * cfg_.max_seq_len * KV * 2, 0.f);
-
-    std::fprintf(stderr, "[qwen2] kv cache: %.1f MB\n",
-        kv_cache_.size() * sizeof(float) / (1024.0 * 1024.0));
+    std::fprintf(stderr, "[qwen2] contexto efetivo: %d tokens | KV FP32: %.1f MiB | plano total: %.1f MiB\n",
+        cfg_.max_seq_len, kv_bytes / (double)qwen_detail::kMiB,
+        total_context_bytes / (double)qwen_detail::kMiB);
     std::fprintf(stderr, "[qwen2] threads: %d\n", global_pool().size());
     std::fprintf(stderr, "[qwen2] sdot: %s\n", has_dotprod() ? "SIM" : "NAO");
 
@@ -271,18 +339,22 @@ void Qwen2Backend::rope(float* q, float* k, int pos) {
 void Qwen2Backend::forward(int32_t tid, int pos) { forward_impl(tid, pos, true); }
 
 void Qwen2Backend::forward_batch(const int32_t* tokens, int n, int start_pos) {
-    if (!tokens || n <= 0) return;
+    if (!tokens || !qwen_detail::position_range_fits(start_pos, n, cfg_.max_seq_len)) {
+        std::fprintf(stderr, "[qwen2] intervalo de prefill fora do contexto\n");
+        return;
+    }
     // LUNA_BATCH=1 volta ao modo antigo (1 token por vez), igual ao Qwen3.
     static const int cap = [] {
         const char* e = std::getenv("LUNA_BATCH");
         int v = e ? std::atoi(e) : MAX_BATCH;
         return v < 1 ? 1 : (v > MAX_BATCH ? MAX_BATCH : v);
     }();
-    for (int i = 0; i < n; i += cap) {
+    for (int i = 0; i < n;) {
         const int B = std::min(cap, n - i);
         const bool last = (i + B == n);
         if (B == 1) forward_impl(tokens[i], start_pos + i, last);
         else        forward_chunk(tokens + i, B, start_pos + i, last);
+        i += B;
     }
 }
 
@@ -339,6 +411,10 @@ void Qwen2Backend::matmul_batch(float* o, const float* x, const TensorInfo& t,
 }
 
 void Qwen2Backend::forward_chunk(const int32_t* tokens, int B, int start, bool want_logits) {
+    if (!tokens || !qwen_detail::position_range_fits(start, B, cfg_.max_seq_len)) {
+        std::fprintf(stderr, "[qwen2] lote fora do intervalo de contexto\n");
+        return;
+    }
     const int H = cfg_.hidden_size;
     const int Q = cfg_.n_heads * cfg_.head_dim;
     const int KV = cfg_.n_kv_heads * cfg_.head_dim;
@@ -351,7 +427,7 @@ void Qwen2Backend::forward_chunk(const int32_t* tokens, int B, int start, bool w
     if (!deq_emb) return;
     const size_t epr = ggml_row_bytes(emb_->type, H);
     for (int b = 0; b < B; ++b) {
-        if (tokens[b] < 0 || tokens[b] >= cfg_.vocab_size || start + b >= cfg_.max_seq_len) return;
+        if (tokens[b] < 0 || tokens[b] >= cfg_.vocab_size) return;
         deq_emb((const uint8_t*)emb_->data + (size_t)tokens[b] * epr, bx_.data() + (size_t)b * H, H);
     }
 
@@ -465,7 +541,8 @@ void Qwen2Backend::forward_impl(int32_t tid, int pos, bool want_logits) {
     int FF = cfg_.intermediate_size;
 
     // 1) Embedding lookup
-    if (tid < 0 || tid >= cfg_.vocab_size || pos < 0 || pos >= cfg_.max_seq_len) return;
+    if (tid < 0 || tid >= cfg_.vocab_size ||
+        !qwen_detail::position_range_fits(pos, 1, cfg_.max_seq_len)) return;
     auto deq_emb = get_dequant(emb_->type);
     if (!deq_emb) return;
     size_t epr = ggml_row_bytes(emb_->type, H);

@@ -131,4 +131,9 @@ option(LUNA_BUILD_TESTS "Compilar os testes unitarios (tests/teste_unidade.cpp)"
 if(LUNA_BUILD_TESTS)
   add_executable(luna_testes tests/teste_unidade.cpp)
   target_link_libraries(luna_testes PRIVATE luna_core)
+
+  add_executable(luna_testes_contexto tests/teste_contexto_kv.cpp)
+  target_include_directories(luna_testes_contexto PRIVATE src/backends)
+  enable_testing()
+  add_test(NAME qwen_context_kv COMMAND luna_testes_contexto)
 endif()

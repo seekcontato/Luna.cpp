@@ -5,11 +5,16 @@
 #include "luna/fastmm.h"
 #include "luna/gpu.h"
 #include "luna/simd.h"
+#include "luna/sysinfo.h"
+#include "../qwen_context.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
+#include <new>
+#include <stdexcept>
 
 namespace luna {
 
@@ -45,11 +50,25 @@ bool Qwen3Backend::load(GgufFile& g) {
     cfg_.intermediate_size = gi("feed_forward_length", 3072);
     cfg_.rms_norm_eps      = gf("attention.layer_norm_rms_epsilon", 1e-6f);
     cfg_.rope_theta        = gf("rope.freq_base", 1000000.0f);
-    cfg_.max_seq_len       = 2048;
 
+    if (cfg_.n_heads <= 0) {
+        std::fprintf(stderr, "[qwen3] numero de heads invalido\n");
+        return false;
+    }
     if (auto* qw = g.tensor("blk.0.attn_q.weight"))
         cfg_.head_dim = (int)(qw->dims[1] / cfg_.n_heads);
     else cfg_.head_dim = 128;
+
+    cfg_.max_seq_len = qwen_detail::context_limit(
+        g.get_int(arch + ".context_length", qwen_detail::kDefaultContext));
+    if (cfg_.n_layers <= 0 || cfg_.n_heads <= 0 || cfg_.n_kv_heads <= 0 ||
+        cfg_.n_heads % cfg_.n_kv_heads != 0 || cfg_.head_dim < 2 ||
+        cfg_.head_dim % 2 != 0 ||
+        cfg_.n_heads > std::numeric_limits<int>::max() / cfg_.head_dim ||
+        cfg_.n_kv_heads > std::numeric_limits<int>::max() / cfg_.head_dim) {
+        std::fprintf(stderr, "[qwen3] dimensoes invalidas para contexto/KV\n");
+        return false;
+    }
 
     model_name_ = g.get_str("general.name", "Qwen3");
 
@@ -109,6 +128,47 @@ bool Qwen3Backend::load(GgufFile& g) {
     const int FF = cfg_.intermediate_size;
     const int max_n = std::max(H, std::max(Q, FF));
 
+    const char* kvf = std::getenv("LUNA_KV_F16");
+    kv_f16_ = !(kvf && std::atoi(kvf) == 0);
+    const int bytes_per_value = kv_f16_ ? 2 : 4;
+    const int trained_context = cfg_.max_seq_len;
+    const int workers = global_pool().size();
+    const MemInfo mem = get_mem_info();
+    if (mem.ok) {
+        const uint64_t available_bytes = qwen_detail::sat_mul(mem.available_mb,
+                                                               qwen_detail::kMiB);
+        cfg_.max_seq_len = qwen_detail::context_that_fits(
+            trained_context, available_bytes, [&](int tokens) {
+                return qwen_detail::qwen3_context_bytes(
+                    tokens, cfg_.n_layers, KV, bytes_per_value, KV_CHUNK,
+                    cfg_.head_dim, cfg_.n_heads / cfg_.n_kv_heads, workers);
+            });
+    } else {
+        cfg_.max_seq_len = std::min(trained_context, qwen_detail::kDefaultContext);
+        std::fprintf(stderr, "[qwen3] RAM indisponivel; mantendo contexto conservador\n");
+    }
+    if (cfg_.max_seq_len <= 0) {
+        std::fprintf(stderr, "[qwen3] RAM disponivel insuficiente para contexto/KV\n");
+        return false;
+    }
+    const uint64_t kv_bytes = qwen_detail::qwen3_kv_bytes(
+        cfg_.max_seq_len, cfg_.n_layers, KV, bytes_per_value, KV_CHUNK);
+    const uint64_t total_context_bytes = qwen_detail::qwen3_context_bytes(
+        cfg_.max_seq_len, cfg_.n_layers, KV, bytes_per_value, KV_CHUNK,
+        cfg_.head_dim, cfg_.n_heads / cfg_.n_kv_heads, workers);
+    const uint64_t chunk_elems = qwen_detail::sat_mul(
+        qwen_detail::sat_mul((uint64_t)cfg_.n_layers, 2),
+        qwen_detail::sat_mul((uint64_t)KV_CHUNK, (uint64_t)KV));
+    if (kv_bytes == qwen_detail::kOverflow ||
+        total_context_bytes == qwen_detail::kOverflow ||
+        chunk_elems > std::numeric_limits<size_t>::max()) {
+        std::fprintf(stderr, "[qwen3] dimensoes excedem os limites de alocacao\n");
+        return false;
+    }
+    if (cfg_.max_seq_len < trained_context)
+        std::fprintf(stderr, "[qwen3] contexto limitado por RAM: %d -> %d tokens\n",
+                     trained_context, cfg_.max_seq_len);
+
     // ---- Buffers: layout row-major [batch][n] ----
     x_.assign((size_t)MAX_BATCH * H, 0.f);
     xb_.assign((size_t)MAX_BATCH * H, 0.f);
@@ -134,11 +194,11 @@ bool Qwen3Backend::load(GgufFile& g) {
 
     // ---- KV cache: nada alocado aqui. Cresce em blocos de 128 posições,
     //      sob demanda, conforme a conversa avança. ----
-    const char* kvf = std::getenv("LUNA_KV_F16");
-    kv_f16_ = !(kvf && std::atoi(kvf) == 0);
-
-    std::fprintf(stderr, "[qwen3] kv cache: sob demanda (%s, blocos de %d pos) | threads: %d | sdot: %s\n",
-        kv_f16_ ? "f16" : "f32", KV_CHUNK, global_pool().size(),
+    std::fprintf(stderr, "[qwen3] contexto efetivo: %d tokens | KV %s: %.1f MiB max | plano total: %.1f MiB | cache lazy em blocos de %d\n",
+        cfg_.max_seq_len, kv_f16_ ? "FP16" : "FP32",
+        kv_bytes / (double)qwen_detail::kMiB,
+        total_context_bytes / (double)qwen_detail::kMiB, KV_CHUNK);
+    std::fprintf(stderr, "[qwen3] threads: %d | sdot: %s\n", global_pool().size(),
         has_dotprod() ? "SIM" : "NAO");
     return true;
 }
@@ -147,13 +207,29 @@ bool Qwen3Backend::load(GgufFile& g) {
 // KV cache
 // ===========================================================================
 void Qwen3Backend::kv_ensure(int pos) {
-    if (pos + 1 <= kv_cap_) return;
+    if (pos < 0 || pos >= cfg_.max_seq_len) return;
+    if (pos < kv_cap_) return;
     const int KV = cfg_.n_kv_heads * cfg_.head_dim;
-    const size_t per_chunk = (size_t)cfg_.n_layers * 2 * KV_CHUNK * KV;
-    while (kv_cap_ < pos + 1) {
-        if (kv_f16_) kv_chunks_.emplace_back(per_chunk, 0);
-        else         kv_chunks32_.emplace_back(per_chunk, 0.f);
-        kv_cap_ += KV_CHUNK;
+    const uint64_t per_chunk64 = qwen_detail::sat_mul(
+        qwen_detail::sat_mul((uint64_t)cfg_.n_layers, 2),
+        qwen_detail::sat_mul((uint64_t)KV_CHUNK, (uint64_t)KV));
+    if (per_chunk64 == qwen_detail::kOverflow ||
+        per_chunk64 > std::numeric_limits<size_t>::max()) {
+        std::fprintf(stderr, "[qwen3] bloco KV excede o limite de alocacao\n");
+        return;
+    }
+    const size_t per_chunk = (size_t)per_chunk64;
+    try {
+        while (kv_cap_ <= pos) {
+            if (kv_f16_) kv_chunks_.emplace_back(per_chunk, 0);
+            else         kv_chunks32_.emplace_back(per_chunk, 0.f);
+            kv_cap_ += KV_CHUNK;
+        }
+    } catch (const std::bad_alloc&) {
+        std::fprintf(stderr, "[qwen3] memoria insuficiente ao crescer KV cache em %d\n",
+                     KV_CHUNK);
+    } catch (const std::length_error&) {
+        std::fprintf(stderr, "[qwen3] tamanho invalido ao crescer KV cache\n");
     }
 }
 
@@ -191,8 +267,11 @@ void Qwen3Backend::reset() {
 // RoPE
 // ===========================================================================
 void Qwen3Backend::rope_ensure(int pos) {
+    if (pos < 0 || pos >= cfg_.max_seq_len) return;
     const int half = cfg_.head_dim / 2;
-    const int have = (int)(rope_cos_.size() / (half ? half : 1));
+    const size_t denom = (size_t)(half ? half : 1);
+    const int have = (int)std::min(rope_cos_.size() / denom,
+                                   rope_sin_.size() / denom);
     if (have > pos) return;
     rope_cos_.resize((size_t)(pos + 1) * half);
     rope_sin_.resize((size_t)(pos + 1) * half);
@@ -207,6 +286,8 @@ void Qwen3Backend::rope_ensure(int pos) {
 }
 
 void Qwen3Backend::rope_batch(float* q, float* k, int B, int start_pos) {
+    if (!q || !k || !qwen_detail::position_range_fits(start_pos, B,
+                                                        cfg_.max_seq_len)) return;
     const int hd = cfg_.head_dim, half = hd / 2;
     const int QH = cfg_.n_heads * hd;
     const int KH = cfg_.n_kv_heads * hd;
@@ -376,11 +457,18 @@ void Qwen3Backend::forward(int32_t token, int pos) {
 }
 
 void Qwen3Backend::forward_batch(const int32_t* tokens, int n, int start_pos) {
-    if (!tokens || n <= 0) return;
+    if (!tokens || !qwen_detail::position_range_fits(start_pos, n,
+                                                       cfg_.max_seq_len)) {
+        std::fprintf(stderr, "[qwen3] intervalo de prefill fora do contexto\n");
+        return;
+    }
     // Os buffers de trabalho têm MAX_BATCH linhas: lotes maiores são divididos aqui,
     // senão forward_core escreve fora deles (estouro de heap com LUNA_BATCH > 32).
-    for (int i = 0; i < n; i += MAX_BATCH)
-        forward_core(tokens + i, std::min(MAX_BATCH, n - i), start_pos + i);
+    for (int i = 0; i < n;) {
+        const int B = std::min(MAX_BATCH, n - i);
+        forward_core(tokens + i, B, start_pos + i);
+        i += B;
+    }
 }
 
 void Qwen3Backend::forward_core(const int32_t* toks, int B, int start_pos, bool want_logits) {
@@ -392,7 +480,8 @@ void Qwen3Backend::forward_core(const int32_t* toks, int B, int start_pos, bool 
     const int QH = cfg_.n_heads * hd;
 
     // 1) Embedding
-    if (!toks || B <= 0 || start_pos < 0 || start_pos + B > cfg_.max_seq_len) return;
+    if (!toks || !qwen_detail::position_range_fits(start_pos, B,
+                                                     cfg_.max_seq_len)) return;
     auto deq_emb = get_dequant(emb_->type);
     if (!deq_emb) return;
     const size_t epr = ggml_row_bytes(emb_->type, H);
@@ -455,10 +544,20 @@ void Qwen3Backend::forward_core(const int32_t* toks, int B, int start_pos, bool 
         }
 
         // RoPE
+        try {
+            rope_ensure(start_pos + B - 1);
+        } catch (const std::bad_alloc&) {
+            std::fprintf(stderr, "[qwen3] memoria insuficiente para tabelas RoPE\n");
+            return;
+        } catch (const std::length_error&) {
+            std::fprintf(stderr, "[qwen3] tamanho invalido para tabelas RoPE\n");
+            return;
+        }
         rope_batch(q_.data(), k_.data(), B, start_pos);
 
         // KV cache
         kv_ensure(start_pos + B - 1);
+        if (kv_cap_ <= start_pos + B - 1) return;
         for (int b = 0; b < B; ++b) {
             kv_store(l, start_pos + b, 0, k_.data() + (size_t)b * KV, KV);
             kv_store(l, start_pos + b, 1, v_.data() + (size_t)b * KV, KV);
