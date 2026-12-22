@@ -36,7 +36,12 @@ GgufValue GgufFile::read_value(GgufType t, const uint8_t*& p, const uint8_t* end
         case GgufType::U32:  { need(4); uint32_t v; std::memcpy(&v,p,4); p+=4; return v; }
         case GgufType::I32:  { need(4); int32_t  v; std::memcpy(&v,p,4); p+=4; return v; }
         case GgufType::F32:  { need(4); float    v; std::memcpy(&v,p,4); p+=4; return v; }
-        case GgufType::Bool: { need(1); bool     v; std::memcpy(&v,p,1); p+=1; return v; }
+        case GgufType::Bool: {
+            need(1);
+            uint8_t v; std::memcpy(&v, p, 1); p += 1;
+            if (v > 1) throw std::runtime_error("gguf: valor bool invalido (esperado 0 ou 1)");
+            return v != 0;
+        }
         case GgufType::U64:  { need(8); uint64_t v; std::memcpy(&v,p,8); p+=8; return v; }
         case GgufType::I64:  { need(8); int64_t  v; std::memcpy(&v,p,8); p+=8; return v; }
         case GgufType::F64:  { need(8); double   v; std::memcpy(&v,p,8); p+=8; return v; }

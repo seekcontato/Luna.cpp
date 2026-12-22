@@ -3449,3 +3449,16 @@ O upstream define `GGML_MAX_NAME` como 64 bytes para `char name[GGML_MAX_NAME]` 
 ### Verificação
 - Build Release concluído; `./build/luna_testes`: **775 verificações, todas passaram**; casos de 63 e 64 bytes cobertos.
 - `git diff --check` passou.
+
+
+## 31. Valida bytes Bool do GGUF
+
+A especificação GGUF define Bool como um byte: `0` significa falso, `1` significa verdadeiro, e qualquer outro valor é inválido ([especificação](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md)). Antes, o Luna copiava diretamente qualquer byte para um objeto C++ `bool`, cuja representação inválida pode produzir comportamento indefinido. Agora rejeita valores acima de 1 antes da conversão, tanto em metadados escalares quanto em arrays. O leitor upstream atualmente converte qualquer byte não zero em `true`; portanto, esta guarda segue a regra normativa para entradas malformadas e não muda arquivos GGUF válidos.
+
+### Arquivos alterados
+- `src/gguf.cpp`: valida o byte Bool antes de construir o valor C++.
+- `tests/teste_unidade.cpp`: regressões para byte `2` em Bool escalar e em array.
+
+### Verificação
+- Build Release concluído; `./build/luna_testes`: **777 verificações, todas passaram**; ambos os casos inválidos foram recusados.
+- HTTP foi pulado por falta de `models/mini-gpt-teste.gguf`; `git diff --check` passou.

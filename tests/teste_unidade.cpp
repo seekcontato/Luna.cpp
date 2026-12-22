@@ -1917,6 +1917,21 @@ static void escreve_gguf_com_offset_tensor(const std::string& caminho, uint64_t 
         f.put('\0');
 }
 
+static void escreve_gguf_com_bool_raw(const std::string& caminho, bool array, uint8_t valor) {
+    std::ofstream f(caminho, std::ios::binary);
+    auto u32 = [&](uint32_t v) { f.write((const char*)&v, 4); };
+    auto u64 = [&](uint64_t v) { f.write((const char*)&v, 8); };
+    auto str = [&](const std::string& s) { u64(s.size()); f.write(s.data(), (std::streamsize)s.size()); };
+    f.write("GGUF", 4);
+    u32(3);
+    u64(0);       // sem tensores
+    u64(1);       // um metadado
+    str(array ? "test.bool_array" : "test.bool");
+    u32(array ? 9 : 7); // Array ou Bool
+    if (array) { u32(7); u64(1); } // um elemento Bool
+    f.put((char)valor);
+}
+
 static void teste_gguf_corrompido() {
     // Arquivo truncado / lixo: load() devolve false, não derruba nada.
     {
@@ -1970,6 +1985,14 @@ static void teste_gguf_corrompido() {
                                    std::string(64, 'x'));
     GgufFile nome_longo;
     CHECA(!nome_longo.load("/tmp/luna_testes_nome_64.gguf"));
+
+    // A especificação permite somente 0 e 1 para Bool; valide escalar e array.
+    escreve_gguf_com_bool_raw("/tmp/luna_testes_bool_escalar_ruim.gguf", false, 2);
+    GgufFile bool_escalar_ruim;
+    CHECA(!bool_escalar_ruim.load("/tmp/luna_testes_bool_escalar_ruim.gguf"));
+    escreve_gguf_com_bool_raw("/tmp/luna_testes_bool_array_ruim.gguf", true, 2);
+    GgufFile bool_array_ruim;
+    CHECA(!bool_array_ruim.load("/tmp/luna_testes_bool_array_ruim.gguf"));
 }
 
 
