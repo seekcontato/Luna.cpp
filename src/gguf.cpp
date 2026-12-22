@@ -178,6 +178,9 @@ bool GgufFile::load(const std::string& path) {
         size_t consumed = (size_t)(p - mmap_base_);
         size_t aligned  = (consumed + align - 1) & ~(align - 1);
         for (auto& ti : tensors_) {
+            if (ti.offset % align != 0)
+                throw std::runtime_error("gguf: offset do tensor '" + ti.name + "' nao esta alinhado a " +
+                    std::to_string(align) + " bytes");
             if (aligned + ti.offset > mmap_size_ || ti.n_bytes > mmap_size_ - (aligned + ti.offset))
                 throw std::runtime_error("gguf: dados do tensor '" + ti.name + "' fora do arquivo (arquivo truncado?)");
             ti.data = mmap_base_ + aligned + ti.offset;

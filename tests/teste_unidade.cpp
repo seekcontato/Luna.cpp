@@ -1895,6 +1895,27 @@ static void teste_gpu() {
     CHECA(gpu_cache_bytes() == 0);
 }
 
+static void escreve_gguf_com_offset_tensor(const std::string& caminho, uint64_t offset) {
+    std::ofstream f(caminho, std::ios::binary);
+    auto u32 = [&](uint32_t v) { f.write((const char*)&v, 4); };
+    auto u64 = [&](uint64_t v) { f.write((const char*)&v, 8); };
+    f.write("GGUF", 4);
+    u32(3);       // versão
+    u64(1);       // um tensor
+    u64(0);       // sem metadados; alinhamento padrão = 32
+    u64(1);       // nome "w"
+    f.put('w');
+    u32(1);       // uma dimensão
+    u64(1);       // um elemento F32
+    u32(0);       // GgmlType::F32
+    u64(offset);
+
+    const size_t pos = (size_t)f.tellp();
+    const size_t padding = (32 - pos % 32) % 32;
+    for (size_t i = 0; i < padding + (size_t)offset + sizeof(float); ++i)
+        f.put('\0');
+}
+
 static void teste_gguf_corrompido() {
     // Arquivo truncado / lixo: load() devolve false, não derruba nada.
     {
@@ -1921,6 +1942,16 @@ static void teste_gguf_corrompido() {
         std::fclose(f);
     }
     CHECA(!g.load("/tmp/luna_testes_cortado.gguf"));
+
+    // O offset no descritor é relativo à seção de dados e deve ser múltiplo
+    // do alinhamento global GGUF, mesmo quando os bytes existem no arquivo.
+    escreve_gguf_com_offset_tensor("/tmp/luna_testes_offset_ok.gguf", 32);
+    GgufFile alinhado;
+    CHECA(alinhado.load("/tmp/luna_testes_offset_ok.gguf"));
+    CHECA(alinhado.tensor("w") && alinhado.tensor("w")->n_bytes == sizeof(float));
+    escreve_gguf_com_offset_tensor("/tmp/luna_testes_offset_ruim.gguf", 4);
+    GgufFile desalinhado;
+    CHECA(!desalinhado.load("/tmp/luna_testes_offset_ruim.gguf"));
 }
 
 
