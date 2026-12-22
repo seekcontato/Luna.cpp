@@ -11,6 +11,7 @@ struct SamplingParams {
     int      top_k       = 25;        // só os 25 melhores
     float    min_p       = 0.08f;     // corta cauda longa
     float    presence_penalty = 0.0f; // evita repetir tópico
+    float    frequency_penalty = 0.0f;// penaliza conforme as ocorrências
     float    repeat_penalty   = 1.05f;// evita loop de palavras
     int      repeat_last_n    = 64;  // só penaliza últimos N tokens
     uint64_t seed = 42;
