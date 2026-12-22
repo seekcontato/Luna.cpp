@@ -29,6 +29,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <chrono>
@@ -126,6 +127,23 @@ static void teste_sampler() {
     std::vector<float> logits = {0.f, 5.f, 1.f, -2.f};
     CHECA(s.sample(logits, 4, {}) == 1);
 
+    // Top-p opera sobre o conjunto já reduzido por top-k. Com logits
+    // próximos, top-k=2 deixa dois candidatos e top-p=0.3 retém só o
+    // melhor na distribuição condicional (ordem usada pelo llama.cpp).
+    SamplingParams p_chain;
+    p_chain.temperature = 1.f;
+    p_chain.top_k = 2;
+    p_chain.top_p = 0.3f;
+    p_chain.min_p = 0.f;
+    p_chain.repeat_penalty = 1.f;
+    p_chain.repeat_last_n = 0;
+    p_chain.seed = 3;
+    Sampler chain_sampler(p_chain);
+    std::vector<float> chain_logits(20);
+    for (int i = 0; i < (int)chain_logits.size(); ++i)
+        chain_logits[i] = -0.01f * (float)i;
+    CHECA(chain_sampler.sample(chain_logits, (int)chain_logits.size(), {}) == 0);
+
     // Vocab pequeno: id 0 é caractere comum e DEVE ser penalizado por
     // repetição (antes era isento como se fosse especial de SmolLM2).
     SamplingParams p2;
@@ -157,10 +175,35 @@ static void teste_sampler() {
     std::vector<float> presence_logits = {10.f, 5.f};
     CHECA(s5.sample(presence_logits, 2, repeated_hist) == 0);
 
+    // A repetição é ajustada antes de subtrair a penalidade de presença:
+    // (10 / 2) - 3 = 2, abaixo do logit 3 do token concorrente.
+    SamplingParams p5;
+    p5.temperature = 0.f;
+    p5.repeat_penalty = 2.f;
+    p5.presence_penalty = 3.f;
+    Sampler s6(p5);
+    std::vector<float> combined_logits = {10.f, 3.f};
+    CHECA(s6.sample(combined_logits, 2, {0}) == 1);
+
+    // Frequency penalty conta as ocorrências: 10 - 2*3 = 4, abaixo de 5.
+    SamplingParams p6;
+    p6.temperature = 0.f;
+    p6.repeat_penalty = 1.f;
+    p6.frequency_penalty = 3.f;
+    Sampler s7(p6);
+    std::vector<float> frequency_logits = {10.f, 5.f};
+    CHECA(s7.sample(frequency_logits, 2, repeated_hist) == 1);
+
     // Logits inválidos não derrubam o sampler.
     Sampler s3(p);
     std::vector<float> vazio;
     CHECA(s3.sample(vazio, 0, {}) == 0);
+
+    SamplingParams p_nan;
+    p_nan.temperature = std::numeric_limits<float>::quiet_NaN();
+    Sampler s_nan(p_nan);
+    std::vector<float> nan_logits = {std::numeric_limits<float>::quiet_NaN(), 2.f, 1.f};
+    CHECA(s_nan.sample(nan_logits, 3, {}) == 1);
 }
 
 static void teste_familias() {
