@@ -79,7 +79,9 @@ public:
 //   - Sufixo com letras NÃO casa ("qwen2moe", "qwen2vl", "lfm2-bidir"):
 //     são arquiteturas diferentes, com outros tensores.
 //   - Dígitos colados NÃO casam ("qwen35" não é "qwen3 versão 5": é o
-//     Qwen3.5, de camadas híbridas).
+//     Qwen3.5, de camadas híbridas). As grafias separadas "qwen3.5",
+//     "qwen3_5" e "qwen3-5" também são aliases dessa arquitetura, não
+//     sub-versões do Qwen3, e por isso ficam explicitamente sem backend.
 //
 // E a regra de honestidade, que é o ponto desta tabela: uma família só é
 // mapeada para um backend existente quando o layout de tensores é
@@ -118,9 +120,9 @@ inline std::string lower_arch(std::string s) {
     return s;
 }
 
-// Tabela ordenada por tamanho do `match` (maior primeiro), para o prefixo
-// mais longo ganhar: "qwen2moe" antes de "qwen2", "gemma3n" antes de
-// "gemma3", "llama3" antes de "llama", "qwen1" antes de "qwen".
+// O casamento por sub-versão escolhe o prefixo válido mais longo,
+// independentemente da ordem da tabela: "qwen2moe" antes de "qwen2",
+// "gemma3n" antes de "gemma3", "llama3" antes de "llama".
 inline const FamilyDef* family_defs(size_t& n_out) {
     static const FamilyDef kDefs[] = {
         // ---- com backend (suportadas) ----
@@ -137,6 +139,9 @@ inline const FamilyDef* family_defs(size_t& n_out) {
         {"qwen3vl",  "qwen3vl",  nullptr, "vision-language: precisa de projector/mmproj, alem do LLM."},
         {"lfm2-bidir", "lfm2-bidir", nullptr, "LFM2 bidirecional (embedding): nao e causal, nao gera texto."},
         {"gemma3n",  "gemma3n",  nullptr, "Gemma 3n: arquitetura propria do Google, sem backend neste build."},
+        {"qwen3.5",  "qwen35", nullptr, "Qwen3.5: arquitetura hibrida propria, diferente do Qwen3; sem backend neste build."},
+        {"qwen3_5",  "qwen35", nullptr, "Qwen3.5: arquitetura hibrida propria, diferente do Qwen3; sem backend neste build."},
+        {"qwen3-5",  "qwen35", nullptr, "Qwen3.5: arquitetura hibrida propria, diferente do Qwen3; sem backend neste build."},
         {"qwen35",   "qwen35",   nullptr, "Qwen3.5: camadas hibridas, outra arquitetura — nao e 'qwen3 versao 5'."},
         {"deepseek2", "deepseek2", nullptr, "DeepSeek-V2: MLA/MoE, arquitetura propria, sem backend neste build."},
         {"deepseek", "deepseek", nullptr, "DeepSeek: MLA/MoE, arquitetura propria, sem backend neste build."},
@@ -170,8 +175,12 @@ inline const FamilyDef* find_family_def(const std::string& arch) {
     // 1) casamento exato ("lfm1", "qwen35", "qwen2moe", ...)
     for (size_t i = 0; i < n; ++i)
         if (a == defs[i].match) return &defs[i];
-    // 2) sub-versão: prefixo + separador + só dígitos/separadores
-    //    ("lfm1.2", "lfm2.5", "qwen2.5", "qwen3.1", "gpt2.0", ...)
+    // 2) sub-versão: prefixo + separador + só dígitos/separadores.
+    // Escolher o prefixo válido mais longo evita que "qwen3.5.1" seja
+    // capturado como uma sub-versão de "qwen3" antes de chegar ao alias
+    // específico de Qwen3.5.
+    const FamilyDef* best = nullptr;
+    size_t best_len = 0;
     for (size_t i = 0; i < n; ++i) {
         const std::string m = defs[i].match;
         if (a.size() <= m.size() || a.compare(0, m.size(), m) != 0) continue;
@@ -184,9 +193,12 @@ inline const FamilyDef* find_family_def(const std::string& arch) {
             else if (c == '.' || c == '_' || c == '-') continue;
             else { ok = false; break; }
         }
-        if (ok) return &defs[i];
+        if (ok && m.size() > best_len) {
+            best = &defs[i];
+            best_len = m.size();
+        }
     }
-    return nullptr;
+    return best;
 }
 
 // Família canônica de uma arch ("qwen2.5" -> "qwen2", "lfm1.2" -> "lfm1",
