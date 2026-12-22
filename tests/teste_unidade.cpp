@@ -1896,7 +1896,8 @@ static void teste_gpu() {
 }
 
 static void escreve_gguf_com_offset_tensor(const std::string& caminho, uint64_t offset,
-                                           const std::string& nome = "w") {
+                                           const std::string& nome = "w",
+                                           std::vector<uint64_t> dims = {1}) {
     std::ofstream f(caminho, std::ios::binary);
     auto u32 = [&](uint32_t v) { f.write((const char*)&v, 4); };
     auto u64 = [&](uint64_t v) { f.write((const char*)&v, 8); };
@@ -1906,8 +1907,8 @@ static void escreve_gguf_com_offset_tensor(const std::string& caminho, uint64_t 
     u64(0);       // sem metadados; alinhamento padrão = 32
     u64(nome.size());
     f.write(nome.data(), (std::streamsize)nome.size());
-    u32(1);       // uma dimensão
-    u64(1);       // um elemento F32
+    u32((uint32_t)dims.size());
+    for (uint64_t dim : dims) u64(dim);
     u32(0);       // GgmlType::F32
     u64(offset);
 
@@ -1968,6 +1969,19 @@ static void teste_gguf_corrompido() {
     escreve_gguf_com_offset_tensor("/tmp/luna_testes_offset_ruim.gguf", 4);
     GgufFile desalinhado;
     CHECA(!desalinhado.load("/tmp/luna_testes_offset_ruim.gguf"));
+
+    // 2^32 em uint64 não pode ser estreitado para int e parecer uma linha vazia.
+    const uint64_t dim_2_32 = uint64_t{1} << 32;
+    escreve_gguf_com_offset_tensor("/tmp/luna_testes_dim_2_32.gguf", 0, "too_wide", {dim_2_32});
+    GgufFile dimensao_extrema;
+    CHECA(!dimensao_extrema.load("/tmp/luna_testes_dim_2_32.gguf"));
+
+    // n_elements cabe em size_t, mas n_bytes = 2^32 linhas * 2^32 bytes transborda.
+    const uint64_t dim_2_30 = uint64_t{1} << 30;
+    escreve_gguf_com_offset_tensor("/tmp/luna_testes_dim_bytes_overflow.gguf", 0, "too_many_bytes",
+                                   {dim_2_30, dim_2_30, 4});
+    GgufFile tamanho_overflow;
+    CHECA(!tamanho_overflow.load("/tmp/luna_testes_dim_bytes_overflow.gguf"));
 
     // O upstream também rejeita nomes binários com NUL embutido: convertê-los
     // depois para C string poderia truncar e colidir com outro nome.

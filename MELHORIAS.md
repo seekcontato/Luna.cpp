@@ -3462,3 +3462,16 @@ A especificação GGUF define Bool como um byte: `0` significa falso, `1` signif
 ### Verificação
 - Build Release concluído; `./build/luna_testes`: **777 verificações, todas passaram**; ambos os casos inválidos foram recusados.
 - HTTP foi pulado por falta de `models/mini-gpt-teste.gguf`; `git diff --check` passou.
+## 32. Rejeita dimensões GGUF fora do alcance e overflow de bytes
+
+A especificação GGUF armazena dimensões como `uint64` ([referência](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md)). O parser local estreitava `dims[0]` para `int` ao calcular os bytes; neste alvo, `2^32` virava zero e um arquivo truncado podia parecer não ocupar espaço. Agora cada dimensão acima de `INT_MAX` é rejeitada logo após a leitura, antes de cálculos estreitos, e o tamanho da linha e o produto por linhas são verificados contra overflow.
+
+**Classificação e divergência:** correção de robustez do parser; não é paridade irrestrita. O upstream do llama.cpp calcula dimensões com `int64` e verifica se o total de elementos e bytes é representável ([leitor upstream](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/gguf.cpp)). O Luna aplica um teto mais conservador de `INT_MAX` por dimensão, porque os backends locais usam `int` para dimensões; arquivos com dimensões maiores podem ser recusados mesmo quando representáveis no upstream.
+
+### Arquivos alterados
+- `src/gguf.cpp`: valida o alcance de cada dimensão antes de usá-la e protege o cálculo de bytes e linhas contra overflow.
+- `tests/teste_unidade.cpp`: cobre dimensão `2^32` e tensor cujo produto de bytes excederia `SIZE_MAX`.
+
+### Verificação
+- Build Release concluído; `./build/luna_testes`: **783 verificações, todas passaram**.
+- HTTP foi pulado por falta de `models/mini-gpt-teste.gguf`; `git diff --check` passou.

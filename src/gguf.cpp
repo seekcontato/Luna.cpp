@@ -1,6 +1,7 @@
 #include "luna/gguf.h"
 #include "luna/quant.h"
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -135,7 +136,11 @@ bool GgufFile::load(const std::string& path) {
             if (nd > 4) throw std::runtime_error("gguf: tensor com mais de 4 dimensoes");
             ti.n_dims = nd;
             need((size_t)nd * 8 + 4 + 8);
-            for (uint32_t d = 0; d < nd; ++d) { std::memcpy(&ti.dims[d], p, 8); p += 8; }
+            for (uint32_t d = 0; d < nd; ++d) {
+                std::memcpy(&ti.dims[d], p, 8); p += 8;
+                if (ti.dims[d] > (uint64_t)std::numeric_limits<int>::max())
+                    throw std::runtime_error("gguf: tensor '" + ti.name + "' excede o limite interno de dimensao int");
+            }
             for (uint32_t d = nd; d < 4; ++d) ti.dims[d] = 1;
             uint32_t ty; std::memcpy(&ty, p, 4); p += 4;
             ti.type = (GgmlType)ty;
@@ -169,8 +174,25 @@ bool GgufFile::load(const std::string& path) {
             // tensor for 1-D — o bug anterior usava n_elements aqui e
             // recusava tensores 1-D legítimos, como os biases).
             size_t rows = 1;
-            for (uint32_t d = 1; d < nd; ++d) rows *= (size_t)ti.dims[d];
-            ti.n_bytes = ggml_row_bytes(ti.type, (int)ti.dims[0]) * rows;
+            for (uint32_t d = 1; d < nd; ++d) {
+                const size_t dim = (size_t)ti.dims[d];
+                if (rows > (size_t)-1 / dim)
+                    throw std::runtime_error("gguf: tensor '" + ti.name + "' tem linhas demais (overflow)");
+                rows *= dim;
+            }
+            // Calcule sem estreitar dims[0] para int (ggml_row_bytes usa int).
+            const size_t type_size = ggml_type_size(ti.type);
+            const int block_size = ggml_blck_size(ti.type);
+            if (type_size == 0 || block_size <= 0)
+                throw std::runtime_error("gguf: tensor '" + ti.name + "' tem bloco/tipo sem tamanho valido");
+            const uint64_t block = (uint64_t)block_size;
+            const uint64_t row_blocks = ti.dims[0] / block + (ti.dims[0] % block != 0);
+            if (row_blocks > (uint64_t)((size_t)-1 / type_size))
+                throw std::runtime_error("gguf: tensor '" + ti.name + "' excede tamanho em bytes (overflow)");
+            const size_t row_bytes = (size_t)row_blocks * type_size;
+            if (row_bytes != 0 && rows > (size_t)-1 / row_bytes)
+                throw std::runtime_error("gguf: tensor '" + ti.name + "' excede tamanho em bytes (overflow)");
+            ti.n_bytes = row_bytes * rows;
             if (ti.offset > mmap_size_)
                 throw std::runtime_error("gguf: offset de tensor fora do arquivo (arquivo truncado?)");
         }
