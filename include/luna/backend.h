@@ -134,6 +134,7 @@ inline const FamilyDef* family_defs(size_t& n_out) {
         // ---- reconhecidas, sem backend ----
         {"qwen2moe", "qwen2moe", nullptr, "MoE: tem tensores de especialistas, nao e um Qwen2 denso."},
         {"qwen3moe", "qwen3moe", nullptr, "MoE: tem tensores de especialistas, nao e um Qwen3 denso."},
+        {"qwen3next", "qwen3next", nullptr, "Qwen3-Next: arquitetura hibrida com Gated DeltaNet, diferente do Qwen3 denso; sem backend neste build."},
         {"lfm2moe",  "lfm2moe",  nullptr, "MoE: tem tensores de especialistas, nao e um LFM2 denso."},
         {"qwen2vl",  "qwen2vl",  nullptr, "vision-language: precisa de projector/mmproj, alem do LLM."},
         {"qwen3vl",  "qwen3vl",  nullptr, "vision-language: precisa de projector/mmproj, alem do LLM."},
