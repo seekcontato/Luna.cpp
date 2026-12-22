@@ -7,8 +7,17 @@
 #include <unordered_map>
 #include <variant>
 #include <memory>
+#include <limits>
 
 namespace luna {
+
+namespace gguf_detail {
+// Backends locais armazenam dimensões como int; testar esta política não
+// requer serializar nem mapear um tensor desse tamanho.
+inline constexpr bool dimension_fits_backend_int(uint64_t dimension) noexcept {
+    return dimension <= static_cast<uint64_t>(std::numeric_limits<int>::max());
+}
+}
 
 enum class GgufType : uint32_t {
     U8=0,I8=1,U16=2,I16=3,U32=4,I32=5,F32=6,

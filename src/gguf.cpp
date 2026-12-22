@@ -138,7 +138,7 @@ bool GgufFile::load(const std::string& path) {
             need((size_t)nd * 8 + 4 + 8);
             for (uint32_t d = 0; d < nd; ++d) {
                 std::memcpy(&ti.dims[d], p, 8); p += 8;
-                if (ti.dims[d] > (uint64_t)std::numeric_limits<int>::max())
+                if (!gguf_detail::dimension_fits_backend_int(ti.dims[d]))
                     throw std::runtime_error("gguf: tensor '" + ti.name + "' excede o limite interno de dimensao int");
             }
             for (uint32_t d = nd; d < 4; ++d) ti.dims[d] = 1;

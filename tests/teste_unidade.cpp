@@ -28,8 +28,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <limits>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <chrono>
@@ -1934,6 +1934,11 @@ static void escreve_gguf_com_bool_raw(const std::string& caminho, bool array, ui
 }
 
 static void teste_gguf_corrompido() {
+    // Fronteira do int interno, testada sem criar um arquivo/tensor gigante.
+    const uint64_t dim_int_max = static_cast<uint64_t>(std::numeric_limits<int>::max());
+    CHECA(gguf_detail::dimension_fits_backend_int(dim_int_max));
+    CHECA(!gguf_detail::dimension_fits_backend_int(dim_int_max + 1));
+
     // Arquivo truncado / lixo: load() devolve false, não derruba nada.
     {
         FILE* f = std::fopen("/tmp/luna_testes_lixo.gguf", "wb");

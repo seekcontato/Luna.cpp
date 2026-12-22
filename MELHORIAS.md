@@ -3470,8 +3470,9 @@ A especificação GGUF armazena dimensões como `uint64` ([referência](https://
 
 ### Arquivos alterados
 - `src/gguf.cpp`: valida o alcance de cada dimensão antes de usá-la e protege o cálculo de bytes e linhas contra overflow.
-- `tests/teste_unidade.cpp`: cobre dimensão `2^32` e tensor cujo produto de bytes excederia `SIZE_MAX`.
+- `include/luna/gguf.h` e `src/gguf.cpp`: compartilham o predicado do limite interno `int`.
+- `tests/teste_unidade.cpp`: testa diretamente `INT_MAX` aceito e `INT_MAX+1` recusado sem arquivo gigante; também cobre dimensão `2^32` e overflow de bytes.
 
 ### Verificação
-- Build Release concluído; `./build/luna_testes`: **783 verificações, todas passaram**.
+- Build Release concluído; `./build/luna_testes`: **785 verificações, todas passaram**.
 - HTTP foi pulado por falta de `models/mini-gpt-teste.gguf`; `git diff --check` passou.
