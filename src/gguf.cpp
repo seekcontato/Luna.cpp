@@ -97,8 +97,15 @@ bool GgufFile::load(const std::string& path) {
         if (tcount > mmap_size_ / 8 || mcount > mmap_size_ / 8)
             throw std::runtime_error("gguf: contagem de tensores/metadados absurda");
 
+        std::unordered_set<std::string> metadata_keys;
         for (uint64_t i = 0; i < mcount; ++i) {
             std::string k = read_string(p, end);
+            if (k.empty())
+                throw std::runtime_error("gguf: chave de metadado vazia");
+            if (k.find('\0') != std::string::npos)
+                throw std::runtime_error("gguf: chave de metadado contem NUL");
+            if (!metadata_keys.insert(k).second)
+                throw std::runtime_error("gguf: chave de metadado duplicada '" + k + "'");
             need(4);
             uint32_t t; std::memcpy(&t, p, 4); p += 4;
             meta_[k] = read_value((GgufType)t, p, end);
